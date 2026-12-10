@@ -172,6 +172,7 @@ fn test_verify_subshards_out_of_core_disk_checkpoint_resume() {
         &lean_bin,
         prefix_src,
         &[step0.clone(), step1.clone()],
+        None,
     )
     .unwrap();
     assert_eq!((hits1, verified1), (0, 2));
@@ -189,6 +190,7 @@ fn test_verify_subshards_out_of_core_disk_checkpoint_resume() {
         &lean_bin,
         prefix_src,
         &[step0, step1, step2.clone()],
+        None,
     )
     .unwrap();
     assert_eq!((hits2, verified2), (2, 1));
@@ -2074,6 +2076,7 @@ fn test_fission_subshard_rejects_legacy_v2_keys_and_unattested_v3_receipts() {
         &lean_bin,
         ooc_prefix,
         &[ooc_step0.clone(), ooc_step1.clone()],
+        None,
     )
     .unwrap();
     assert_eq!((ooc_hits, ooc_verified), (0, 2));
