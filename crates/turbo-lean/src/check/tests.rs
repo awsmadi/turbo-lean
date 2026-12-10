@@ -224,6 +224,13 @@ fn honest_cuts() -> Vec<(String, String)> {
     ]
 }
 
+/// The honest set with the shard at `index` replaced.
+fn with_shard(index: usize, shard: (String, String)) -> Vec<(String, String)> {
+    let mut shards = honest_cuts();
+    shards[index] = shard;
+    shards
+}
+
 /// The lock of the tests that edit process-wide environment variables (toolchain roots, the policy
 /// lists a receipt key binds). A test holds it where such an edit would change a key mid-test.
 fn env_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -317,6 +324,14 @@ impl Drop for CutsFixture {
     }
 }
 
+/// The set must be rejected, with `stage` first in the error chain; returns the whole chain.
+fn assert_rejected_at(case: &str, result: Result<UntrustedCutsVerdict>, stage: &str) -> String {
+    let error = format!("{:#}", result.expect_err("the set must be rejected"));
+    let head = format!("Untrusted subgoal cuts rejected at the {stage} stage");
+    assert!(error.starts_with(&head), "{case}: got {error}");
+    error
+}
+
 #[test]
 fn test_untrusted_subgoal_cuts_verifies_honest_chain() {
     let Some(mut fx) = CutsFixture::open("honest") else {
@@ -336,6 +351,116 @@ fn test_untrusted_subgoal_cuts_verifies_honest_chain() {
     let again = fx.verify(&shards).unwrap();
     assert_eq!((again.shards_verified, again.hits), (3, 3));
     assert_eq!(again.original_kernel_type_hash, hash);
+}
+
+#[test]
+fn test_untrusted_subgoal_cuts_rejects_adversarial_sets_at_the_pinned_stage() {
+    let Some(mut fx) = CutsFixture::open("adversarial") else {
+        return;
+    };
+    let _env = env_lock();
+    let both = hyp(EQ_A, 0) + &hyp(EQ_B, 1);
+    let tail = |command: &str| ("cut_0".into(), format!("{}\n{command}", honest_cuts()[0].1));
+    let mutant = |name, stage, i, shard| (name, stage, with_shard(i, shard));
+    #[rustfmt::skip]
+    let cases = [
+        // Every shard replays over the prefix alone, so an earlier one cannot name a later one.
+        mutant("forward name", "shard replay", 0, cut("cut_0", "", EQ_A, "by have _ := cut_1; rfl")),
+        // These replay shard by shard; only the original statement is out of reach of the chain.
+        mutant("outer signature swap", "discharge", 2, cut("concl", &both, "a = a", "rfl")),
+        mutant("forward hypothesis", "discharge", 0, cut("cut_0", &hyp(EQ_B, 1), EQ_A, "rfl")),
+        // `#exit` cuts the chain short, so the probe cannot name the shards after it.
+        mutant("exit command", "discharge", 0, tail("#exit")),
+        // A shard named `Nat` changes what the original statement means beside the shards.
+        mutant("shadowing shard", "identity pin", 0, cut("Nat", "", EQ_A, "rfl")),
+        // The text gates run before anything is replayed.
+        mutant("sorry", "hygiene", 1, cut("cut_1", &hyp(EQ_A, 0), EQ_B, "by sorry")),
+        mutant("other name", "parse", 0, ("cut_0".into(), cut("other", "", EQ_A, "rfl").1)),
+        mutant("second theorem", "parse", 0, tail("theorem evil : True := trivial")),
+        mutant("scope command", "parse", 0, tail("open Nat")),
+        mutant("original name", "parse", 0, cut("pair_double", "", EQ_A, "rfl")),
+        mutant("label is a binder", "probe", 0, cut("a", "", EQ_A, "rfl")),
+    ];
+    for (case, stage, shards) in cases {
+        let stored = |fx: &CutsFixture| -> Vec<bool> {
+            let has = |key: &String| fx.store.has_theorem_shard(key);
+            fx.receipt_keys(&shards).iter().map(has).collect()
+        };
+        let before = stored(&fx);
+        assert_rejected_at(case, fx.verify(&shards), stage);
+        let after = stored(&fx);
+        match stage {
+            // The gates and the probe come before any replay: nothing is written.
+            "hygiene" | "parse" | "probe" => assert_eq!(before, after, "{case}"),
+            // This case runs first, on an empty store: the failing shard stops the replay.
+            "shard replay" => assert!(!after.contains(&true), "{case}"),
+            // The shards replayed, and the discharge probe did not.
+            _ => assert_eq!(after.last(), Some(&false), "{case}"),
+        }
+    }
+
+    // A signature with an anonymous binder has no argument list to apply; one that does not
+    // elaborate cannot be attested.
+    let honest = honest_cuts();
+    fx.signature = "theorem pair_double (_ : Nat) : True".to_string();
+    assert_rejected_at("anonymous binder", fx.verify(&honest), "probe");
+    fx.signature = "theorem pair_double (a b : Nat) : a = \"x\"".to_string();
+    assert_rejected_at("unattestable", fx.verify(&honest), "identity");
+
+    // The same shadowing where the statement still elaborates but means something else: the
+    // auto-bound `n` becomes the shard `n`. The set discharges, so only the kernel hash refuses it.
+    let pin = |label: &str, source: &str| (label.to_string(), source.to_string());
+    let concl = pin("concl", "theorem concl (h0 : True) : n = n := rfl");
+    let n_cut = pin("n_cut", "theorem n_cut : True := trivial");
+    let n = pin("n", "theorem n : True := trivial");
+    let (beside, rebound) = (vec![n_cut, concl.clone()], vec![n, concl]);
+    fx.prefix = "namespace Pin\n".to_string();
+    fx.signature = "theorem pin_orig : n = n".to_string();
+    fx.name = "pin_orig".to_string();
+    assert_eq!(fx.verify(&beside).unwrap().shards_verified, 2);
+    let probe = cut_discharge_probe(&fx.signature, &fx.name, &["n", "concl"]).unwrap();
+    let (chain, item) = cut_discharge_item(CUTS_TOOLCHAIN, &fx.prefix, &fx.name, &rebound, probe);
+    let replayed = verify_subshards_out_of_core(
+        &mut fx.store,
+        CUTS_TOOLCHAIN,
+        "",
+        &fx.env_vars,
+        &fx.lean_bin,
+        &chain,
+        &[item],
+    );
+    assert_eq!(replayed.unwrap(), (0, 1));
+    let error = assert_rejected_at("rebound name", fx.verify(&rebound), "identity pin");
+    assert!(error.contains("kernel statement type mismatch"), "{error}");
+}
+
+#[test]
+fn test_untrusted_subgoal_cuts_receipt_provenance() {
+    use crate::zygote::{ZYGOTE_REPLAY_VERSION as R, ZYGOTE_SCANNER_VERSION as S};
+    let Some(mut fx) = CutsFixture::open("provenance") else {
+        return;
+    };
+    let _env = env_lock();
+    let shards = honest_cuts();
+    let keys = fx.receipt_keys(&shards);
+    // Receipts under the derived keys: current for the first shard, from an older scanner for the
+    // second and from an older replay for the third. The two stale ones are misses.
+    for (key, (scanner, replay)) in keys.iter().zip([(S, R), (S - 1, R), (S, R - 1)]) {
+        let seed = serde_json::json!({"scanner_version": scanner, "replay_version": replay});
+        let receipt = serde_json::to_vec(&seed).unwrap();
+        fx.store
+            .put_theorem_shard(CUTS_TOOLCHAIN, key, "seed", &receipt, 1)
+            .unwrap();
+    }
+    let current = |fx: &CutsFixture| -> Vec<bool> {
+        let current = |key: &String| store_has_provenanced_subshard(&fx.store, key);
+        keys.iter().map(current).collect()
+    };
+    assert_eq!(current(&fx), [true, false, false, false]);
+    // The stale receipts are replayed and replaced; the current one is a hit.
+    let verdict = fx.verify(&shards).unwrap();
+    assert_eq!((verdict.shards_verified, verdict.hits), (3, 1));
+    assert_eq!(current(&fx), [true; 4]);
 }
 
 #[test]
