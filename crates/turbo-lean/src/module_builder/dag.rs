@@ -3279,7 +3279,7 @@ pub(super) fn target_src_dir(r: Result<PathBuf>, slot: &mut Option<(RefusalClass
             // refusal: a refused `srcDir` changes which sources the model verified against what
             // lake builds, so the trusted stock-lake fallback must not re-enact it (the class
             // `buildType` is in); a default target or a module it resolves stays fatal.
-            slot.get_or_insert((RefusalClass::Soundness, format!("{} in {}", format!("{e:#}").trim_end_matches(": fail-closed static Lake config gate"), loc())));
+            keep_strictest_record(slot, (RefusalClass::Soundness, format!("{} in {}", format!("{e:#}").trim_end_matches(": fail-closed static Lake config gate"), loc())));
             Ok(None)
         }
         r => r.map(Some),
@@ -3438,8 +3438,31 @@ pub(super) fn unsupported_lake_field(slot: &mut Option<(RefusalClass, String)>, 
     if is_root_pkg && !c_abi::verify_static_lake_config(true, true, false, false) {
         return Err(class.mint(format!("{}: fail-closed static Lake config gate", why)));
     }
-    slot.get_or_insert((class, why));
+    keep_strictest_record(slot, (class, why));
     Ok(())
+}
+/// Merge a refusal record into a slot, keeping the strictest: a soundness record replaces a
+/// can't-model one, and otherwise the record already there stays (its reason is the one
+/// reported). The class decides the marker every consumer mints, so which fields a target
+/// refuses decides it, not the order they were read in: a soundness refusal read after an
+/// unknown field must not stay hidden behind the can't-model record the first one made.
+pub(super) fn keep_strictest_record(slot: &mut Option<(RefusalClass, String)>, record: (RefusalClass, String)) {
+    let replace = match slot {
+        None => true,
+        Some((held, _)) => *held == RefusalClass::CantModel && record.0 == RefusalClass::Soundness,
+    };
+    if replace {
+        *slot = Some(record);
+    }
+}
+/// The strictest of a package's record and one of its targets' (the package's on a tie): the
+/// record a module spec of that target carries.
+pub(super) fn strictest_record(pkg: &Option<(RefusalClass, String)>, target: &Option<(RefusalClass, String)>) -> Option<(RefusalClass, String)> {
+    let mut out = pkg.clone();
+    if let Some(record) = target {
+        keep_strictest_record(&mut out, record.clone());
+    }
+    out
 }
 /// Whether a dependency package declares `name` as one of its own build targets: a custom
 /// `target`, a `lean_lib` or a `lean_exe`. turbo-lean builds none of these as a `needs`
@@ -8213,11 +8236,13 @@ pub(super) fn finalize_package_config(
     // decides which bytes elaboration sees, and `workspace_lake_inputs_digest` folds the package's
     // inputs into keys that modules of *other* packages use too. The root package already failed
     // closed at parse time; this is the dependency half of the same gate, routed through the slot
-    // `build_module_dag` already checks before it publishes a Lake trace for any module. The
-    // input's recorded class moves with its reason.
-    if let Some(record) = pkg.inputs.iter().find_map(|i| i.unsupported.clone()) {
+    // `build_module_dag` already checks before it publishes a Lake trace for any module. Each
+    // input's recorded class moves with its reason, merged strictest-first with the package's.
+    if pkg.inputs.iter().any(|i| i.unsupported.is_some()) {
         (pkg.output_ownership_known, pkg.output_dirs_known) = (false, false);
-        pkg.unsupported.get_or_insert(record);
+        for record in pkg.inputs.iter().filter_map(|i| i.unsupported.clone()) {
+            keep_strictest_record(&mut pkg.unsupported, record);
+        }
     }
     let pkg_root = pkg.pkg_root.clone();
     for input in &mut pkg.inputs {
@@ -10353,7 +10378,7 @@ pub(super) fn resolve_module_in_package_mode(
                         extern_lib_digests: extern_digests,
                         custom_target_needs: exe.custom_target_needs.clone(),
                         pkg_config_digest: pkg.config_digest.clone(),
-                        unsupported: pkg.unsupported.clone().or_else(|| exe.unsupported.clone()),
+                        unsupported: strictest_record(&pkg.unsupported, &exe.unsupported),
                         native_unsupported: pkg
                             .native_unsupported
                             .clone()
@@ -10418,7 +10443,7 @@ pub(super) fn resolve_module_in_package_mode(
                     extern_lib_digests: extern_digests,
                     custom_target_needs: lib.custom_target_needs.clone(),
                     pkg_config_digest: pkg.config_digest.clone(),
-                    unsupported: pkg.unsupported.clone().or_else(|| lib.unsupported.clone()),
+                    unsupported: strictest_record(&pkg.unsupported, &lib.unsupported),
                     native_unsupported: pkg
                         .native_unsupported
                         .clone()
@@ -13317,8 +13342,7 @@ fn build_module_dag_inner_unchecked(
                             spec.precompile_modules = precompile;
                             spec.emit_c_default = emit_c_default;
                             spec.custom_target_needs = lib.custom_target_needs.clone();
-                            spec.unsupported =
-                                pkg.unsupported.clone().or_else(|| lib.unsupported.clone());
+                            spec.unsupported = strictest_record(&pkg.unsupported, &lib.unsupported);
                             spec.native_unsupported = pkg
                                 .native_unsupported
                                 .clone()
@@ -16387,6 +16411,92 @@ mod tests {
         assert!(text.contains("Cannot build module `Dep` of package `dep` like Lake (") && text.contains("precompileImports"), "the build-time refusal: {text}");
         assert!(err.downcast_ref::<UnmodeledLakeConfig>().is_none(), "a soundness record stays unmarked: {text}");
         Ok(())
+    }
+
+    /// A target that refuses an unknown field and a soundness field records the soundness
+    /// refusal whichever it reads first, on the TOML and the Lean arm, at package and target
+    /// scope; two refusals of one class keep the first reason.
+    #[test]
+    fn dep_slot_keeps_the_strictest_record_in_either_field_order() -> Result<()> {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-dep-slot-strict-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        fs::create_dir_all(&dir.0)?;
+        let tf = dir.0.join("lakefile.toml");
+        let soundness = |r: &Option<(RefusalClass, String)>, word: &str| matches!(r, Some((RefusalClass::Soundness, w)) if w.contains(word));
+        for (order, lib) in [("unknown first", "zzz_unknown = 1\nbuildType = \"debug\"\n"), ("soundness first", "buildType = \"debug\"\nzzz_unknown = 1\n")] {
+            fs::write(&tf, format!("name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n{lib}"))?;
+            let pkg = parse_lakefile_toml(&dir.0, &tf, false)?;
+            assert!(soundness(&pkg.libs[0].unsupported, "buildType"), "lean_lib, {order}: {:?}", pkg.libs[0].unsupported);
+        }
+        for (order, top) in [("unknown first", "zzz_unknown = 1\nbuildType = \"debug\"\n"), ("soundness first", "buildType = \"debug\"\nzzz_unknown = 1\n")] {
+            fs::write(&tf, format!("name = \"dep\"\n{top}"))?;
+            let pkg = parse_lakefile_toml(&dir.0, &tf, false)?;
+            assert!(soundness(&pkg.unsupported, "buildType"), "package, {order}: {:?}", pkg.unsupported);
+        }
+        let lf = dir.0.join("lakefile.lean");
+        for (order, fields) in [("unknown first", "  zzz_unknown := \"x\"\n  backend := .llvm\n"), ("soundness first", "  backend := .llvm\n  zzz_unknown := \"x\"\n")] {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\npackage dep\nlean_lib Dep where\n{fields}"))?;
+            let pkg = parse_lakefile_lean(&dir.0, &lf, false)?;
+            assert!(soundness(&pkg.libs[0].unsupported, "backend"), "lakefile.lean lean_lib, {order}: {:?}", pkg.libs[0].unsupported);
+        }
+        fs::write(&tf, "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\nzzz_first = 1\nzzz_second = 1\n")?;
+        let pkg = parse_lakefile_toml(&dir.0, &tf, false)?;
+        assert!(matches!(&pkg.libs[0].unsupported, Some((RefusalClass::CantModel, w)) if w.contains("zzz_first")), "control: a tie keeps the first reason: {:?}", pkg.libs[0].unsupported);
+        Ok(())
+    }
+
+    /// A module spec carries the strictest of its package's record and its target's, for a
+    /// library and an executable: a package-level unknown field cannot hide a target's soundness
+    /// refusal, and a package-level soundness refusal still wins over a target's unknown field.
+    #[test]
+    fn module_spec_keeps_the_strictest_of_package_and_target_records() -> Result<()> {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-spec-strict-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        fs::create_dir_all(&dir.0)?;
+        fs::write(dir.0.join("Dep.lean"), "def d := 1\n")?;
+        fs::write(dir.0.join("Main.lean"), "def main : IO Unit := pure ()\n")?;
+        let tf = dir.0.join("lakefile.toml");
+        let spec_record = |body: &str, module: &str| -> Result<Option<(RefusalClass, String)>> {
+            fs::write(&tf, format!("name = \"dep\"\n{body}"))?;
+            let pkg = parse_lakefile_toml(&dir.0, &tf, false)?;
+            Ok(resolve_module_in_package(&pkg, false, module).with_context(|| format!("`{module}` resolves in: {body}"))?.unsupported)
+        };
+        let lib = spec_record("zzz_unknown = 1\n[[lean_lib]]\nname = \"Dep\"\nbuildType = \"debug\"\n", "Dep")?;
+        assert!(matches!(&lib, Some((RefusalClass::Soundness, w)) if w.contains("buildType")), "package unknown, library soundness: {lib:?}");
+        let exe = spec_record("zzz_unknown = 1\n[[lean_exe]]\nname = \"app\"\nroot = \"Main\"\nbuildType = \"debug\"\n", "Main")?;
+        assert!(matches!(&exe, Some((RefusalClass::Soundness, w)) if w.contains("buildType")), "package unknown, executable soundness: {exe:?}");
+        let pkg_first = spec_record("buildType = \"debug\"\n[[lean_lib]]\nname = \"Dep\"\nzzz_unknown = 1\n", "Dep")?;
+        assert!(matches!(&pkg_first, Some((RefusalClass::Soundness, w)) if w.contains("buildType")), "control: package soundness, library unknown: {pkg_first:?}");
+        Ok(())
+    }
+
+    /// End to end: building a module of a dependency whose package refuses an unknown field and
+    /// whose library refuses `buildType` mints the soundness refusal, unmarked.
+    #[test]
+    fn dep_mixed_records_mint_the_soundness_refusal_unmarked() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, cfg) = refused_dep_fixture("dep-mint-mixed", "zzz_unknown = 1\n[[lean_lib]]\nname = \"Dep\"\nbuildType = \"debug\"\n")?;
+        let err = build_module_dag_inner(&cfg, &[], false, false, false).err().context("building a module of the refused dependency must refuse")?;
+        let text = format!("{err:#}");
+        assert!(text.contains("Cannot build module `Dep` of package `dep` like Lake (") && text.contains("buildType"), "the build-time refusal names the soundness field: {text}");
+        assert!(err.downcast_ref::<UnmodeledLakeConfig>().is_none(), "the soundness record wins and stays unmarked: {text}");
+        Ok(())
+    }
+
+    /// The merge is order-independent: soundness beats can't-model either way, a tie keeps the
+    /// record already held, and the package's record wins a tie against its target's.
+    #[test]
+    fn keep_strictest_record_is_order_independent() {
+        let (cm, sd) = ((RefusalClass::CantModel, "cm".to_string()), (RefusalClass::Soundness, "sd".to_string()));
+        let merged = |a: &(RefusalClass, String), b: &(RefusalClass, String)| { let mut s = None; keep_strictest_record(&mut s, a.clone()); keep_strictest_record(&mut s, b.clone()); s };
+        assert_eq!(merged(&cm, &sd), Some(sd.clone()));
+        assert_eq!(merged(&sd, &cm), Some(sd.clone()));
+        assert_eq!(merged(&cm, &(RefusalClass::CantModel, "cm2".to_string())), Some(cm.clone()));
+        assert_eq!(merged(&sd, &(RefusalClass::Soundness, "sd2".to_string())), Some(sd.clone()));
+        assert_eq!(strictest_record(&Some(cm.clone()), &Some(sd.clone())), Some(sd.clone()));
+        assert_eq!(strictest_record(&Some(sd.clone()), &Some(cm.clone())), Some(sd.clone()));
+        assert_eq!(strictest_record(&Some(cm.clone()), &Some((RefusalClass::CantModel, "t".to_string()))), Some(cm.clone()));
+        assert_eq!(strictest_record(&None, &Some(cm.clone())), Some(cm.clone()));
+        assert_eq!(strictest_record(&Some(sd.clone()), &None), Some(sd));
+        assert_eq!(strictest_record(&None, &None), None);
     }
 
     /// A dependency input the parser could not read refuses the workspace inputs digest with its
