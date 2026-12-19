@@ -1069,14 +1069,23 @@ pub(crate) fn run_check_command_inner(
                                 // the deferral holds every local mint, and a remote verify,
                                 // whose helper publishes on its reply, was declined for this
                                 // kernel before any arm ran (`remote_for_kernel`).
+                                // Those rows serve a standard-kernel check, but not a repeat
+                                // of this run, whose lookup reads the con-leche keys: the
+                                // summary says so (`note_con_leche_fallback_receipts`).
                                 kernel_prov = downgraded;
                                 kernel_prov.insert_json_fields(&mut out_json);
+                                let standard_published = deferred_shards.len();
                                 publish_deferred(
                                     store,
                                     &toolchain,
                                     &mut deferred_shards,
                                     DeferredKey::Standard,
                                 )?;
+                                note_con_leche_fallback_receipts(
+                                    &mut out_json,
+                                    standard_published,
+                                    &file,
+                                );
                             }
                         }
                     }
@@ -1313,13 +1322,16 @@ pub(crate) struct UntrustedCutsVerdict {
     pub(crate) original_kernel_type_hash: String,
 }
 
-/// The alien verifier's answer for an `--emit-olean` module, as a type, so the arm that
-/// publishes the deferred shards matches on it the way the ConLeche arm matches on
-/// `ConLecheExecutionOutcome`: a downgrade shape added later is a new variant, and a
-/// compile error at that match, rather than a publish under the alien key by convention.
+/// The alien verifier's answer for an `--emit-olean` module, as the type the publishing
+/// arm matches on. It guards this file's side only: a variant added here is a compile
+/// error at that match. It does not see inside the verifier.
 /// `crate::kernel::verify_and_run_alien_olean` returns `Ok` only after the alien verifier
 /// accepted every root module, and any other outcome (a rejection, a missing exporter) is
-/// an `Err`, so `Accepted` is the only variant today.
+/// an `Err`, so `Accepted` is the only variant today; [`verify_emitted_alien_olean`] maps
+/// every `Ok` to it without reading the value. If that function ever reports a soft
+/// downgrade inside its `Ok` (as the con-leche verifier does with `FallbackToStandard`),
+/// this mapping must read it and grow a variant, or the shards would publish under the
+/// alien key; nothing fails to compile on its own.
 #[derive(Debug, PartialEq, Eq)]
 enum AlienEmitOutcome {
     Accepted,
@@ -1413,7 +1425,10 @@ fn publish_deferred_after_alien_verdict(
 ///   item; the arm reads its rows back to know); a directory's remote cross-file verify,
 ///   whose rows are all client-attested while the directory's lookup reads plain keys
 ///   (`remote_unmirrored` names the count); a sharded modulo-sorry run with a verify the
-///   strict check never finished (`uncertified_verified`); an `--emit-olean` deferral still
+///   strict check never finished (`uncertified_verified`); an `--emit-olean` run whose
+///   con-leche verifier declined the module, so its deferred shards were stored under the
+///   standard kernel's keys, which a repeat `--emit-olean` run under con-leche does not
+///   read (they still serve a standard-kernel check); an `--emit-olean` deferral still
 ///   unpublished after the engine match (a belt no arm reaches today); a gate-expected
 ///   store whose publish left no row the lookup serves (`receipts_outcome_after_publish`;
 ///   the whole-file arm reaches it for a file that is neither eligible for sharding nor in
@@ -1482,8 +1497,39 @@ fn note_receipts_persisted(
                 subject.display()
             );
         }
+    } else if let Some(obj) = out_json.as_object_mut() {
+        // A summary noted a second time with another state drops a reason an earlier note
+        // left, so the reason never sits beside a state other than the skipped one.
+        obj.remove("degrade_reason");
     }
     persisted
+}
+
+/// The receipts truth after a con-leche decline published an `--emit-olean` run's
+/// deferred shards under their standard keys: those rows serve a standard-kernel check,
+/// but a repeat `--emit-olean` run resolves con-leche again and looks its shards up under
+/// the con-leche keys only, so it finds none of them and verifies them again. When the
+/// fallback published any shard (`standard_published`), the summary is re-noted as
+/// (false, partial) with one stderr line naming `subject`. A summary already reading a
+/// degrade skip keeps it (the skip outranks a shortfall), and a fallback that published
+/// nothing changes nothing.
+fn note_con_leche_fallback_receipts(
+    out_json: &mut serde_json::Value,
+    standard_published: usize,
+    subject: &Path,
+) {
+    if standard_published == 0
+        || out_json["receipts_persistence"]
+            == ReceiptsPersistence::SkippedDegraded.as_str()
+    {
+        return;
+    }
+    eprintln!(
+        "[turbo-lean] warning: the con-leche kernel declined `{}`, so its {} verified shard receipt(s) were stored under the standard kernel's keys, which a repeat `--emit-olean` run under con-leche does not read; reporting its receipts as not persisted",
+        subject.display(),
+        standard_published
+    );
+    note_receipts_persisted(out_json, false, ReceiptsPersistence::Partial, None, subject);
 }
 
 /// The owed-first rule every gate-keyed arm reports by, over the two classes a run's

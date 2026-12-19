@@ -763,6 +763,73 @@ fn directory_line_words_name_only_a_real_shortfall() {
     assert_eq!(policy.policy_gated_unpersisted, 1);
 }
 
+/// A summary noted twice keeps no reason beside a state other than the skipped one: a
+/// skip's reason is dropped when a later note writes another state, and a later skip
+/// writes its own.
+#[test]
+fn receipts_renote_drops_a_stale_degrade_reason() {
+    let subject = Path::new("Sub.lean");
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    let mut out = serde_json::json!({});
+    super::note_receipts_persisted(
+        &mut out,
+        false,
+        super::ReceiptsPersistence::SkippedDegraded,
+        Some(reason),
+        subject,
+    );
+    assert_eq!(out["degrade_reason"], reason);
+    super::note_receipts_persisted(
+        &mut out,
+        false,
+        super::ReceiptsPersistence::Partial,
+        None,
+        subject,
+    );
+    assert_receipts_fields(&out, false, "partial");
+    assert!(out.get("degrade_reason").is_none(), "stale reason kept: {out}");
+    super::note_receipts_persisted(
+        &mut out,
+        false,
+        super::ReceiptsPersistence::SkippedDegraded,
+        Some(reason),
+        subject,
+    );
+    assert_eq!(out["degrade_reason"], reason);
+}
+
+/// The `--emit-olean` con-leche fallback's re-note: a summary the verifier wrote as
+/// stored reads (false, partial) once the fallback published any shard under the standard
+/// keys, which a repeat con-leche run does not read; a fallback that published nothing
+/// leaves the summary as it was, and so does a summary already reading a degrade skip.
+#[test]
+fn con_leche_fallback_reports_standard_keyed_receipts_as_not_persisted() {
+    let subject = Path::new("Sub.lean");
+    let stored = || {
+        serde_json::json!({
+            "receipts_persisted": true, "receipts_persistence": "stored"
+        })
+    };
+    let mut out = stored();
+    super::note_con_leche_fallback_receipts(&mut out, 2, subject);
+    assert_receipts_fields(&out, false, "partial");
+    let mut out = stored();
+    super::note_con_leche_fallback_receipts(&mut out, 0, subject);
+    assert_receipts_fields(&out, true, "stored");
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    let mut out = serde_json::json!({});
+    super::note_receipts_persisted(
+        &mut out,
+        false,
+        super::ReceiptsPersistence::SkippedDegraded,
+        Some(reason),
+        subject,
+    );
+    super::note_con_leche_fallback_receipts(&mut out, 2, subject);
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], reason);
+}
+
 #[test]
 fn declaration_identity_rejects_mislabeled_shards_and_unavailable_elaboration() {
     let dir = session_fixture_root().join(format!(
