@@ -1947,7 +1947,9 @@ mod check_ownership {
     /// The split-row persist predicate finds the marker wherever it sits in a dep entry,
     /// the same rule the key predicate and the store's gates use: a derived form that embeds
     /// a marked component mid-entry still gates the row. Controls: a front-marked entry
-    /// gates, an unmarked list does not, and the split flag alone gates.
+    /// gates, an unmarked list does not, and the split flag alone gates. (The reason such
+    /// an entry names is the marker reader's contract, pinned beside it; this cell reads
+    /// the predicate alone.)
     #[test]
     fn degrade_marker_mid_entry_gates_the_split_row() {
         let mid = format!("deadbeef:{INVALID_SEARCH_DIRS_PREFIX}:invalid_project_lib_dirs:feed-1:call0");
@@ -1955,7 +1957,6 @@ mod check_ownership {
             split_row_degraded(std::slice::from_ref(&mid), false),
             "a dep entry whose marker sits mid-string must gate the split row"
         );
-        assert_eq!(degrade_reason_in(&mid), Some("invalid_project_lib_dirs"));
         let front = format!("{INVALID_SEARCH_DIRS_PREFIX}:invalid_project_lib_dirs:feed-1:call0");
         assert!(split_row_degraded(std::slice::from_ref(&front), false), "control: front-marked");
         let clean = ["abc123".to_string(), "def456".to_string()];
