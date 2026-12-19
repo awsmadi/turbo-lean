@@ -3275,11 +3275,11 @@ pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
 pub(super) fn target_src_dir(r: Result<PathBuf>, slot: &mut Option<(RefusalClass, String)>, is_root_pkg: bool, loc: &dyn Fn() -> String) -> Result<Option<PathBuf>> {
     match r {
         Err(e) if is_root_pkg => {
-            // The one direct slot write outside `unsupported_lake_field`: every reason funneled
-            // here is a `srcDir` the path reader refused (an expression it does not evaluate, a
-            // string it does not decode, or a path the containment rule keeps inside the
-            // package), which real lake reads, so it is recorded as can't-model.
-            slot.get_or_insert((RefusalClass::CantModel, format!("{} in {}", format!("{e:#}").trim_end_matches(": fail-closed static Lake config gate"), loc())));
+            // The one direct slot write outside `unsupported_lake_field`, recorded as a soundness
+            // refusal: a refused `srcDir` changes which sources the model verified against what
+            // lake builds, so the trusted stock-lake fallback must not re-enact it (the class
+            // `buildType` is in); a default target or a module it resolves stays fatal.
+            slot.get_or_insert((RefusalClass::Soundness, format!("{} in {}", format!("{e:#}").trim_end_matches(": fail-closed static Lake config gate"), loc())));
             Ok(None)
         }
         r => r.map(Some),
@@ -6232,8 +6232,9 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                 }
                 // Can't-model, stated: the line-based field reader cannot model a `;` inside a
                 // declaration block (on the root the guard already refuses `;` and the wrap marks
-                // it; a dependency's reaches here), nor a multi-line string in a field below.
-                // Real lake reads both, so all three refusals carry the marker.
+                // it; a dependency's reaches here), nor a dependency's multi-line string in a
+                // field below. Real lake reads both, so these refusals carry the marker; the
+                // root's multi-line string stays fatal (see there).
                 if tokens_per_line.get(line_no - 1).is_some_and(|l| l.contains(&";")) {
                     return Err(RefusalClass::CantModel.mint(format!("Unsupported Lean syntax in {}: `;` inside declaration block at line {line_no}: fail-closed static Lake config gate", lean_path.display())));
                 }
@@ -6277,7 +6278,12 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     anyhow::bail!("Unclosed array expression for `{}` in {} starting at line {}", key, lean_path.display(), line_no);
                 }
                 if (line_no - 1..i).any(|l| multiline_lines.contains(&l)) {
-                    return Err(RefusalClass::CantModel.mint(format!("Unsupported multi-line string in field `{}` in {} at line {}: fail-closed static Lake config gate", key, lean_path.display(), line_no)));
+                    // The root's stays fatal and unmarked: the guard reads no identifiers inside
+                    // string text, so the trusted stock-lake fallback would run a root file whose
+                    // identifiers were not verifiably scanned. A dependency's is the parser's
+                    // can't-model limit and carries the marker.
+                    let class = if is_root_pkg { RefusalClass::Soundness } else { RefusalClass::CantModel };
+                    return Err(class.mint(format!("Unsupported multi-line string in field `{}` in {} at line {}: fail-closed static Lake config gate", key, lean_path.display(), line_no)));
                 }
                 let location = || format!("{} at line {}", lean_path.display(), line_no);
                 let check_other = |own: &mut bool, u: &mut Option<(RefusalClass, String)>, nu: &mut Option<String>, lu: &mut Option<String>, sc: LakeScope, k: &str, v: &str| -> Result<()> {
@@ -8155,9 +8161,9 @@ pub(super) fn finalize_package_config(
         let libs = pkg.libs.iter().map(|l| (l.unsupported.as_ref(), selected(&l.name, l.is_default_target)));
         if let Some((class, why)) = libs.chain(pkg.exes.iter().map(|e| (e.unsupported.as_ref(), selected(&e.name, e.is_default_target)))).find_map(|(w, sel)| w.filter(|_| sel)) {
             let _ = c_abi::verify_static_lake_config(true, true, false, false);
-            // By the recorded class, as every consumer of a slot: this refusal surfaces while
-            // the root resolves, so a can't-model record (a `srcDir` the path reader refused)
-            // reaches the trusted stock-lake guard's fallback.
+            // By the recorded class, as every consumer of a slot. This refusal surfaces while the
+            // root resolves, where the trusted stock-lake guard reads the marker; the slot's only
+            // writer here (`target_src_dir`) records a soundness refusal, so it stays fatal.
             return Err(class.mint(format!("{why} (a default target): fail-closed static Lake config gate")));
         }
     }
@@ -8360,8 +8366,8 @@ pub(crate) fn resolve_package_lean_lib_dir(pkg_root: &Path, config_file: Option<
 /// fallback. The marker is opt-in, minted with its refusal message only through
 /// `RefusalClass::mint` at the can't-model sites (`unsupported_lake_field` under
 /// `RefusalClass::CantModel`, which `reject_pkg_decl` and every unknown-field path funnel
-/// through, the lexical guard's wrap, the block parser's `;` and multi-line string refusals,
-/// and the consumers that refuse from a recorded slot by its class), so every unclassified
+/// through, the lexical guard's wrap, the block parser's `;` and dependency multi-line string
+/// refusals, and the consumers that refuse from a recorded slot by its class), so every unclassified
 /// error stays fatal by default: I/O and permission failures,
 /// soundness refusals, and any bail nobody classified. The cost is that a can't-model bail
 /// outside those sites fails a trusted project loudly until it is tagged.
@@ -16228,16 +16234,25 @@ mod tests {
         Ok(())
     }
 
-    /// A multi-line string in a field (the guard collects these rather than refusing them)
-    /// reaches the block parser on the root and on a dependency alike, and carries the marker.
+    /// A dependency's multi-line string in a field (the guard collects these rather than
+    /// refusing them) reaches the block parser and carries the marker.
     #[test]
     fn dep_multiline_string_in_field_carries_marker() -> Result<()> {
         let body = "import Lake\nopen Lake DSL\npackage demo where\n  srcDir := \"s\\\n    rc\"\n";
-        for root in [false, true] {
-            let (msg, marked) = lean_config_refusal(&format!("blk-mls-{root}"), body, root)?;
-            assert!(msg.contains("Unsupported multi-line string in field `srcDir`") && msg.contains("at line 4: fail-closed static Lake config gate"), "root {root}: {msg}");
-            assert!(marked, "a multi-line string in a field is a can't-model refusal (root {root}): {msg}");
-        }
+        let (msg, marked) = lean_config_refusal("blk-mls-dep", body, false)?;
+        assert!(msg.contains("Unsupported multi-line string in field `srcDir`") && msg.contains("at line 4: fail-closed static Lake config gate"), "{msg}");
+        assert!(marked, "a dependency's multi-line string in a field is a can't-model refusal: {msg}");
+        Ok(())
+    }
+
+    /// The root's multi-line string in a field stays fatal and unmarked: the guard reads no
+    /// identifiers inside string text, so the trusted stock-lake fallback must not run the file.
+    #[test]
+    fn root_multiline_string_in_field_stays_unmarked() -> Result<()> {
+        let body = "import Lake\nopen Lake DSL\npackage demo where\n  srcDir := \"s\\\n    rc\"\n";
+        let (msg, marked) = lean_config_refusal("blk-mls-root", body, true)?;
+        assert!(msg.contains("Unsupported multi-line string in field `srcDir`") && msg.contains("at line 4: fail-closed static Lake config gate"), "the same arm on the root: {msg}");
+        assert!(!marked, "the root's multi-line string refusal stays unmarked: {msg}");
         Ok(())
     }
 
@@ -16286,9 +16301,10 @@ mod tests {
         res
     }
 
-    /// A dependency's refusal slot records the class its record site stated beside the reason:
-    /// a known field at a refused value is a soundness refusal, an unknown field a can't-model
-    /// one, and an unread input's record moves onto the package with its class.
+    /// A refusal slot records the class its record site stated beside the reason: on a
+    /// dependency, a known field at a refused value is a soundness refusal, an unknown field a
+    /// can't-model one, and an unread input's record moves onto the package with its class; a
+    /// root target's refused `srcDir` is a soundness refusal.
     #[test]
     fn dep_slot_carries_refusal_class() -> Result<()> {
         let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-dep-slot-class-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
@@ -16300,6 +16316,10 @@ mod tests {
         fs::write(&tf, "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\nzzz_unknown = 1\n")?;
         let pkg = parse_lakefile_toml(&dir.0, &tf, false)?;
         assert!(matches!(&pkg.libs[0].unsupported, Some((RefusalClass::CantModel, w)) if w.contains("zzz_unknown")), "{:?}", pkg.libs[0].unsupported);
+        fs::write(&tf, "name = \"app\"\ndefaultTargets = [\"Lib\"]\n[[lean_lib]]\nname = \"Lib\"\n[[lean_lib]]\nname = \"Sib\"\nsrcDir = \"..\"\n")?;
+        let pkg = parse_lakefile_toml(&dir.0, &tf, true)?;
+        let sib = pkg.libs.iter().find(|l| l.name == "Sib").context("Sib")?;
+        assert!(matches!(&sib.unsupported, Some((RefusalClass::Soundness, w)) if w.contains("free of `..`")), "{:?}", sib.unsupported);
         let lf = dir.0.join("lakefile.lean");
         fs::create_dir_all(dir.0.join("Data"))?;
         fs::write(&lf, "import Lake\nopen Lake DSL\npackage dep\ninput_dir depSources where\n  path := \"Data\"\n  followSymlinks := true\n")?;
@@ -16376,11 +16396,12 @@ mod tests {
         Ok(())
     }
 
-    /// A root default target whose `srcDir` the path reader refused fails the parse with its
-    /// recorded can't-model class, so the trusted stock-lake guard's fallback takes it; the same
-    /// target left unselected still parses.
+    /// A root default target whose `srcDir` the path reader refused fails the parse unmarked:
+    /// its recorded soundness class keeps the trusted stock-lake guard fatal, since a refused
+    /// `srcDir` changes which sources the model verified. The same target left unselected still
+    /// parses.
     #[test]
-    fn root_default_target_refused_src_dir_carries_marker() -> Result<()> {
+    fn root_default_target_refused_src_dir_stays_unmarked() -> Result<()> {
         let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-root-dt-srcdir-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
         fs::create_dir_all(&dir.0)?;
         let tf = dir.0.join("lakefile.toml");
@@ -16392,7 +16413,7 @@ mod tests {
         let err = parse_lakefile_toml(&dir.0, &tf, true).err().context("a selected refused target must fail")?;
         let text = format!("{err:#}");
         assert!(text.contains("free of `..`") && text.contains("(a default target): fail-closed static Lake config gate"), "the default-target refusal: {text}");
-        assert!(err.downcast_ref::<UnmodeledLakeConfig>().is_some(), "the refusal mints by its recorded class: {text}");
+        assert!(err.downcast_ref::<UnmodeledLakeConfig>().is_none(), "a soundness record keeps the default-target refusal unmarked: {text}");
         Ok(())
     }
 
