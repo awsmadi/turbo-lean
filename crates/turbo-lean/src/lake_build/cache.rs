@@ -744,8 +744,8 @@ pub(crate) enum DegradeReason {
     InvalidCallerLeanPath,
     InvalidProjectLibDirs,
     InvalidCallerLeanPathEntry,
-    /// The explicit search path is the remote resolver's sentinel, its in-band answer for a
-    /// remote search path that did not resolve. The cause is whatever the resolver's own
+    /// The explicit search path carries the remote resolver's sentinel, its in-band answer for
+    /// a remote search path that did not resolve. The cause is whatever the resolver's own
     /// warning named (the caller's value, the project's dirs, a store read), so this names
     /// the sentinel and points there, never at the caller's `LEAN_PATH`.
     RemoteSearchPathSentinel,
@@ -754,15 +754,21 @@ pub(crate) enum DegradeReason {
     /// could not see past it. Its entry is `<marker>:<this tag>:<module>`, and the walk's belt
     /// adds a per-call one.
     UndecodedOleanImports,
+    /// The explicit search path carries a NUL byte but not the remote resolver's sentinel (a
+    /// request's or an argument's value that never passed through the resolver, say). No real
+    /// `LEAN_PATH` can hold a NUL, so it degrades; the reason names what was seen and blames
+    /// no source.
+    ExplicitSearchPathNulByte,
 }
 
 impl DegradeReason {
-    pub(crate) const ALL: [DegradeReason; 5] = [
+    pub(crate) const ALL: [DegradeReason; 6] = [
         DegradeReason::InvalidCallerLeanPath,
         DegradeReason::InvalidProjectLibDirs,
         DegradeReason::InvalidCallerLeanPathEntry,
         DegradeReason::RemoteSearchPathSentinel,
         DegradeReason::UndecodedOleanImports,
+        DegradeReason::ExplicitSearchPathNulByte,
     ];
 
     /// The persisted spelling. Wire and store format: never edit a returned string.
@@ -773,6 +779,7 @@ impl DegradeReason {
             DegradeReason::InvalidCallerLeanPathEntry => "invalid_caller_lean_path_entry",
             DegradeReason::RemoteSearchPathSentinel => "remote_search_path_sentinel",
             DegradeReason::UndecodedOleanImports => "undecoded_olean_imports",
+            DegradeReason::ExplicitSearchPathNulByte => "explicit_search_path_nul_byte",
         }
     }
 
@@ -796,18 +803,43 @@ impl std::fmt::Display for DegradeReason {
 /// parse names only these, so a marked string whose second segment is a digest (a
 /// derivation's re-prepended marker) reads as unknown, never as a cause.
 #[cfg(test)]
-pub(crate) const KNOWN_DEGRADE_REASONS: [&str; 5] = [
+pub(crate) const KNOWN_DEGRADE_REASONS: [&str; 6] = [
     DegradeReason::InvalidCallerLeanPath.as_str(),
     DegradeReason::InvalidProjectLibDirs.as_str(),
     DegradeReason::InvalidCallerLeanPathEntry.as_str(),
     DegradeReason::RemoteSearchPathSentinel.as_str(),
     DegradeReason::UndecodedOleanImports.as_str(),
+    DegradeReason::ExplicitSearchPathNulByte.as_str(),
 ];
 
 /// The interface walk's entry for `module`, an `.olean` whose import header did not decode and
 /// whose imports no source header supplied: the hash list it lands in is import-blind past it.
 fn undecoded_olean_imports_entry(module: &str) -> String {
     format!("{INVALID_SEARCH_DIRS_PREFIX}:{}:{module}", DegradeReason::UndecodedOleanImports)
+}
+
+/// How an explicit search path degrades, if it does, and the warning's cause text. Any NUL
+/// byte degrades (`is_invalid_lean_path`: no real `LEAN_PATH` holds one). The reason names
+/// what the value carries. It is the remote resolver's sentinel only when the sentinel itself
+/// is in the value (alone or spliced between entries), since then the resolver's own warning
+/// already named the cause. Any other NUL takes the neutral reason, because such a value (a
+/// request's or an argument's) may never have passed through the resolver, whose warning would
+/// then not exist.
+fn explicit_lean_path_degrade(s: &str) -> Option<(DegradeReason, &'static str)> {
+    if !crate::module_builder::is_invalid_lean_path(s) {
+        return None;
+    }
+    Some(if s.contains(crate::module_builder::INVALID_LEAN_PATH_SENTINEL) {
+        (
+            DegradeReason::RemoteSearchPathSentinel,
+            "the explicit search path is the remote resolver's sentinel; the resolver's own warning names why the remote search path did not resolve",
+        )
+    } else {
+        (
+            DegradeReason::ExplicitSearchPathNulByte,
+            "the explicit search path carries a NUL byte but not the remote resolver's sentinel; no real LEAN_PATH can hold one",
+        )
+    })
 }
 
 /// The reason named for a marked string whose reason segment is none of the known tags
@@ -974,18 +1006,13 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
         }
     };
     let caller_lp = match lean_path.filter(|s| !s.is_empty()) {
-        // An explicit value that is (or carries) the remote resolver's sentinel is that
-        // resolver's in-band failure answer, never a search path, so it degrades rather
-        // than dropping under a healthy key. It degrades under its own reason: the cause is
-        // whatever the resolver's own warning already named, and the caller may have set no
-        // LEAN_PATH at all.
-        Some(s) if crate::module_builder::is_invalid_lean_path(s) => Err((
-            DegradeReason::RemoteSearchPathSentinel,
-            anyhow::anyhow!(
-                "the explicit search path is the remote resolver's sentinel; the resolver's own warning names why the remote search path did not resolve"
-            ),
-        )),
-        Some(s) => Ok(Some(s.to_string())),
+        // An explicit value carrying a NUL byte is never a search path, so it degrades rather
+        // than dropping under a healthy key, under the reason `explicit_lean_path_degrade`
+        // names for what it carries.
+        Some(s) => match explicit_lean_path_degrade(s) {
+            Some((reason, why)) => Err((reason, anyhow::anyhow!("{why}"))),
+            None => Ok(Some(s.to_string())),
+        },
         None => crate::module_builder::caller_lean_path_utf8()
             .map_err(|e| (DegradeReason::InvalidCallerLeanPath, e)),
     };
@@ -3112,6 +3139,41 @@ mod slice1a_tests {
         resolve_project_config_with_trust, verify_imported_package_module_source_hygiene,
         DepImportMemo, ImportSite, LakeClosureCache,
     };
+
+    /// An explicit search path's degrade reason names what the value carries: the remote
+    /// resolver's sentinel only when the sentinel itself is in it, any other NUL byte the
+    /// neutral reason, and no NUL no degrade. Every input is derived by expression from the
+    /// sentinel constant or a plain path, so the cells follow the constant if it changes.
+    #[test]
+    fn explicit_lean_path_degrade_blames_the_sentinel_only_when_it_is_carried() {
+        let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+        let reason = |s: &str| explicit_lean_path_degrade(s).map(|(r, _)| r);
+        // `sentinel` alone, and `format!("/a:{sentinel}:/b")`: the sentinel spliced between
+        // real entries still carries it.
+        for carried in [sentinel.to_string(), format!("/a:{sentinel}:/b")] {
+            assert_eq!(
+                reason(&carried),
+                Some(DegradeReason::RemoteSearchPathSentinel),
+                "a value carrying the sentinel names the sentinel: {carried:?}"
+            );
+        }
+        // `sentinel[1..]`: the sentinel's NUL-led head dropped (one byte, a char boundary), so
+        // its trailing NUL remains while the sentinel does not; `"/a\0/b"`: a stray NUL in a path.
+        for stray in [sentinel[1..].to_string(), "/a\0/b".to_string()] {
+            assert!(crate::module_builder::is_invalid_lean_path(&stray), "control: {stray:?} carries a NUL");
+            assert!(!stray.contains(sentinel), "control: {stray:?} does not carry the sentinel");
+            assert_eq!(
+                reason(&stray),
+                Some(DegradeReason::ExplicitSearchPathNulByte),
+                "a NUL without the sentinel takes the neutral reason, never the sentinel's: {stray:?}"
+            );
+            let why = explicit_lean_path_degrade(&stray).map(|(_, why)| why).unwrap_or_default();
+            assert!(why.contains("NUL byte") && !why.contains("resolver's own warning"), "the cause text names what was seen: {why}");
+        }
+        // `sentinel.replace('\0', "")`: the sentinel's text with no NUL is an ordinary value.
+        assert_eq!(reason(&sentinel.replace('\0', "")), None, "no NUL, no degrade");
+        assert_eq!(reason("/a:/b"), None, "control: a plain search path does not degrade");
+    }
 
     #[test]
     fn pkg_authority_and_exe_roots_fail_closed_cold_and_warm() -> Result<()> {

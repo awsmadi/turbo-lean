@@ -1806,8 +1806,9 @@ mod check_ownership {
     /// own reason, never the caller's `LEAN_PATH`), in the search key and in the hash list a
     /// split records its reason from. Both halves read the same inputs, with an empty project
     /// dir (the healthy no-project state, pinned by the sibling below), so the sentinel is the
-    /// only cause either degrade can have. Control: a NUL-free relative non-dir entry still
-    /// drops without degrading.
+    /// only cause either degrade can have. A stray NUL without the sentinel degrades under the
+    /// neutral reason instead. Control: a NUL-free relative non-dir entry still drops without
+    /// degrading.
     #[test]
     fn explicit_sentinel_lean_path_mints_the_remote_sentinel_degrade() {
         let _env_guard = crate::pack::tests::env_test_lock()
@@ -1829,6 +1830,14 @@ mod check_ownership {
             "the sentinel as an explicit lean path must mint the remote-sentinel degrade: {key:?}"
         );
         assert!(dirs.is_empty(), "a degraded resolve serves no dirs: {dirs:?}");
+        // `"/a\0/b"`: a NUL that is not the sentinel, as a request's or an argument's value.
+        let (stray_dirs, stray_key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), Some("/a\0/b"));
+        assert_eq!(
+            degrade_reason_in(&stray_key),
+            Some("explicit_search_path_nul_byte"),
+            "a stray NUL degrades under the neutral reason, never the sentinel's: {stray_key:?}"
+        );
+        assert!(stray_dirs.is_empty(), "a degraded resolve serves no dirs: {stray_dirs:?}");
         let hashes = compute_imported_olean_interface_hashes(
             "import App\n",
             Path::new(""),
@@ -2059,6 +2068,7 @@ mod check_ownership {
             "invalid_caller_lean_path_entry",
             "remote_search_path_sentinel",
             "undecoded_olean_imports",
+            "explicit_search_path_nul_byte",
         ];
         assert_eq!(DegradeReason::ALL.map(DegradeReason::as_str), wire);
         assert_eq!(KNOWN_DEGRADE_REASONS, wire);
