@@ -46,6 +46,357 @@ fn whole_file_fresh_read_degrade_mismatch_bails() {
     );
 }
 
+/// The persistence fields every summary carries, and the pairing the helper allows.
+fn assert_receipts_fields(out: &serde_json::Value, want_persisted: bool, want_state: &str) {
+    assert_eq!(
+        out["receipts_persisted"], want_persisted,
+        "receipts_persisted of {out}"
+    );
+    assert_eq!(
+        out["receipts_persistence"], want_state,
+        "receipts_persistence of {out}"
+    );
+    assert_eq!(
+        out.get("degrade_reason").is_some(),
+        want_state == "skipped_degraded",
+        "the degrade reason rides exactly the skipped state: {out}"
+    );
+}
+
+fn marked_test_key(reason: &str) -> String {
+    format!(
+        "{}:{reason}:fixture-hex",
+        crate::lake_build::INVALID_SEARCH_DIRS_PREFIX
+    )
+}
+
+/// Each legal (persisted, state) pairing sets both fields, and only the skipped state
+/// carries the reason into the JSON.
+#[test]
+fn note_receipts_persisted_sets_both_fields_for_every_legal_pairing() {
+    let subject = Path::new("Pairing.lean");
+    let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
+    for (persisted, state, degrade_reason, want) in [
+        (true, ReceiptsPersistence::Stored, None, "stored"),
+        (true, ReceiptsPersistence::NotDue, None, "not_due"),
+        (false, ReceiptsPersistence::NotDue, None, "not_due"),
+        (false, ReceiptsPersistence::SkippedDegraded, Some(reason), "skipped_degraded"),
+        (false, ReceiptsPersistence::Partial, None, "partial"),
+    ] {
+        let mut out = serde_json::json!({});
+        assert_eq!(
+            note_receipts_persisted(&mut out, persisted, state, degrade_reason, subject),
+            persisted
+        );
+        assert_receipts_fields(&out, persisted, want);
+        assert_eq!(out.get("degrade_reason").and_then(|v| v.as_str()), degrade_reason);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "illegal receipts pairing")]
+fn note_receipts_persisted_refuses_a_false_stored_claim() {
+    let mut out = serde_json::json!({});
+    note_receipts_persisted(
+        &mut out,
+        false,
+        ReceiptsPersistence::Stored,
+        None,
+        Path::new("Illegal.lean"),
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "illegal receipts pairing")]
+fn note_receipts_persisted_refuses_a_true_skipped_claim() {
+    let mut out = serde_json::json!({});
+    note_receipts_persisted(
+        &mut out,
+        true,
+        ReceiptsPersistence::SkippedDegraded,
+        Some("r"),
+        Path::new("Illegal.lean"),
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "illegal receipts pairing")]
+fn note_receipts_persisted_refuses_a_true_partial_claim() {
+    let mut out = serde_json::json!({});
+    note_receipts_persisted(
+        &mut out,
+        true,
+        ReceiptsPersistence::Partial,
+        None,
+        Path::new("Illegal.lean"),
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "the degrade reason rides exactly the skipped_degraded state")]
+fn note_receipts_persisted_refuses_a_reason_without_the_skip() {
+    let mut out = serde_json::json!({});
+    note_receipts_persisted(
+        &mut out,
+        false,
+        ReceiptsPersistence::NotDue,
+        Some("r"),
+        Path::new("Illegal.lean"),
+    );
+}
+
+/// The single-class owed-first rule, all eight cells, with the arm each stands for:
+/// nothing owed reads true whatever the env; a policy gate dominates a degrade (a hygiene
+/// deferral, the kernel-audit arm, a sorry-bearing `--decl`), and reads false because the
+/// next run verifies again; only an owed, storable publish the degrade skipped reads
+/// skipped.
+#[test]
+fn receipts_outcome_is_owed_first_then_policy_then_degrade() {
+    use ReceiptsPersistence::{NotDue, SkippedDegraded, Stored};
+    for ((owed, policy_stores, degraded), want) in [
+        ((false, false, false), (true, NotDue)),
+        ((false, true, false), (true, NotDue)),
+        ((false, true, true), (true, NotDue)),
+        ((false, false, true), (true, NotDue)),
+        ((true, false, false), (false, NotDue)),
+        ((true, false, true), (false, NotDue)),
+        ((true, true, true), (false, SkippedDegraded)),
+        ((true, true, false), (true, Stored)),
+    ] {
+        assert_eq!(
+            receipts_outcome(owed, policy_stores, degraded),
+            want,
+            "owed={owed} policy_stores={policy_stores} degraded={degraded}"
+        );
+    }
+}
+
+/// The two-class rule a run with both clean and policy verifies reports by (the sharded
+/// modulo-sorry arm), all eight cells: a degrade decides whenever a storable verify was
+/// skipped, even beside sorry verifies; a sorry verify otherwise reads (false, not_due),
+/// even beside stored clean ones, because the next run verifies it again.
+#[test]
+fn receipts_outcome_by_class_lets_a_degrade_blame_only_the_storable_class() {
+    use ReceiptsPersistence::{NotDue, SkippedDegraded, Stored};
+    for ((storable, policy, degraded), want) in [
+        ((false, false, false), (true, NotDue)),
+        ((false, false, true), (true, NotDue)),
+        ((false, true, false), (false, NotDue)),
+        ((false, true, true), (false, NotDue)),
+        ((true, false, false), (true, Stored)),
+        ((true, false, true), (false, SkippedDegraded)),
+        ((true, true, false), (false, NotDue)),
+        ((true, true, true), (false, SkippedDegraded)),
+    ] {
+        assert_eq!(
+            receipts_outcome_by_class(storable, policy, degraded),
+            want,
+            "storable={storable} policy={policy} degraded={degraded}"
+        );
+    }
+}
+
+/// The reason rides the skip only: a supplied reason reaches the JSON, the unknown-tag
+/// belt fills in when the arm has none, and a policy gate over a degraded env names no
+/// reason.
+#[test]
+fn note_receipts_outcome_names_a_reason_only_on_the_skip() {
+    let subject = Path::new("Outcome.lean");
+    let reason = crate::lake_build::DEGRADE_REASON_INVALID_CALLER_LEAN_PATH;
+    let mut out = serde_json::json!({});
+    assert!(!note_receipts_outcome(&mut out, true, true, true, Some(reason), subject));
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], reason);
+    let mut out = serde_json::json!({});
+    assert!(!note_receipts_outcome(&mut out, true, true, true, None, subject));
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], crate::lake_build::UNKNOWN_DEGRADE_REASON);
+    let mut out = serde_json::json!({});
+    assert!(!note_receipts_outcome(&mut out, true, false, true, Some("r"), subject));
+    assert_receipts_fields(&out, false, "not_due");
+    let mut out = serde_json::json!({});
+    assert!(note_receipts_outcome(&mut out, false, true, true, Some("r"), subject));
+    assert_receipts_fields(&out, true, "not_due");
+}
+
+/// A keyed remote arm's note reads the wire keys, never a split flag: a marker sitting
+/// mid-key (the client-attested form) is found and its reason named, a marker whose
+/// reason segment is no known tag still reads skipped and names the unknown tag, and a
+/// healthy batch reads stored.
+#[test]
+fn wire_receipts_note_derives_from_the_keys() {
+    let subject = Path::new("Wire.lean");
+    let item = |k: &str| pack::CheckShardBatchItem {
+        shard_key: k.to_string(),
+        decl_name: "W.t".to_string(),
+        prefix_env_hash: String::new(),
+        stmt_hash: String::new(),
+        proof_hash: String::new(),
+        expected_kernel_type_hash: None,
+    };
+    let mut out = serde_json::json!({});
+    assert!(note_wire_receipts_persisted(&mut out, &[item("healthy-key")], subject));
+    assert_receipts_fields(&out, true, "stored");
+    let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
+    let mid_string = pack::client_attested_receipt_key(&marked_test_key(reason));
+    let items = [item("healthy-key"), item(&mid_string)];
+    assert!(wire_items_degraded(&items));
+    let mut out = serde_json::json!({});
+    assert!(!note_wire_receipts_persisted(&mut out, &items, subject));
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], reason);
+    let foreign = [item(&marked_test_key("not-a-known-tag"))];
+    let mut out = serde_json::json!({});
+    assert!(!note_wire_receipts_persisted(&mut out, &foreign, subject));
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], crate::lake_build::UNKNOWN_DEGRADE_REASON);
+}
+
+/// The directory summary's persistence JSON, driven through the fold and the shared note
+/// exactly as both directory summaries call them: each case folds its sub-run summaries,
+/// adds the shard-batch facts, and asserts the emitted fields.
+#[test]
+fn directory_receipts_note_emits_the_folded_truth() {
+    use super::directory::{note_directory_receipts, WholeRunsPersistence};
+    let subject = Path::new("Dir");
+    let first = crate::lake_build::DEGRADE_REASON_INVALID_CALLER_LEAN_PATH;
+    let second = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
+    let stored = serde_json::json!({
+        "receipts_persisted": true, "receipts_persistence": "stored"
+    });
+    let nothing_owed = serde_json::json!({
+        "receipts_persisted": true, "receipts_persistence": "not_due"
+    });
+    let policy = serde_json::json!({
+        "receipts_persisted": false, "receipts_persistence": "not_due"
+    });
+    let skip = |reason: &str| {
+        serde_json::json!({
+            "receipts_persisted": false,
+            "receipts_persistence": "skipped_degraded",
+            "degrade_reason": reason
+        })
+    };
+    // (sub-runs, deferred files, shard batch degraded + reason, unmirrored, batch stored)
+    let note = |runs: &[&serde_json::Value],
+                deferred: usize,
+                batch_degraded: Option<&str>,
+                unmirrored: usize,
+                batch_stored: bool|
+     -> serde_json::Value {
+        let mut fold = WholeRunsPersistence::default();
+        for r in runs {
+            fold.absorb(r);
+        }
+        let mut out = serde_json::json!({});
+        let persisted = note_directory_receipts(
+            &mut out,
+            &fold,
+            deferred,
+            batch_degraded.is_some(),
+            batch_degraded,
+            unmirrored,
+            batch_stored,
+            subject,
+        );
+        assert_eq!(out["receipts_persisted"], persisted, "the bool returned is the bool written");
+        out
+    };
+
+    // Nothing owed anywhere: true, not_due, no counts.
+    let out = note(&[&nothing_owed], 0, None, 0, false);
+    assert_receipts_fields(&out, true, "not_due");
+    assert_eq!(out["policy_gated_unpersisted"], 0);
+    assert!(out.get("remote_unmirrored").is_none());
+    // A stored sub-run beside a nothing-owed one: stored.
+    let out = note(&[&nothing_owed, &stored], 0, None, 0, false);
+    assert_receipts_fields(&out, true, "stored");
+    // The shard batch stored its misses: stored.
+    let out = note(&[], 0, None, 0, true);
+    assert_receipts_fields(&out, true, "stored");
+    // A policy-gated sub-run beside stored work: the per-file signature, with the count.
+    let out = note(&[&stored, &policy], 0, None, 0, true);
+    assert_receipts_fields(&out, false, "not_due");
+    assert_eq!(out["policy_gated_unpersisted"], 1);
+    // A kernel-gate deferral counts the same way.
+    let out = note(&[&stored], 2, None, 0, false);
+    assert_receipts_fields(&out, false, "not_due");
+    assert_eq!(out["policy_gated_unpersisted"], 2);
+    // A remote shortfall alone flips the bool: partial, with its count.
+    let out = note(&[], 0, None, 2, true);
+    assert_receipts_fields(&out, false, "partial");
+    assert_eq!(out["remote_unmirrored"], 2);
+    // ... and it reads partial ahead of a policy-gated file.
+    let out = note(&[&policy], 0, None, 3, true);
+    assert_receipts_fields(&out, false, "partial");
+    assert_eq!(out["remote_unmirrored"], 3);
+    assert_eq!(out["policy_gated_unpersisted"], 1);
+    // A stored sub-run mixed with a later skip: the skip decides, with the FIRST reason a
+    // sub-run carried, and a skip is never counted as policy.
+    let out = note(&[&stored, &skip(first), &skip(second)], 0, None, 0, true);
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], first);
+    assert_eq!(out["policy_gated_unpersisted"], 0);
+    // A marked shard batch decides ahead of a remote shortfall, and its own reason is named
+    // ahead of a sub-run's.
+    let out = note(&[&skip(first)], 0, Some(second), 3, true);
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], second);
+}
+
+/// A sub-run summary with no persistence field broke the coverage rule: debug builds fail
+/// on it (with the egress belt's own wording) rather than reading it as persisted (the
+/// old fold's default).
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a check arm emitted a summary without its persistence fields")]
+fn directory_fold_fails_on_a_summary_without_the_field() {
+    super::directory::WholeRunsPersistence::default()
+        .absorb(&serde_json::json!({ "status": "file_verified" }));
+}
+
+/// An illegal pair from a sub-run (here a skip claimed as persisted) broke the pairing
+/// rule: debug builds fail on it rather than folding a guess.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a sub-run summary carried an illegal persistence pair")]
+fn directory_fold_fails_on_an_illegal_pair() {
+    super::directory::WholeRunsPersistence::default().absorb(&serde_json::json!({
+        "receipts_persisted": true, "receipts_persistence": "skipped_degraded"
+    }));
+}
+
+/// The fold's pair reader, every legal pair and the broken ones: a missing field, an
+/// illegal pair and the directory's own `partial` state classify as `None`, which `absorb`
+/// folds as a degrade skip in release builds (fail closed, never persisted).
+#[test]
+fn directory_fold_classifies_only_the_legal_per_file_pairs() {
+    use super::directory::{sub_run_persistence, SubRunPersistence as P};
+    for ((persisted, state), want) in [
+        ((Some(true), Some("stored")), Some(P::Stored)),
+        ((Some(true), Some("not_due")), Some(P::NothingOwed)),
+        ((Some(false), Some("not_due")), Some(P::PolicyGated)),
+        ((Some(false), Some("skipped_degraded")), Some(P::SkippedDegraded)),
+        ((None, Some("stored")), None),
+        ((Some(true), None), None),
+        ((None, None), None),
+        ((Some(false), Some("stored")), None),
+        ((Some(true), Some("skipped_degraded")), None),
+        ((Some(false), Some("partial")), None),
+        ((Some(false), Some("unknown")), None),
+    ] {
+        assert_eq!(
+            sub_run_persistence(persisted, state),
+            want,
+            "persisted={persisted:?} state={state:?}"
+        );
+    }
+}
+
 #[test]
 fn declaration_identity_rejects_mislabeled_shards_and_unavailable_elaboration() {
     let dir = session_fixture_root().join(format!(
@@ -659,17 +1010,69 @@ fn test_untrusted_cut_replay_marked_key_stores_nothing() {
     )
     .expect("an honest cut must replay under a marked key");
     assert_eq!(replayed, (0, 1), "verified, not hit");
+    // The no-store verdict through the replay's OWN read path: the SAME marked items
+    // replay again as a verify, never a hit. The direct read below could pass vacuously
+    // under a key-filtered read; this one cannot (the planted-row pin at the end shows
+    // the probe reads a marked key's row). It turns red only if BOTH belts go (the
+    // replay's own key skip and the batch entrance's marked-key filter), since the
+    // skipped write would otherwise land and serve this second replay as a hit.
+    let replayed_again = replay_untrusted_cuts_audited(
+        &mut fx.store,
+        CUTS_TOOLCHAIN,
+        "",
+        &fx.env_vars,
+        &fx.lean_bin,
+        &sandbox,
+        CUTS_PREFIX,
+        &items,
+        None,
+    )
+    .expect("the same marked items must replay again");
+    assert_eq!(
+        replayed_again,
+        (0, 1),
+        "nothing was stored for the marked key, so it verifies again"
+    );
     assert!(
         !fx.store.has_theorem_shard(&items[0].1),
         "a marked key must leave no row for the verified cut"
     );
-    // Control through the same fixture: the healthy-key replay of the same cut re-verifies
-    // (nothing was stored above) and stores, so one more replay serves a HIT — the skip
-    // above was the key's marker, not a dead store.
+    // Store-is-alive control through the same fixture: the healthy-key replay of the same
+    // cut re-verifies (nothing was stored above) and stores, so one more replay serves a
+    // HIT — the skip above was the key's marker, not a dead store.
     let stored = fx.replay(CUTS_PREFIX, &shards[..1]).expect("control replay");
     assert_eq!(stored, (0, 1), "nothing was stored, so the control re-verifies");
     let hit = fx.replay(CUTS_PREFIX, &shards[..1]).expect("control re-replay");
     assert_eq!(hit, (1, 0), "control: the persisted row serves the re-replay as a hit");
+    // The second replay's claim read straight from the tables: raw counts of the rows under
+    // the marked key, with no lookup in between that could filter them, are zero, so its
+    // (0, 1) above is what the two write belts left and not a filtered read. Control: the
+    // same counts over the healthy key the control replay stored find its rows.
+    let (label, source) = &shards[0];
+    let healthy_key = untrusted_cut_store_key(CUTS_TOOLCHAIN, &[], CUTS_PREFIX, label, source);
+    let marked_key = &items[0].1;
+    let rows_under = |key: &str| -> (i64, i64) {
+        let count = |sql: &str| -> i64 {
+            fx.store
+                .conn
+                .query_row(sql, rusqlite::params![key], |r| r.get(0))
+                .expect("count rows by key")
+        };
+        (
+            count("SELECT COUNT(*) FROM actions WHERE action_key = ?1"),
+            count("SELECT COUNT(*) FROM action_outputs WHERE action_key = ?1"),
+        )
+    };
+    let (healthy_actions, healthy_outputs) = rows_under(&healthy_key);
+    assert!(
+        healthy_actions == 1 && healthy_outputs >= 1,
+        "control: the healthy key's action and output rows count ({healthy_actions}, {healthy_outputs})"
+    );
+    assert_eq!(
+        rows_under(marked_key),
+        (0, 0),
+        "no action or output row exists under the marked key"
+    );
 }
 
 /// P1-1 end to end: `theorem target : False` is not verified by a cut over a `sorry` premise.
@@ -4188,6 +4591,9 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
                 .to_string(),
             ));
         }
+        // The positive control for the entry probe below: a remote --decl request derives
+        // its search path on this thread, so the probe counts it.
+        let resolve_probe = RemoteLeanPathProbe::new(false);
         let ok_decl_val = run_check_command_inner(
             &mut warm_store,
             true,
@@ -4202,7 +4608,15 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
             Some(remote_url.clone()),
             false,
         )?;
+        assert!(
+            resolve_probe.entries() >= 1,
+            "a remote --decl request must derive its search path where the probe counts it"
+        );
+        drop(resolve_probe);
         assert_eq!(ok_decl_val["status"], "remote_theorem_verified");
+        // The remote --decl summary carries the persistence fields from its one
+        // emission site.
+        assert_receipts_fields(&ok_decl_val, true, "stored");
         assert_eq!(count_db_rows(&warm_store), (1, 1));
         assert_eq!(count_blob_files(&warm_decl_cache), 1);
 
@@ -4251,6 +4665,7 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
         assert_eq!(first_file_val["mode"], "remote_coalesced_shards");
         assert_eq!(first_file_val["shard_hits"], 0);
         assert_eq!(first_file_val["shard_misses"], 2);
+        assert_receipts_fields(&first_file_val, true, "stored");
 
         let raw_keys: Vec<String> = split
             .shards
@@ -4283,7 +4698,13 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
         assert_eq!(second_file_val["status"], "all_shards_cached");
         assert_eq!(second_file_val["shard_hits"], 2);
         assert_eq!(second_file_val["shard_misses"], 0);
+        // Every shard hit: nothing owed (this arm used to emit no persistence field).
+        assert_receipts_fields(&second_file_val, true, "not_due");
 
+        // A warm hit answers before the remote search path is derived: with that
+        // derivation failing as a store error would, the hit still answers, and the
+        // derivation is never entered.
+        let resolve_probe = RemoteLeanPathProbe::new(true);
         let warm_remote_decl_hit = run_check_command_inner(
             &mut reuse_store,
             true,
@@ -4298,7 +4719,14 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
             Some(remote_url.clone()),
             false,
         )?;
+        assert_eq!(
+            resolve_probe.entries(),
+            0,
+            "a warm --decl hit must not derive the remote search path"
+        );
+        drop(resolve_probe);
         assert_eq!(warm_remote_decl_hit["status"], "theorem_cache_hit");
+        assert_receipts_fields(&warm_remote_decl_hit, true, "not_due");
 
         let warm_local_decl_hit = run_check_command_inner(
             &mut reuse_store,
@@ -4315,6 +4743,124 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
             false,
         )?;
         assert_eq!(warm_local_decl_hit["status"], "theorem_cache_hit");
+        assert_receipts_fields(&warm_local_decl_hit, true, "not_due");
+
+        // 5) A degraded split never goes remote, and its summary says why. Both calls go
+        //    straight to `check_single_file` with the SAME argument list (jobs 2,
+        //    parallel shards on, the mock remote), each on a fresh store with one ok
+        //    reply queued; only the split differs.
+        let push_ok_batch_reply = || {
+            let mut q = scripted.lock().unwrap_or_else(|e| e.into_inner());
+            q.clear();
+            q.push_back(MockReply::StatusBody(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "verified_count": 2,
+                    "cache_hits": 0,
+                    "elapsed_ms": 3.0,
+                    "exit_code": 0,
+                    "stdout": "",
+                    "stderr": "",
+                    "error": null,
+                    "verified_decl_types": {
+                        "PostAtt.thm1": kth1,
+                        "PostAtt.thm2": kth2
+                    }
+                })
+                .to_string(),
+            ));
+        };
+        let queued = || scripted.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let kernel_prov = crate::kernel::resolve_kernel_engine(
+            crate::kernel::resolve_kernel_selection_from_env(None)?,
+            &detect_toolchain(&canon_proj),
+        )?;
+        let direct_check = |st: &mut TurboStore, the_split: &splitter::SplitResult| {
+            let mut the_src = src.to_string();
+            let the_t0 = Instant::now();
+            super::single_file::check_single_file(
+                st,
+                true,
+                true,
+                false,
+                &kernel_prov,
+                &the_t0,
+                &mod_file,
+                &mod_file,
+                &canon_file,
+                &canon_proj,
+                toolchain,
+                &mut the_src,
+                None,
+                the_split,
+                0,
+                Some(2),
+                true,
+                Some(remote_url.as_str()),
+                false,
+                None,
+                None,
+            )
+        };
+        // 5a) Positive control: the healthy split through this argument list DOES go
+        //     remote (the queued reply is consumed, the mode is the remote one) and stores
+        //     rows, so the degraded call's untouched queue below is the degrade's doing,
+        //     never a gate this argument list turns off.
+        let healthy_direct_cache = tmp_dir.join("healthy_direct_cache");
+        let mut healthy_direct_store = TurboStore::open(Some(&healthy_direct_cache))?;
+        let rows_before_healthy = count_db_rows(&healthy_direct_store);
+        push_ok_batch_reply();
+        let healthy_val = direct_check(&mut healthy_direct_store, &split)?;
+        assert_eq!(queued(), 0, "control: the healthy split sends its request");
+        assert_eq!(healthy_val["mode"], "remote_coalesced_shards");
+        assert_receipts_fields(&healthy_val, true, "stored");
+        assert_ne!(
+            count_db_rows(&healthy_direct_store),
+            rows_before_healthy,
+            "control: the healthy remote verify mints rows"
+        );
+        // 5b) The degraded split: the one the check builds when its dep list folded a
+        //     degraded hash, so every shard key carries the marker. The call takes the
+        //     parallel arm, which reads no fresh dep list, so the split's own flag is the
+        //     only degrade input, as in a production run whose dep list degraded.
+        let degraded_cache = tmp_dir.join("degraded_split_cache");
+        let mut degraded_store = TurboStore::open(Some(&degraded_cache))?;
+        let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
+        let degraded_split = split_lean_source(src, &[marked_test_key(reason)]);
+        assert!(
+            degraded_split.deps_degraded,
+            "fixture: a marked dep hash degrades the split"
+        );
+        let rows_before_degraded = count_db_rows(&degraded_store);
+        push_ok_batch_reply();
+        let degraded_val = direct_check(&mut degraded_store, &degraded_split)?;
+        assert_eq!(queued(), 1, "a degraded split must send no remote request");
+        let local_modes = ["parallel_shards", "coalesced_shards"];
+        assert!(
+            local_modes.iter().any(|m| degraded_val["mode"] == *m),
+            "a degraded split verifies on a local shard arm: {degraded_val}"
+        );
+        assert_receipts_fields(&degraded_val, false, "skipped_degraded");
+        assert_eq!(degraded_val["degrade_reason"], reason);
+        // The store-side belt, end to end and independent of any key derivation or read
+        // filter: the store's own row counts do not move.
+        assert_eq!(
+            count_db_rows(&degraded_store),
+            rows_before_degraded,
+            "a degraded split must leave no row, raw or attested"
+        );
+        // 5c) What `persisted: false` promises: a repeat of the same degraded call finds
+        //     nothing to reuse, re-verifies every shard, and says so again.
+        let repeat_val = direct_check(&mut degraded_store, &degraded_split)?;
+        assert_eq!(queued(), 1, "the repeat sends no remote request either");
+        assert!(
+            local_modes.iter().any(|m| repeat_val["mode"] == *m),
+            "the repeat verifies on a local shard arm: {repeat_val}"
+        );
+        assert_eq!(repeat_val["shard_hits"], 0, "a degraded run leaves nothing to hit");
+        assert_receipts_fields(&repeat_val, false, "skipped_degraded");
+        assert_eq!(count_db_rows(&degraded_store), rows_before_degraded);
 
         Ok(())
     })();
@@ -4323,6 +4869,229 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
     let _ = server_handle.join();
     let _ = fs::remove_dir_all(&tmp_dir);
     test_res
+}
+
+/// A one-reply HTTP server on loopback: it answers the first request with `body` and
+/// reports how many requests it served. The accept loop is nonblocking with a deadline
+/// (the scripted mock's shape above), so a caller that never sends a request makes the
+/// join return 0 and the test go red, never hang; the request is read in full (headers,
+/// then `Content-Length` body bytes) before the reply, so no unread request bytes can turn
+/// the close into a reset the client sees before the reply.
+fn spawn_one_reply_server(
+    body: String,
+) -> std::io::Result<(String, std::thread::JoinHandle<usize>)> {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return 0;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => return 0,
+            }
+        };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let head_end = request.windows(4).position(|w| w == b"\r\n\r\n");
+            if let Some(end) = head_end {
+                let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let body_len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + body_len {
+                    break;
+                }
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => request.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        1
+    });
+    Ok((url, handle))
+}
+
+/// The offload helper under a marked wire key, end to end through its own local publish:
+/// an ok reply that type-attests every item mints a client-attested row for the healthy
+/// item and NONE for the marked one (the batch entrance refuses the marker riding inside
+/// the attested key). The healthy item is the positive control that the publish path is
+/// live. It also pins what the directory's remote claim rests on: the helper mints no row
+/// under a PLAIN key, the only form the directory lookup reads. No Lean toolchain is
+/// involved.
+#[test]
+fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
+    // The session root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_offload_marked_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let healthy_kth = "1".repeat(64);
+    let marked_kth = "2".repeat(64);
+    let item = |key: &str, decl: &str, kth: &str| pack::CheckShardBatchItem {
+        shard_key: key.to_string(),
+        decl_name: decl.to_string(),
+        prefix_env_hash: String::new(),
+        stmt_hash: String::new(),
+        proof_hash: String::new(),
+        expected_kernel_type_hash: Some(kth.to_string()),
+    };
+    let healthy_key = "healthy-shard-key";
+    let marked_key = marked_test_key(crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS);
+    let items = vec![
+        item(healthy_key, "Off.healthy", &healthy_kth),
+        item(&marked_key, "Off.marked", &marked_kth),
+    ];
+    let body = serde_json::json!({
+        "ok": true,
+        "verified_count": 2,
+        "cache_hits": 0,
+        "elapsed_ms": 1.0,
+        "exit_code": 0,
+        "stdout": "",
+        "stderr": "",
+        "error": null,
+        "verified_decl_types": {
+            "Off.healthy": healthy_kth,
+            "Off.marked": marked_kth
+        }
+    })
+    .to_string();
+    let (url, server) = spawn_one_reply_server(body)?;
+    let resp = pack::offload_check_shards_batch_http(
+        &mut store,
+        &url,
+        &items,
+        "theorem offloaded : True := trivial",
+        "trusted",
+        "leanprover/lean4:v4.36.0",
+        "",
+        &[],
+    )?;
+    assert_eq!(server.join().expect("server thread"), 1);
+    assert!(resp.ok);
+    assert!(
+        store.has_theorem_shard(&pack::client_attested_receipt_key(healthy_key)),
+        "positive control: the healthy item's attested row landed"
+    );
+    assert!(
+        !store.has_theorem_shard(&pack::client_attested_receipt_key(&marked_key)),
+        "the marked item's attested row must be refused at the entrance"
+    );
+    assert!(!store.has_theorem_shard(&marked_key));
+    assert!(
+        !store.has_theorem_shard(healthy_key),
+        "the helper mints no plain-key row, so a plain-key lookup finds none"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The remote request's search path from its one derivation (`remote_request_lean_path`):
+/// with no project lib dir a warm store's checked row serves it and counts as a hit, a cold
+/// open reads no row, and with the lib dir on disk the disk serves it without reading the
+/// row, a path dependency outside `.lake/packages` included. A project dir the resolver
+/// rejects (a `:` in it, on either branch) answers `None`, the sentinel, never a path for
+/// a request. No toolchain is involved.
+#[test]
+fn remote_request_lean_path_serves_the_row_the_disk_or_none() -> Result<()> {
+    // The session root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+    let _dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+    let root = fixture_root.join(format!(
+        "turbo_remote_lp_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let dir = root.join("proj");
+    fs::create_dir_all(&dir)?;
+    let dir = dir.canonicalize()?;
+    let store = TurboStore::open(Some(&root.join("store")))?;
+    let row_lp = dir.join("row-only/lib").to_str().expect("UTF-8 fixture").to_string();
+    let row_src = dir.join("row-only/src").to_str().expect("UTF-8 fixture").to_string();
+    store.put_lake_env(
+        &TurboStore::compute_lake_env_key(&dir),
+        &crate::lake_build::CacheFormLakeEnv::from_raw_for_tests(
+            std::collections::HashMap::from([
+                ("LEAN_PATH".to_string(), row_lp.clone()),
+                ("LEAN_SRC_PATH".to_string(), row_src),
+                ("LD_LIBRARY_PATH".to_string(), String::new()),
+            ]),
+        ),
+    )?;
+    let entries = |p: &str| p.split(':').map(PathBuf::from).collect::<Vec<_>>();
+
+    let (hit, path) = remote_request_lean_path(&store, &dir, true)?.expect("a real path");
+    assert!(hit, "a warm open with no lib dir serves the checked row: {path}");
+    assert!(entries(&path).contains(&PathBuf::from(&row_lp)), "{path}");
+    let (hit, path) = remote_request_lean_path(&store, &dir, false)?.expect("a real path");
+    assert!(!hit && !entries(&path).contains(&PathBuf::from(&row_lp)), "{path}");
+
+    let lib = dir.join(".lake/build/lib/lean");
+    fs::create_dir_all(&lib)?;
+    let (hit, path) = remote_request_lean_path(&store, &dir, true)?.expect("a real path");
+    assert!(!hit, "the disk branch reads no row, so it is never a hit: {path}");
+    assert!(entries(&path).contains(&lib), "{path}");
+    assert!(!entries(&path).contains(&PathBuf::from(&row_lp)), "{path}");
+    // A path dependency outside `.lake/packages` is on the disk branch's path too: the
+    // collector reads the manifest's packages wherever they live. (Written after the
+    // row assertions: the manifest is a config file, so it moves the env key.)
+    let dep_lib = root.join("dep/.lake/build/lib/lean");
+    fs::create_dir_all(&dep_lib)?;
+    fs::write(
+        dir.join("lake-manifest.json"),
+        r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[{"name":"dep","type":"path","dir":"../dep","inherited":false}]}"#,
+    )?;
+    let (_, path) = remote_request_lean_path(&store, &dir, true)?.expect("a real path");
+    assert!(entries(&path).contains(&dep_lib.canonicalize()?), "{path}");
+
+    // The colon case's twin on the store branch: an empty dir with no colon, no lib dir and
+    // no row answers a path on a warm open, so the colon dir's `None` below comes from the
+    // colon, not from the missing row.
+    let plain = root.join("no-colon");
+    fs::create_dir_all(&plain)?;
+    assert!(
+        remote_request_lean_path(&store, &plain, true)?.is_some(),
+        "control: the store branch answers a path for a dir the resolver accepts"
+    );
+    let colon = root.join("has:colon");
+    fs::create_dir_all(&colon)?;
+    assert!(remote_request_lean_path(&store, &colon, true)?.is_none());
+    fs::create_dir_all(colon.join(".lake/build/lib/lean"))?;
+    assert!(remote_request_lean_path(&store, &colon, true)?.is_none());
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
 }
 
 #[test]
@@ -4646,4 +5415,35 @@ fn static_preflight_refuses_bad_lakefile_and_unknown_decl_with_suggestions() {
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The sharded modulo-sorry arm's plain line (a file that used no sorry) counts every miss:
+/// a shard that verified only modulo sorry without using one is a policy verify, never
+/// stored, and the line names it beside the clean verifies, so its total matches
+/// `shard_misses` and it agrees with the JSON note, which reads (false, not_due) whenever
+/// such a verify happened.
+#[test]
+fn sharded_plain_line_counts_policy_verifies_beside_clean_ones() {
+    use super::single_file::sharded_miss_words;
+    for (clean, policy, word, want) in [
+        (2, 0, "cached", "2 misses cached"),
+        (2, 1, "cached", "3 misses (2 cached, 1 verified, not stored (policy))"),
+        (0, 1, "cached", "1 misses (0 cached, 1 verified, not stored (policy))"),
+        (
+            1,
+            2,
+            "NOT persisted",
+            "3 misses (1 NOT persisted, 2 verified, not stored (policy))",
+        ),
+    ] {
+        assert_eq!(sharded_miss_words(clean, policy, word), want, "clean={clean} policy={policy}");
+        let (persisted, state) = receipts_outcome_by_class(clean > 0, policy > 0, false);
+        if policy > 0 {
+            assert_eq!(
+                (persisted, state),
+                (false, ReceiptsPersistence::NotDue),
+                "a line that names policy verifies sits beside the note's policy pairing"
+            );
+        }
+    }
 }

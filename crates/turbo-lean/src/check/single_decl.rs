@@ -4041,6 +4041,14 @@ pub(super) fn check_single_decl(
         });
         insert_allow_sorry_fields(&mut hit_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut hit_json);
+        // A hit owes the store nothing; every cache-hit return goes through here.
+        super::note_receipts_persisted(
+            &mut hit_json,
+            true,
+            super::ReceiptsPersistence::NotDue,
+            None,
+            file,
+        );
         hit_json
     };
 
@@ -4178,13 +4186,15 @@ pub(super) fn check_single_decl(
         // This kernel-audit arm PERSISTS NOTHING by design: everything between the gate
         // and this summary only reads (the attested-receipt lookups, the audit run), so
         // the field is false by construction, healthy key or marked — reporting true
-        // off the key's health alone would claim a store this arm never made. The
-        // degrade reason still rides when the key is marked, so a degraded run names
-        // its cause here like everywhere else.
+        // off the key's health alone would claim a store this arm never made. It would
+        // not store on a healthy env either, so the truth is the policy pairing; the
+        // resolve-time warning names any degrade.
         super::note_receipts_persisted(
             &mut result,
             false,
-            crate::lake_build::degraded_search_reason(&shard_key),
+            super::ReceiptsPersistence::NotDue,
+            None,
+            file,
         );
         insert_allow_sorry_fields(&mut result, false, false, &[]);
         kernel_prov.insert_json_fields(&mut result);
@@ -4391,11 +4401,18 @@ pub(super) fn check_single_decl(
         sorry_decls.dedup();
 
         let dur_ms = t0.elapsed().as_millis() as i64;
-        if !used_sorry
+        // The arm's gate, split into its facts so the summary reports the same ones: the
+        // decl verified without a receipt (a hit returned above), a clean verify of a
+        // certifiable file is the kind this arm stores (a sorry-bearing decl, or one in a
+        // file that is not clean for certification, never is, on any env), and the ONE
+        // degrade binding skips a storable one (a marked key would be refused at the
+        // entrance).
+        let storable = !used_sorry
             && !shard_has_sorry
             && sorry_decls.is_empty()
-            && split.hygiene.is_clean_for_certification()
-        {
+            && split.hygiene.is_clean_for_certification();
+        let degraded = super::split_keys_degraded(split.deps_degraded, [shard_key.as_str()]);
+        if storable && !degraded {
             let receipt = make_attested_shard_receipt_bytes(
                 target_decl,
                 &shard.prefix_env_hash,
@@ -4489,6 +4506,14 @@ pub(super) fn check_single_decl(
             "elapsed_ms": dur_ms
         });
         kernel_prov.insert_json_fields(&mut out_json);
+        super::note_receipts_outcome(
+            &mut out_json,
+            true,
+            storable,
+            degraded,
+            super::split_degrade_reason(split),
+            file,
+        );
         crate::phase_timing::record_active_span_since("elaboration", elab_started);
         if emit_stdout {
             if json_output {
@@ -4518,7 +4543,21 @@ pub(super) fn check_single_decl(
     }
 
     if split.hygiene.is_clean_for_certification() {
-        if let Some(remote_url) = remote_http {
+        // Marked keys never go on the wire: a degraded split's key carries the marker, which
+        // the server's store refuses as the local one does, so a remote verify could seed no
+        // shared cache. One stderr line names the decline, and the local path below verifies
+        // fail-closed and reports the skip. The remote arm's ONE degrade binding: this
+        // gate, its publish gate and its summary read it.
+        let remote_degraded =
+            super::split_keys_degraded(split.deps_degraded, [shard_key.as_str()]);
+        if remote_degraded && remote_http.is_some() {
+            super::note_remote_declined_for_degrade(file, super::split_degrade_reason(split));
+        }
+        // A warm local hit answers before any remote work: the probe needs no search path,
+        // so the resolve below, and the store read inside it, runs only when a request
+        // will be sent.
+        let remote_url = remote_http.filter(|_| !remote_degraded);
+        if remote_url.is_some() {
             let remote_local_hit = db_warm_on_open
                 && (store.has_attested_decl_receipt(
                     &shard_key,
@@ -4547,6 +4586,21 @@ pub(super) fn check_single_decl(
                 }
                 return Ok(out_json);
             }
+        }
+        // The request's search path, from the one derivation the file arm shares. Its
+        // sentinel answer (None) means no request is sent: the decl verifies on the local
+        // path below, and one stderr line says the configured remote was skipped.
+        let remote_lean = match remote_url {
+            Some(_) => {
+                let lean = super::remote_request_lean_path(store, canon_dir, db_warm_on_open)?;
+                if lean.is_none() {
+                    super::note_remote_declined_for_search_path(file);
+                }
+                lean
+            }
+            None => None,
+        };
+        if let (Some(remote_url), Some((_, local_lean_path))) = (remote_url, remote_lean) {
             let elab_started = Instant::now();
             if active_src.is_empty() {
                 active_src = fs::read_to_string(&active_file)
@@ -4576,13 +4630,6 @@ pub(super) fn check_single_decl(
                 )
             };
             let endpoint = format!("{}/check-shard", remote_url.trim_end_matches('/'));
-            // The checked store-backed read, with the shared error policy: a parse failure
-            // heals to None inside the store read, so an Err is a real SQLite failure and
-            // propagates instead of silently changing the remote search path. Unlike
-            // single-file's remote arm, which runs this read only when no lib dir exists,
-            // this arm reads it unconditionally.
-            let (_, local_lean_path) =
-                crate::lake_build::remote_lean_path_from_store(store, canon_dir, db_warm_on_open)?;
 
             let fast_candidates: Vec<(&str, bool)> = fast_olean_src
                 .as_ref()
@@ -4750,24 +4797,29 @@ pub(super) fn check_single_decl(
                 .get("server_elapsed_ms")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let receipt = make_attested_shard_receipt_bytes(
-                target_decl,
-                &shard.prefix_env_hash,
-                &shard.stmt_hash,
-                &shard.proof_hash,
-                db::now_unix(),
-                Some(&attested.kernel_type_hash),
-            )?;
-            store.batch_publish_theorem_shards(
-                toolchain,
-                "trusted",
-                &[(
-                    shard_key.clone(),
-                    target_decl.to_string(),
-                    receipt,
-                    (server_elapsed_ms as i64).max(dur_ms),
-                )],
-            )?;
+            // The belt behind the entrance: this arm never publishes a marked key even if
+            // the entrance moves, and the summary reads the same binding.
+            let publish_ok = !remote_degraded;
+            if publish_ok {
+                let receipt = make_attested_shard_receipt_bytes(
+                    target_decl,
+                    &shard.prefix_env_hash,
+                    &shard.stmt_hash,
+                    &shard.proof_hash,
+                    db::now_unix(),
+                    Some(&attested.kernel_type_hash),
+                )?;
+                store.batch_publish_theorem_shards(
+                    toolchain,
+                    "trusted",
+                    &[(
+                        shard_key.clone(),
+                        target_decl.to_string(),
+                        receipt,
+                        (server_elapsed_ms as i64).max(dur_ms),
+                    )],
+                )?;
+            }
 
             let (_, out_json) = emit_remote_decl_result(
                 json_output,
@@ -4783,6 +4835,9 @@ pub(super) fn check_single_decl(
                 &shard.prefix_env_hash,
                 split.shards.len(),
                 dur_ms,
+                publish_ok,
+                super::split_degrade_reason(split),
+                file,
             )?;
             crate::phase_timing::record_active_span_since("elaboration", elab_started);
             return Ok(out_json);
@@ -4793,6 +4848,11 @@ pub(super) fn check_single_decl(
         split.hygiene.is_clean_for_certification(),
         "Internal invariant violation: dirty file reached TheoremProofCAS path for `{target_decl}`"
     );
+    // The CAS path's ONE degrade binding: every publish below (the receipt, the fission
+    // subshard publish, the fission seeds) and the summary read it, and it fails closed on
+    // the key's marker as well as the split flag, so the store's refusal of a marked key
+    // and this report always name the same condition.
+    let degraded = super::split_keys_degraded(split.deps_degraded, [shard_key.as_str()]);
 
     let local_client_hit = !shard_has_sorry
         && db_warm_on_open
@@ -5153,10 +5213,15 @@ pub(super) fn check_single_decl(
                                         per_sub_dur_ms,
                                     ));
                                 }
-                                store.batch_put_theorem_shards(
-                                    toolchain,
-                                    &newly_verified_subshards,
-                                )?;
+                                // The verify above stands; a degraded split's subshard
+                                // keys (they concatenate the marked prefix) are never
+                                // stored, so the publish skips on the arm's binding.
+                                if !degraded {
+                                    store.batch_put_theorem_shards(
+                                        toolchain,
+                                        &newly_verified_subshards,
+                                    )?;
+                                }
                                 fission_cached_subshards = cached_hits;
                                 fission_verified_subshards = uncached_subs.len();
                                 verified_via_zygote = true;
@@ -5233,8 +5298,9 @@ pub(super) fn check_single_decl(
                             // the callback never BEGINS its publish — an ECONOMY pre-skip:
                             // the store's one publish entrance refuses the marked key and
                             // stages nothing either way, so beginning would only build
-                            // receipt bytes the filter throws away.
-                            if !inflight_tx_open && !split.deps_degraded {
+                            // receipt bytes the filter throws away. It reads the CAS path's
+                            // fail-closed binding, so the skip and the summary agree.
+                            if !inflight_tx_open && !degraded {
                                 if let Ok(r_bytes) = make_attested_shard_receipt_bytes(
                                     target_decl,
                                     &shard.prefix_env_hash,
@@ -5806,19 +5872,25 @@ pub(super) fn check_single_decl(
             }
             insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
             kernel_prov.insert_json_fields(&mut out_json);
-            // The single-decl arm's publishes all ride this key's lease, which answers a
-            // stub leader for a marked key — the same marker is this summary's truth.
-            super::note_receipts_persisted(
+            // The publishes below ride this key's lease, and the store refuses a marked key
+            // at its lease and batch gates; this summary reads the CAS path's fail-closed
+            // binding above (the split flag or that same marker), so it reports what the
+            // gates did.
+            super::note_receipts_outcome(
                 &mut out_json,
-                !crate::lake_build::key_carries_degrade(&shard_key),
-                crate::lake_build::degraded_search_reason(&shard_key),
+                true,
+                true,
+                degraded,
+                super::split_degrade_reason(split),
+                file,
             );
             if inflight_tx_open {
                 store.commit_inflight_publish_for_lease(&lease.action_key)?;
-            } else if split.deps_degraded {
+            } else if degraded {
                 // Verified fail-closed above, but a receipt keyed on this computation's
-                // degraded `prefix_env_hash` (`SplitResult::deps_degraded`) can never
-                // match a later read: skip the persist, keep the verdict.
+                // degraded `prefix_env_hash` (the split flag, or the marker on its key)
+                // can never match a later read: skip the persist, keep the verdict. The
+                // skip reads the same binding as the summary above.
             } else {
                 let receipt = make_attested_shard_receipt_bytes(
                     target_decl,
@@ -5841,8 +5913,8 @@ pub(super) fn check_single_decl(
 
             if db_warm_on_open
                 // Fission seeds persist under the same degraded-keyed hashes as the
-                // receipt above, so they skip on the same flag.
-                && !split.deps_degraded
+                // receipt above, so they skip on the same binding.
+                && !degraded
                 && fission_sub_shards.len() >= 2
                 && fission_cached_subshards == 0
                 && fission_verified_subshards == 0

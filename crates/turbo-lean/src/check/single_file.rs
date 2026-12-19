@@ -30,6 +30,28 @@ pub(super) struct DeferredShardPublish {
     pub dur_ms: i64,
 }
 
+/// The miss part of the sharded modulo-sorry arm's plain verified line (the file used no
+/// sorry). A shard can still verify only modulo sorry without using one (it failed the
+/// strict check), and such a verify is never stored (policy), so when any did, the line
+/// counts every miss and names both classes: the clean verifies with `clean_word` (their
+/// own stored or skipped outcome) and the policy verifies as not stored. The total then
+/// matches `shard_misses`, and the line agrees with the JSON note, which reads
+/// (false, not_due) for that run.
+pub(super) fn sharded_miss_words(
+    clean_verified: usize,
+    policy_verified: usize,
+    clean_word: &str,
+) -> String {
+    if policy_verified == 0 {
+        format!("{clean_verified} misses {clean_word}")
+    } else {
+        format!(
+            "{} misses ({clean_verified} {clean_word}, {policy_verified} verified, not stored (policy))",
+            clean_verified + policy_verified
+        )
+    }
+}
+
 /// Gate the whole-file fresh read's compare on the cached and fresh DEGRADE STATES
 /// AGREEING. The relaxed arm (dep-independent fields only) is legal ONLY when the CACHED
 /// split was degraded too: the shard-publish gate keys on `split.deps_degraded`, so a
@@ -251,6 +273,14 @@ pub(super) fn check_single_file(
                 "elapsed_ms": elapsed_ms
             });
             kernel_prov.insert_json_fields(&mut out_json);
+            // Every shard hit: nothing was owed the store.
+            super::note_receipts_persisted(
+                &mut out_json,
+                true,
+                super::ReceiptsPersistence::NotDue,
+                None,
+                file,
+            );
             if emit_stdout {
                 if json_output {
                     println!("{}", serde_json::to_string_pretty(&out_json)?);
@@ -282,6 +312,15 @@ pub(super) fn check_single_file(
 
         if split.eligible_for_sharding && !split.shards.is_empty() {
             let now = db::now_unix();
+            // This arm's ONE degrade binding: the mint gates below and the summary both
+            // read it. A degraded split's marked keys would be filtered at the store's
+            // batch entrance, so no receipt is even built for one; `clean_verified`
+            // counts the clean verifies either way, which is what the run OWED.
+            let degraded = super::split_keys_degraded(
+                split.deps_degraded,
+                uncached_shards.iter().map(|(k, _)| k.as_str()),
+            );
+            let mut clean_verified = 0usize;
             for (shard_key, shard) in &uncached_shards {
                 let shard_has_sorry = shard_text_contains_sorry_or_admit(shard);
                 let rooted_target = shard.rooted_name();
@@ -332,21 +371,24 @@ pub(super) fn check_single_file(
                                 &expected_pair,
                             )?;
                         }
-                        let shard_dur_ms = (shard_t0.elapsed().as_millis() as i64).max(1);
-                        let receipt = make_attested_shard_receipt_bytes(
-                            shard.decl_name(),
-                            &shard.prefix_env_hash,
-                            &shard.stmt_hash,
-                            &shard.proof_hash,
-                            now,
-                            attested_kths.get(shard_key).map(String::as_str),
-                        )?;
-                        clean_batch_items.push((
-                            shard_key.clone(),
-                            shard.decl_name().to_string(),
-                            receipt,
-                            shard_dur_ms,
-                        ));
+                        clean_verified += 1;
+                        if !degraded {
+                            let shard_dur_ms = (shard_t0.elapsed().as_millis() as i64).max(1);
+                            let receipt = make_attested_shard_receipt_bytes(
+                                shard.decl_name(),
+                                &shard.prefix_env_hash,
+                                &shard.stmt_hash,
+                                &shard.proof_hash,
+                                now,
+                                attested_kths.get(shard_key).map(String::as_str),
+                            )?;
+                            clean_batch_items.push((
+                                shard_key.clone(),
+                                shard.decl_name().to_string(),
+                                receipt,
+                                shard_dur_ms,
+                            ));
+                        }
                         continue;
                     }
                 }
@@ -471,21 +513,24 @@ pub(super) fn check_single_file(
                     }
                     if !shard_has_sorry && !audit_rep.used_sorry && audit_rep.sorry_decls.is_empty()
                     {
-                        let shard_dur_ms = (shard_t0.elapsed().as_millis() as i64).max(1);
-                        let receipt = make_attested_shard_receipt_bytes(
-                            shard.decl_name(),
-                            &shard.prefix_env_hash,
-                            &shard.stmt_hash,
-                            &shard.proof_hash,
-                            now,
-                            attested_kths.get(shard_key).map(String::as_str),
-                        )?;
-                        clean_batch_items.push((
-                            shard_key.clone(),
-                            shard.decl_name().to_string(),
-                            receipt,
-                            shard_dur_ms,
-                        ));
+                        clean_verified += 1;
+                        if !degraded {
+                            let shard_dur_ms = (shard_t0.elapsed().as_millis() as i64).max(1);
+                            let receipt = make_attested_shard_receipt_bytes(
+                                shard.decl_name(),
+                                &shard.prefix_env_hash,
+                                &shard.stmt_hash,
+                                &shard.proof_hash,
+                                now,
+                                attested_kths.get(shard_key).map(String::as_str),
+                            )?;
+                            clean_batch_items.push((
+                                shard_key.clone(),
+                                shard.decl_name().to_string(),
+                                receipt,
+                                shard_dur_ms,
+                            ));
+                        }
                     } else {
                         file_used_sorry = true;
                         for sd in audit_rep.sorry_decls {
@@ -500,14 +545,13 @@ pub(super) fn check_single_file(
                 }
             }
 
-            // Degraded-persist gate, arm half (economy + honest reporting): a degraded
-            // split's marked keys would be silently filtered at the store's batch
-            // entrance, so publishing here would report `clean_shards_cached: N` and
-            // print "N clean misses cached" for receipts that were never stored.
-            // Clearing the batch makes every count below say what happened.
-            if split.deps_degraded {
-                clean_batch_items.clear();
-            }
+            // Every miss above verified (a failure bails), in one of two classes: a clean
+            // verify OWES its receipt, and a modulo-sorry verify is never stored on any env
+            // (policy), so the next run verifies it again whatever the env. A degrade
+            // blames only the clean class. The batch is empty under a degrade by
+            // construction (the mints above never built one), so `clean_shards_cached`
+            // says what was stored.
+            let policy_verified = uncached_shards.len() - clean_verified;
             if !clean_batch_items.is_empty() {
                 store.batch_publish_theorem_shards(toolchain, "trusted", &clean_batch_items)?;
             }
@@ -535,34 +579,50 @@ pub(super) fn check_single_file(
                 "elapsed_ms": dur_ms
             });
             kernel_prov.insert_json_fields(&mut out_json);
-            // This arm's publish guard is `!split.deps_degraded` (the clear above), so
-            // that is the truth the summary reports; the stderr line names the reason.
-            super::note_receipts_persisted(
+            // The facts the mint gates read: each class's count, and the arm's one degrade
+            // binding. A sorry verify reads (false, not_due), and a skipped clean verify
+            // reads skipped with the reason.
+            super::note_receipts_state(
                 &mut out_json,
-                !split.deps_degraded,
+                super::receipts_outcome_by_class(
+                    clean_verified > 0,
+                    policy_verified > 0,
+                    degraded,
+                ),
                 super::split_degrade_reason(split),
+                file,
             );
+            // The word the human lines give the CLEAN verifies is the clean class's own
+            // outcome: stored unless the degrade skipped the mint. The plain line also names
+            // the policy verifies beside them (`sharded_miss_words`), so its count matches
+            // `shard_misses`.
+            let persisted_word = if degraded && clean_verified > 0 {
+                "NOT persisted"
+            } else {
+                "cached"
+            };
             crate::phase_timing::record_active_span_since("elaboration", elab_started);
             if emit_stdout {
                 if json_output {
                     println!("{}", serde_json::to_string_pretty(&out_json)?);
                 } else if file_used_sorry {
                     println!(
-                        "[turbo-lean] VERIFIED MODULO SORRY {} ({} sorry decl(s): [{}], {} clean hits, {} clean misses cached, interface_hash={}.., {} ms)",
+                        "[turbo-lean] VERIFIED MODULO SORRY {} ({} sorry decl(s): [{}], {} clean hits, {} clean misses {}, interface_hash={}.., {} ms)",
                         file.display(),
                         file_sorry_decls.len(),
                         file_sorry_decls.join(", "),
                         hits,
-                        clean_batch_items.len(),
+                        clean_verified,
+                        persisted_word,
                         &split.interface_hash[..12],
                         dur_ms
                     );
                 } else {
                     println!(
-                        "[turbo-lean] VERIFIED {} ({} hits, {} misses cached, interface_hash={}.., {} ms)",
+                        "[turbo-lean] VERIFIED {} ({} hits, {}, interface_hash={}.., {} ms)",
                         file.display(),
                         hits,
-                        clean_batch_items.len(),
+                        sharded_miss_words(clean_verified, policy_verified, persisted_word),
                         &split.interface_hash[..12],
                         dur_ms
                     );
@@ -701,6 +761,16 @@ pub(super) fn check_single_file(
         });
         report_target(&mut out_json, false);
         kernel_prov.insert_json_fields(&mut out_json);
+        // This arm never publishes (see its head), so a run with misses verified
+        // without storing on ANY env: the policy pairing, never a degrade's blame.
+        super::note_receipts_outcome(
+            &mut out_json,
+            misses > 0,
+            false,
+            split.deps_degraded,
+            None,
+            file,
+        );
         crate::phase_timing::record_active_span_since("elaboration", elab_started);
         if emit_stdout {
             if json_output {
@@ -781,6 +851,14 @@ pub(super) fn check_single_file(
         report_target(&mut out_json, true);
         insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut out_json);
+        // Every shard hit: nothing was owed the store.
+        super::note_receipts_persisted(
+            &mut out_json,
+            true,
+            super::ReceiptsPersistence::NotDue,
+            None,
+            file,
+        );
         if emit_stdout {
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
@@ -798,8 +876,38 @@ pub(super) fn check_single_file(
 
     let requested_jobs = default_parallel_jobs(jobs);
 
-    if hygiene_strictly_clean && split.eligible_for_sharding && !uncached_shards.is_empty() {
-        if let Some(remote_url) = remote_http {
+    // Marked keys never go on the wire. A degraded split's keys all carry the marker, and
+    // the server's store refuses them as the local one does, so a remote verify could seed
+    // no shared cache; the split takes the local arms instead, which verify fail-closed and
+    // report the skip, and one stderr line names the decline when a remote is configured.
+    // This is the binding every arm below reads (the remote gate, both local arms' publish
+    // gates and their summaries); its drift belt runs once, per key, before the gate reads
+    // the keys.
+    let wire_degraded = super::split_keys_degraded(
+        split.deps_degraded,
+        uncached_shards.iter().map(|(k, _)| k.as_str()),
+    );
+    let remote_shape =
+        hygiene_strictly_clean && split.eligible_for_sharding && !uncached_shards.is_empty();
+    if remote_shape && wire_degraded && remote_http.is_some() {
+        super::note_remote_declined_for_degrade(file, super::split_degrade_reason(split));
+    }
+    // The request's search path, from the one shared derivation. Its sentinel answer
+    // (None) means no request is sent: the file verifies on the local arms below, and one
+    // stderr line says the configured remote was skipped.
+    let remote_lean = match remote_http {
+        Some(_) if remote_shape && !wire_degraded => {
+            let lean = super::remote_request_lean_path(store, canon_dir, db_warm_on_open)?;
+            if lean.is_none() {
+                super::note_remote_declined_for_search_path(file);
+            }
+            lean
+        }
+        _ => None,
+    };
+    if remote_shape && !wire_degraded {
+        if let (Some(remote_url), Some((env_cache_hit, lean_path_str))) = (remote_http, remote_lean)
+        {
             let elab_started = Instant::now();
             if src.is_empty() {
                 *src = fs::read_to_string(resolved_file)
@@ -810,17 +918,6 @@ pub(super) fn check_single_file(
                 .iter()
                 .map(|(_, s)| s.rooted_name())
                 .collect();
-            let fast_lib_lean = canon_dir.join(".lake/build/lib/lean");
-            let has_pkg_lib_dir = canon_dir.join(".lake/packages").is_dir();
-            let (env_cache_hit, lean_path_str) = if fast_lib_lean.exists() || has_pkg_lib_dir {
-                // This arm resolves from the project's OWN DISK and reads no env-cache row,
-                // so the hit flag is false (`remote_lean_path_from_store` has its meaning).
-                (false, resolve_remote_lean_path(canon_dir, None))
-            } else {
-                // One checked read feeds both the hit flag and the resolve; the shared
-                // helper's doc carries the flag's meaning and the error policy.
-                crate::lake_build::remote_lean_path_from_store(store, canon_dir, db_warm_on_open)?
-            };
             let req_items: Vec<pack::CheckShardBatchItem> = uncached_shards
                 .iter()
                 .map(|(k, s)| pack::CheckShardBatchItem {
@@ -901,20 +998,14 @@ pub(super) fn check_single_file(
                 "elapsed_ms": dur_ms
             });
             kernel_prov.insert_json_fields(&mut out_json);
-            // The summary field every check arm carries. The receipts this arm mints
-            // land in BOTH stores: the remote's cache serves its re-checks, and the
-            // offload helper publishes LOCAL `client-attested-v1:<shard_key>` rows
-            // through the gated batch entrance — so under a degraded split the
-            // marked keys are refused there (the attested key concatenates the shard
-            // key, so the marker rides into it and the contains-test entrance drops
-            // the row), and the flag below keyed on the split is the truth for both
-            // halves: a degraded split's marked keys can never match again, local or
-            // remote.
-            super::note_receipts_persisted(
-                &mut out_json,
-                !split.deps_degraded,
-                super::split_degrade_reason(split),
-            );
+            // The receipts this arm mints land in BOTH stores: the remote's cache serves
+            // its re-checks, and the offload helper publishes LOCAL
+            // `client-attested-v1:<shard_key>` rows through the gated batch entrance (the
+            // attested key concatenates the shard key, so a marker rides into it). The
+            // flag derives from the SAME wire keys both stores gate on, never the split
+            // flag; the entrance above keeps marked keys off the wire, so this reads the
+            // drift belt's answer.
+            super::note_wire_receipts_persisted(&mut out_json, &req_items, file);
             crate::phase_timing::record_active_span_since("elaboration", elab_started);
             if emit_stdout {
                 if json_output {
@@ -986,6 +1077,9 @@ pub(super) fn check_single_file(
     };
 
     if use_parallel_shards {
+        // This arm's ONE degrade binding, read by both publish gates and the summary: the
+        // entrance's fail-closed binding over these same keys.
+        let degraded = wire_degraded;
         let effective_jobs = requested_jobs.min(uncached_shards.len());
         let uncached_names: HashSet<String> = uncached_shards
             .iter()
@@ -1413,7 +1507,7 @@ pub(super) fn check_single_file(
                     }
                 }
             }
-            if !verified.is_empty() && defer_shard_publish.is_none() && !split.deps_degraded {
+            if !verified.is_empty() && defer_shard_publish.is_none() && !degraded {
                 let now = db::now_unix();
                 let mut partial_items = Vec::with_capacity(verified.len());
                 for (shard_key, shard, shard_dur_ms) in &verified {
@@ -1445,11 +1539,7 @@ pub(super) fn check_single_file(
         // A degraded dep list poisons every shard key this split produced (its belt entry
         // is unique to this one call), so the verify above stands but nothing persists or
         // defers: a receipt under such a key can never be read back by any later run.
-        let publishable = if split.deps_degraded {
-            Vec::new()
-        } else {
-            all_verified
-        };
+        let publishable = if degraded { Vec::new() } else { all_verified };
         if let Some(ref mut deferred) = defer_shard_publish {
             for (shard_key, shard, shard_dur_ms) in publishable {
                 let receipt = make_attested_shard_receipt_bytes(
@@ -1506,10 +1596,13 @@ pub(super) fn check_single_file(
         kernel_prov.insert_json_fields(&mut out_json);
         // This arm publishes (or hands the caller's deferral vec) everything it
         // verified, so only a degraded split withholds the store.
-        let persisted = super::note_receipts_persisted(
+        let persisted = super::note_receipts_outcome(
             &mut out_json,
-            !split.deps_degraded,
+            true,
+            true,
+            degraded,
             super::split_degrade_reason(split),
+            file,
         );
         if emit_stdout {
             if json_output {
@@ -1842,12 +1935,16 @@ pub(super) fn check_single_file(
         // deferral stores nothing, a degraded split's keys are refused), and the JSON
         // must not claim otherwise. No uncached shards = NOTHING OWED, whatever the
         // env: a degraded def-only file has no publish to skip, so it reads true —
-        // `false` there would blame a store that was never due.
-        let whole_arm_persisted = uncached_shards.is_empty()
-            || (actual_hygiene_strictly_clean && !split.deps_degraded);
+        // `false` there would blame a store that was never due. A hygiene deferral
+        // dominates a degrade: it reads the policy pairing (false, "not_due"), since the
+        // arm would not have stored on a healthy env either. `owed` is bound here because
+        // the publish loop below consumes `uncached_shards`. `degraded` is the entrance's
+        // fail-closed binding over these same keys.
+        let owed = !uncached_shards.is_empty();
+        let degraded = wire_degraded;
         // A degraded split pre-skips the shard publishes (economy): its marked keys
         // would be refused at the store's lease and batch gates anyway.
-        if actual_hygiene_strictly_clean && !uncached_shards.is_empty() && !split.deps_degraded {
+        if owed && actual_hygiene_strictly_clean && !degraded {
             let now = db::now_unix();
             if let Some(ref mut deferred) = defer_shard_publish {
                 for (shard_key, shard) in uncached_shards {
@@ -1918,10 +2015,13 @@ pub(super) fn check_single_file(
         report_target(&mut out_json, false);
         insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut out_json);
-        let persisted = super::note_receipts_persisted(
+        let persisted = super::note_receipts_outcome(
             &mut out_json,
-            whole_arm_persisted,
+            owed,
+            actual_hygiene_strictly_clean,
+            degraded,
             super::split_degrade_reason(split),
+            file,
         );
         if emit_stdout {
             if json_output {

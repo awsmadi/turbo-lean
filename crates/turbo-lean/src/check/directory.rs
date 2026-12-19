@@ -18,6 +18,131 @@ use super::identity::prewarm_local_check_zygote;
 use super::single_file::check_single_file;
 use super::{default_parallel_jobs, make_shard_receipt_bytes};
 
+/// What the whole-file sub-runs said about persistence, folded for the directory summary.
+/// A degrade skip in any sub-run is a persist-gate failure the directory reports (with the
+/// first reason it carried); a policy-gated sub-run (verified without storing, on a healthy
+/// env too) is COUNTED, and makes the directory read the same (false, not_due) signature;
+/// a sub-run that stored makes the directory's own state `stored` when nothing else was
+/// owed.
+#[derive(Debug, Default)]
+pub(super) struct WholeRunsPersistence {
+    pub(super) skipped_degraded: bool,
+    pub(super) any_stored: bool,
+    pub(super) policy_unpersisted: usize,
+    pub(super) degrade_reason: Option<String>,
+}
+
+/// What one sub-run's persistence pair means to the fold, or `None` for a summary that
+/// broke the pairing rule (a missing field, or a pair no per-file arm emits: `partial` is
+/// the directory's own state).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SubRunPersistence {
+    Stored,
+    NothingOwed,
+    PolicyGated,
+    SkippedDegraded,
+}
+
+pub(super) fn sub_run_persistence(
+    persisted: Option<bool>,
+    state: Option<&str>,
+) -> Option<SubRunPersistence> {
+    match (persisted?, state?) {
+        (true, "stored") => Some(SubRunPersistence::Stored),
+        (true, "not_due") => Some(SubRunPersistence::NothingOwed),
+        (false, "not_due") => Some(SubRunPersistence::PolicyGated),
+        (false, "skipped_degraded") => Some(SubRunPersistence::SkippedDegraded),
+        _ => None,
+    }
+}
+
+impl WholeRunsPersistence {
+    /// Fold one sub-run's summary. Every check arm states its persistence outcome in a
+    /// legal pairing, so a missing field or an illegal pair is an arm that broke the
+    /// coverage rule: debug builds fail on it, and release reads it fail CLOSED (the
+    /// degrade-skip state), so the directory never claims more than the arms said.
+    pub(super) fn absorb(&mut self, sf_json: &serde_json::Value) {
+        let persisted = sf_json.get("receipts_persisted").and_then(|v| v.as_bool());
+        let state = sf_json.get("receipts_persistence").and_then(|v| v.as_str());
+        debug_assert!(
+            persisted.is_some() && state.is_some(),
+            "a check arm emitted a summary without its persistence fields"
+        );
+        let class = sub_run_persistence(persisted, state);
+        debug_assert!(
+            class.is_some(),
+            "a sub-run summary carried an illegal persistence pair ({persisted:?}, {state:?})"
+        );
+        match class {
+            Some(SubRunPersistence::Stored) => self.any_stored = true,
+            Some(SubRunPersistence::NothingOwed) => {}
+            Some(SubRunPersistence::PolicyGated) => self.policy_unpersisted += 1,
+            Some(SubRunPersistence::SkippedDegraded) | None => self.absorb_skip(sf_json),
+        }
+    }
+
+    fn absorb_skip(&mut self, sf_json: &serde_json::Value) {
+        self.skipped_degraded = true;
+        if self.degrade_reason.is_none() {
+            self.degrade_reason = sf_json
+                .get("degrade_reason")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+        }
+    }
+}
+
+/// The directory's persistence note, shared by both summaries and read off the facts its
+/// two halves report: the shard batch (`shard_batch_degraded`, from the keys its mint
+/// skips gate on; `remote_unmirrored`, the shards a remote verify left with rows only
+/// under keys this lookup does not read; `shard_batch_stored`, whether its mints ran) and
+/// the folded sub-runs (`whole`). Precedence: a degrade skip names its first reason; a
+/// remote shortfall reads `partial`; a policy-gated file (a kernel-gate deferral or a
+/// sub-run's own policy pairing) reads (false, not_due), the per-file signature; otherwise
+/// the run stored what it owed or owed nothing. The bool is true only when a repeat
+/// directory run finds every verify this one made. Writes the two counts beside the
+/// state and returns the bool.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn note_directory_receipts(
+    out_json: &mut serde_json::Value,
+    whole: &WholeRunsPersistence,
+    deferred_verified_files: usize,
+    shard_batch_degraded: bool,
+    shard_batch_reason: Option<&str>,
+    remote_unmirrored: usize,
+    shard_batch_stored: bool,
+    subject: &Path,
+) -> bool {
+    let policy_gated_unpersisted = deferred_verified_files + whole.policy_unpersisted;
+    out_json["policy_gated_unpersisted"] = policy_gated_unpersisted.into();
+    if remote_unmirrored > 0 {
+        out_json["remote_unmirrored"] = remote_unmirrored.into();
+    }
+    let skipped = shard_batch_degraded || whole.skipped_degraded;
+    let state = if skipped {
+        super::ReceiptsPersistence::SkippedDegraded
+    } else if remote_unmirrored > 0 {
+        super::ReceiptsPersistence::Partial
+    } else if policy_gated_unpersisted > 0 {
+        super::ReceiptsPersistence::NotDue
+    } else if shard_batch_stored || whole.any_stored {
+        super::ReceiptsPersistence::Stored
+    } else {
+        super::ReceiptsPersistence::NotDue
+    };
+    super::note_receipts_persisted(
+        out_json,
+        !skipped && remote_unmirrored == 0 && policy_gated_unpersisted == 0,
+        state,
+        skipped.then(|| {
+            shard_batch_reason
+                .or(whole.degrade_reason.as_deref())
+                .unwrap_or(crate::lake_build::UNKNOWN_DEGRADE_REASON)
+        }),
+        subject,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_directory(
     store: &mut TurboStore,
@@ -148,7 +273,7 @@ pub(super) fn check_directory(
     let mut dir_sorry_decls: Vec<String> = Vec::new();
     let mut whole_hits = 0usize;
     let mut whole_misses = 0usize;
-    let mut whole_receipts_persisted = true;
+    let mut whole_persistence = WholeRunsPersistence::default();
     for sf in &whole_files {
         let sorry_prep_started = Instant::now();
         let mut sf_src =
@@ -195,15 +320,10 @@ pub(super) fn check_directory(
             .get("shard_misses")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
-        // Each whole-file run's receipts flag is ITS publish gate's own answer; the
-        // directory claim ANDs them in, since its own key read below sees only the
-        // shard-level uncached keys, not a whole-file arm that verified without
-        // minting (a hygiene deferral). A summary without the field contributes
-        // nothing — the flag never claims more than the arms said.
-        whole_receipts_persisted &= sf_json
-            .get("receipts_persisted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        // Each whole-file run's persistence outcome is ITS publish gate's own answer;
+        // the directory's own key read below sees only the shard-level uncached keys,
+        // so the sub-runs' states are folded in here (see `WholeRunsPersistence`).
+        whole_persistence.absorb(&sf_json);
         if sf_json
             .get("used_sorry")
             .and_then(|v| v.as_bool())
@@ -313,19 +433,28 @@ pub(super) fn check_directory(
             "elapsed_ms": elapsed_ms
         });
         insert_allow_sorry_fields(&mut out_json, allow_sorry, dir_used_sorry, &dir_sorry_decls);
-        // No shard-level misses exist on this path, so the whole-file arms' own flags
-        // plus the deferred count are the whole truth: hits were persisted when they
-        // were made, a whole-file run that verified without minting said so in its own
-        // summary, and a POLICY-GATED (deferred) file produced no summary at all — its
-        // publishes never ran, which the accumulator cannot see. The reason (when one
-        // exists) was named by that run's stderr line; the directory has no key of its
-        // own to parse.
-        super::note_receipts_persisted(
+        // No shard-level misses exist on this path, so the whole-file runs' own states and
+        // the kernel-gate deferrals are the whole truth: hits were persisted when they were
+        // made, and a whole-file run that verified without minting said so in its own
+        // summary.
+        let policy_gated_unpersisted =
+            deferred_verified_files + whole_persistence.policy_unpersisted;
+        let skipped = whole_persistence.skipped_degraded;
+        note_directory_receipts(
             &mut out_json,
-            whole_receipts_persisted && deferred_verified_files == 0,
+            &whole_persistence,
+            deferred_verified_files,
+            false,
             None,
+            0,
+            false,
+            file,
         );
         kernel_prov.insert_json_fields(&mut out_json);
+        // The sub-runs never print their own lines (this call passes emit_stdout off),
+        // and a policy deferral has no stderr reason, so the directory's lines carry both
+        // facts: the all-cached line only when nothing verified and nothing was skipped.
+        let all_cached = whole_misses == 0 && deferred_verified_files == 0 && !skipped;
         if emit_stdout {
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
@@ -339,12 +468,20 @@ pub(super) fn check_directory(
                     combined_hits,
                     elapsed_ms
                 );
-            } else if deferred_verified_files == 0 {
+            } else if all_cached {
                 println!(
                     "[turbo-lean] ALL {} THEOREM SHARDS CACHED across {} files in {} ({} ms)",
                     combined_hits,
                     dir_files.len(),
                     file.display(),
+                    elapsed_ms
+                );
+            } else if skipped {
+                println!(
+                    "[turbo-lean] VERIFIED {} files in {} ({} shard hits, NOT all persisted, {} ms)",
+                    dir_files.len(),
+                    file.display(),
+                    combined_hits,
                     elapsed_ms
                 );
             } else {
@@ -353,8 +490,13 @@ pub(super) fn check_directory(
                     dir_files.len(),
                     file.display(),
                     combined_hits,
-                    deferred_verified_files,
+                    policy_gated_unpersisted,
                     elapsed_ms
+                );
+            }
+            if !json_output && policy_gated_unpersisted > 0 {
+                println!(
+                    "[turbo-lean] {policy_gated_unpersisted} file(s) re-verify every run (policy-gated / sorry)"
                 );
             }
         }
@@ -445,6 +587,27 @@ pub(super) fn check_directory(
     };
     let lean_bin = resolve_lean_bin(canon_dir)?;
 
+    // The directory arm's persisted truth, read off the SAME marker its mint skips gate on:
+    // a marked key verified but was never minted, so "misses cached" must not claim it, and
+    // a split carrying one never goes remote (its keys are unpublishable by construction;
+    // the local cross and per-file paths verify fail-closed and skip the mint), which one
+    // stderr line says when a remote is configured. The reason
+    // parse rides the keys' own reason segments, through the ANYWHERE wrapper: the key test
+    // is a contains (derived key forms embed the marker mid-string), so a prefix-anchored
+    // reason read beside it could answer "degraded, reason None" on exactly those keys.
+    let any_degraded_key = uncached_files
+        .iter()
+        .flat_map(|(_, _, file_uncached, _)| file_uncached.iter())
+        .any(|(k, _)| crate::lake_build::key_carries_degrade(k));
+    let dir_degrade_reason = uncached_files
+        .iter()
+        .flat_map(|(_, _, file_uncached, _)| file_uncached.iter())
+        .find_map(|(k, _)| crate::lake_build::degraded_search_reason_anywhere(k));
+    // Shards a remote cross-file verify covered that have NO row under a key this arm's
+    // lookup reads (plain keys; the offload helper mints only the client-attested form):
+    // all of them on the remote path, 0 on every local path.
+    let mut remote_unmirrored = 0usize;
+
     #[allow(clippy::type_complexity)]
     let mut cross_verified_items: Option<Vec<(String, String, Vec<u8>, i64)>> = None;
     let mut cross_zygote_err: Option<anyhow::Error> = None;
@@ -469,7 +632,10 @@ pub(super) fn check_directory(
             .map(|(i, (m, s, _))| (m.as_str(), *s, shard_ref_vecs[i].as_slice()))
             .collect();
         let cross_src = splitter::build_cross_file_coalesced_shard(&cross_inputs);
-        if let Some(remote_url) = remote_http {
+        if remote_http.is_some() && any_degraded_key {
+            super::note_remote_declined_for_degrade(file, dir_degrade_reason);
+        }
+        if let Some(remote_url) = remote_http.filter(|_| !any_degraded_key) {
             let mut req_items = Vec::with_capacity(total_misses);
             for (_, _, file_uncached, _) in &uncached_files {
                 for (k, sh) in file_uncached {
@@ -494,16 +660,17 @@ pub(super) fn check_directory(
                 &cross_args,
             ) {
                 if resp.ok {
-                    // Nothing to mint here: on `ok` the offload helper has ALREADY published
-                    // LOCAL `client-attested-v1:<shard_key>` rows through the gated batch
-                    // entrance (marked keys refused there), but only for items whose decl the
-                    // response attested with one kernel type hash (this arm sends no expected
-                    // hash), and under a key form this arm's own plain-key lookup never reads
-                    // (the single-file lookup does). So the persisted flag below can claim no
-                    // more than that no marked key was in the batch: not that every item was
-                    // minted, nor that a repeat directory check hits these shards locally.
+                    // Nothing is minted under a key this arm reads: on `ok` the offload
+                    // helper publishes LOCAL `client-attested-v1:<shard_key>` rows (and
+                    // only for items whose decl the response attested with one kernel type
+                    // hash), which serve the single-file and single-decl re-checks, while
+                    // this arm's own lookup reads plain keys only. So every remotely
+                    // verified shard counts as unmirrored and the summary reads `partial`:
+                    // a repeat directory check takes these shards to the server again,
+                    // whose store keeps its own.
                     cross_verify_mode = "remote_cross_file_coalesced_shards";
                     cross_verified_items = Some(Vec::new());
+                    remote_unmirrored = req_items.len();
                 }
             }
         }
@@ -842,29 +1009,23 @@ pub(super) fn check_directory(
     });
     insert_allow_sorry_fields(&mut out_json, allow_sorry, dir_used_sorry, &dir_sorry_decls);
     kernel_prov.insert_json_fields(&mut out_json);
-    // The directory arm's persisted truth, read off the SAME marker its mint skips gate
-    // on: a marked key verified but was never minted, so "misses cached" must not claim
-    // it. The reason parse rides the keys' own reason segments, through the ANYWHERE
-    // wrapper: the key test is a contains (derived key forms embed the marker
-    // mid-string), so a prefix-anchored reason read beside it could answer
-    // "degraded, reason None" on exactly those keys.
-    let any_degraded_key = uncached_files
-        .iter()
-        .flat_map(|(_, _, file_uncached, _)| file_uncached.iter())
-        .any(|(k, _)| crate::lake_build::key_carries_degrade(k));
-    let dir_degrade_reason = uncached_files
-        .iter()
-        .flat_map(|(_, _, file_uncached, _)| file_uncached.iter())
-        .find_map(|(k, _)| crate::lake_build::degraded_search_reason_anywhere(k));
-    // ANDed with the whole-file arms' own flags AND the deferred count: a whole-file
-    // run that verified but minted nothing (a hygiene deferral) is invisible to the
-    // shard-key read above and only its own summary knows, while a POLICY-GATED
-    // (deferred) file produced no summary at all — it published nothing, and neither
-    // read can see it.
-    let dir_persisted = super::note_receipts_persisted(
+    // The persist-gate truth, from the facts both halves report: a marked key (read above,
+    // off the keys the mint skips gate on) or a whole-file sub-run's own degrade skip reads
+    // skipped, naming the first reason either carried; a remote verify that left its shards
+    // with no row this lookup reads reads `partial`; a policy-gated file reads the per-file
+    // (false, not_due) signature. Every shard miss on this path was minted otherwise (the
+    // zero-miss case returned above), so the shard batch stored what it owed. The human line
+    // below says "NOT all persisted" rather than "cached" whenever the bool is false.
+    let policy_gated_unpersisted = deferred_verified_files + whole_persistence.policy_unpersisted;
+    let dir_persisted = note_directory_receipts(
         &mut out_json,
-        !any_degraded_key && whole_receipts_persisted && deferred_verified_files == 0,
+        &whole_persistence,
+        deferred_verified_files,
+        any_degraded_key,
         dir_degrade_reason,
+        remote_unmirrored,
+        true,
+        file,
     );
     let misses_word = if dir_persisted {
         "cached"
@@ -895,6 +1056,11 @@ pub(super) fn check_directory(
                 combined_misses,
                 misses_word,
                 elapsed_ms
+            );
+        }
+        if !json_output && policy_gated_unpersisted > 0 {
+            println!(
+                "[turbo-lean] {policy_gated_unpersisted} file(s) re-verify every run (policy-gated / sorry)"
             );
         }
     }

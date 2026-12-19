@@ -630,6 +630,7 @@ pub(crate) fn run_check_command_inner(
                 );
             }
             let mut out_json = dir_res?;
+            debug_assert_receipts_fields(&out_json);
             phase_timer.attach_to_json(&mut out_json);
             if emit_stdout && json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
@@ -1128,7 +1129,13 @@ pub(crate) fn run_check_command_inner(
                     // the alien digest, a publish shape nothing defines yet. Overwrite
                     // the claim with what happened; the shards verify again next run.
                     if !deferred_shards.is_empty() {
-                        note_receipts_persisted(&mut out_json, false, None);
+                        note_receipts_persisted(
+                            &mut out_json,
+                            false,
+                            ReceiptsPersistence::NotDue,
+                            None,
+                            &file,
+                        );
                     }
                 }
                 let total_ms = t0.elapsed().as_millis() as i64;
@@ -1197,6 +1204,7 @@ pub(crate) fn run_check_command_inner(
         recheck_res?;
         phase_timer.record_span_since("dependent_recheck", recheck_started);
     }
+    debug_assert_receipts_fields(&res);
     phase_timer.attach_to_json(&mut res);
     if emit_stdout && json_output {
         println!("{}", serde_json::to_string_pretty(&res)?);
@@ -1311,36 +1319,347 @@ pub(crate) struct UntrustedCutsVerdict {
     pub(crate) original_kernel_type_hash: String,
 }
 
+/// What a run did about persisting receipts, beside the bool the JSON has always carried
+/// (`receipts_persistence`). The states partition on the PERSIST GATE, and the bool reads
+/// true only when the next run of the same input finds every verify it made:
+/// - `Stored`: the arm's publishes ran for everything the run owed the store.
+/// - `NotDue`: no publish was due. Two shapes share it: nothing to store (every shard
+///   hit), which reads true, and receipts this arm never stores by design (modulo-sorry
+///   replays, a kernel-gate deferral, the kernel-audit arm), which reads false: the
+///   pairing (false, "not_due") is the machine-readable policy-gated signature, which
+///   directory mode counts apart from degrade skips. A directory reads it the same way:
+///   any policy-gated file in it makes the directory (false, "not_due").
+/// - `SkippedDegraded`: receipts that were otherwise due were skipped because the split
+///   was degraded. Always carries the reason tag.
+/// - `Partial`: directory mode only. A remote cross-file verify left its shards with rows
+///   only under keys the directory's own lookup does not read (the offload helper mints
+///   the client-attested form), so a repeat directory run verifies them again although
+///   the single-file and `--decl` lookups would hit. Always reads false, with
+///   `remote_unmirrored` naming the count.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReceiptsPersistence {
+    Stored,
+    NotDue,
+    SkippedDegraded,
+    Partial,
+}
+
+impl ReceiptsPersistence {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stored => "stored",
+            Self::NotDue => "not_due",
+            Self::SkippedDegraded => "skipped_degraded",
+            Self::Partial => "partial",
+        }
+    }
+}
+
 /// The summary's truth about PERSISTENCE, shared by every check arm that prints one:
 /// `persisted` is the SAME condition that guarded the arm's publishes, so the JSON can
-/// never claim a store that did not happen (a hygiene-deferred whole-file publish and a
-/// degraded split's skipped mints both read false here). A degrade also prints one
-/// stderr line naming the KNOWN reason tag — without it the next run's silent full
-/// re-verify has no explanation. Returns the flag so each arm's human-readable line can
-/// say which. (Children of `check` see this without a `pub`.)
+/// never claim a store that did not happen. `state` refines the false cases: a degrade
+/// skip names its reason on stderr and in the JSON (`degrade_reason`), naming the
+/// subject; a policy-gated run (receipts this arm never stores) stays silent on stderr —
+/// the resolve-time warning already named any degrade once per project and cause.
+/// Returns the flag so each arm's human line can say which. The legal pairings are
+/// (true, stored), (true, not_due), (false, not_due), (false, skipped_degraded) and
+/// (false, partial), and the reason rides exactly the skipped state. (Children of `check`
+/// see this without a `pub`.)
 fn note_receipts_persisted(
     out_json: &mut serde_json::Value,
     persisted: bool,
+    state: ReceiptsPersistence,
     degrade_reason: Option<&str>,
+    subject: &Path,
 ) -> bool {
+    debug_assert!(
+        matches!(
+            (persisted, state),
+            (true, ReceiptsPersistence::Stored)
+                | (true, ReceiptsPersistence::NotDue)
+                | (false, ReceiptsPersistence::NotDue)
+                | (false, ReceiptsPersistence::SkippedDegraded)
+                | (false, ReceiptsPersistence::Partial)
+        ),
+        "illegal receipts pairing: persisted={persisted}, state={state:?}"
+    );
+    debug_assert_eq!(
+        state == ReceiptsPersistence::SkippedDegraded,
+        degrade_reason.is_some(),
+        "the degrade reason rides exactly the skipped_degraded state"
+    );
     out_json["receipts_persisted"] = serde_json::Value::Bool(persisted);
-    if !persisted {
+    out_json["receipts_persistence"] = serde_json::Value::String(state.as_str().to_string());
+    if state == ReceiptsPersistence::SkippedDegraded {
         if let Some(reason) = degrade_reason {
+            out_json["degrade_reason"] = serde_json::Value::String(reason.to_string());
             eprintln!(
-                "[turbo-lean] warning: receipts for this run were NOT persisted (the olean search dirs did not resolve: {reason}); the next run re-verifies this file"
+                "[turbo-lean] warning: receipts for `{}` were NOT persisted (the olean search dirs did not resolve: {reason}); the next run re-verifies it",
+                subject.display()
             );
         }
     }
     persisted
 }
 
+/// The owed-first rule every gate-keyed arm reports by, over the two classes a run's
+/// verifies (of shards that lacked a receipt) fall into: `storable_owed`, a verify the arm
+/// stores a receipt for on a healthy env, and `policy_owed`, a verify it never stores on
+/// any env (a modulo-sorry replay, a decl in a file that is not clean for certification,
+/// a kernel-gate deferral, an audit-only arm). Nothing owed reads true whatever the env
+/// (a skip of a publish that was never due blames nothing). A degrade blames only the
+/// storable class, so it decides the state whenever a storable verify was skipped. A
+/// policy verify otherwise reads (false, not_due): the next run verifies it again, and
+/// on a healthy env too.
+fn receipts_outcome_by_class(
+    storable_owed: bool,
+    policy_owed: bool,
+    degraded: bool,
+) -> (bool, ReceiptsPersistence) {
+    if storable_owed && degraded {
+        (false, ReceiptsPersistence::SkippedDegraded)
+    } else if policy_owed {
+        (false, ReceiptsPersistence::NotDue)
+    } else if storable_owed {
+        (true, ReceiptsPersistence::Stored)
+    } else {
+        (true, ReceiptsPersistence::NotDue)
+    }
+}
+
+/// [`receipts_outcome_by_class`] for an arm whose verifies all share one class: `owed`
+/// (it verified anything that lacked a receipt) and `policy_stores` (it stores receipts of
+/// this kind at all).
+fn receipts_outcome(
+    owed: bool,
+    policy_stores: bool,
+    degraded: bool,
+) -> (bool, ReceiptsPersistence) {
+    receipts_outcome_by_class(owed && policy_stores, owed && !policy_stores, degraded)
+}
+
+/// [`note_receipts_persisted`] for an outcome one of the rules above computed: the reason
+/// (with the unknown-tag belt, so a marked state always names one) rides only the skipped
+/// state.
+fn note_receipts_state(
+    out_json: &mut serde_json::Value,
+    (persisted, state): (bool, ReceiptsPersistence),
+    degrade_reason: Option<&str>,
+    subject: &Path,
+) -> bool {
+    let reason = (state == ReceiptsPersistence::SkippedDegraded)
+        .then(|| degrade_reason.unwrap_or(crate::lake_build::UNKNOWN_DEGRADE_REASON));
+    note_receipts_persisted(out_json, persisted, state, reason, subject)
+}
+
+/// [`note_receipts_state`] driven by [`receipts_outcome`]: the arm passes the facts its
+/// gate read.
+fn note_receipts_outcome(
+    out_json: &mut serde_json::Value,
+    owed: bool,
+    policy_stores: bool,
+    degraded: bool,
+    degrade_reason: Option<&str>,
+    subject: &Path,
+) -> bool {
+    note_receipts_state(
+        out_json,
+        receipts_outcome(owed, policy_stores, degraded),
+        degrade_reason,
+        subject,
+    )
+}
+
+/// The one stderr line a remote-configured arm prints when a degraded split keeps it
+/// local. Marked keys never go on the wire: the server's store refuses them as the local
+/// one does, so a remote verify could seed no shared cache, and the arm verifies here
+/// instead. The receipts note that follows names the same reason for the skipped
+/// publishes.
+fn note_remote_declined_for_degrade(subject: &Path, degrade_reason: Option<&str>) {
+    eprintln!(
+        "[turbo-lean] warning: remote check declined for `{}`: its keys carry the degrade marker (the olean search dirs did not resolve: {}), so it verifies locally",
+        subject.display(),
+        degrade_reason.unwrap_or(crate::lake_build::UNKNOWN_DEGRADE_REASON)
+    );
+}
+
+/// The one stderr line a remote-configured arm prints when the remote request's search
+/// path does not resolve (the resolver's sentinel answer) and the arm verifies locally
+/// instead. The resolver's own warning names the cause; this line says the remote was
+/// skipped, which the summary shows only through its `mode`, and that the local arms'
+/// post-verify warm of the local zygote daemon does not run (it is gated on no remote
+/// being configured), so a later local run starts cold.
+fn note_remote_declined_for_search_path(subject: &Path) {
+    eprintln!(
+        "[turbo-lean] warning: remote check declined for `{}`: the remote request's search path did not resolve (see the warning above), so it verifies locally, and the local zygote daemon is not warmed afterwards because a remote is configured",
+        subject.display()
+    );
+}
+
+/// True when any wire item's key carries the degrade marker: the one read both the
+/// publish gate and the summary of a KEYED remote arm use, since the keys are what the
+/// local batch entrance and the server's store gate on.
+fn wire_items_degraded(items: &[crate::pack::CheckShardBatchItem]) -> bool {
+    items
+        .iter()
+        .any(|i| crate::lake_build::key_carries_degrade(&i.shard_key))
+}
+
+/// The persistence note of a KEYED remote arm, derived from the same wire keys its
+/// publish gate reads ([`wire_items_degraded`]), never from the split flag, so the
+/// report cannot drift from the enforcement.
+fn note_wire_receipts_persisted(
+    out_json: &mut serde_json::Value,
+    items: &[crate::pack::CheckShardBatchItem],
+    subject: &Path,
+) -> bool {
+    let publish_ok = !wire_items_degraded(items);
+    let reason = (!publish_ok).then(|| {
+        items
+            .iter()
+            .find_map(|i| crate::lake_build::degraded_search_reason_anywhere(&i.shard_key))
+            .unwrap_or(crate::lake_build::UNKNOWN_DEGRADE_REASON)
+    });
+    note_receipts_persisted(
+        out_json,
+        publish_ok,
+        if publish_ok {
+            ReceiptsPersistence::Stored
+        } else {
+            ReceiptsPersistence::SkippedDegraded
+        },
+        reason,
+        subject,
+    )
+}
+
+/// The drift belt beside an arm's ONE degrade binding: the split flag and the marker on
+/// the keys the arm derived must agree. They agree today only because
+/// `compute_shard_key_with_args` re-prepends the marker the split put on each
+/// `prefix_env_hash`; a precomputed split riding beside a fresh dep list is the drift
+/// case `split_row_degraded` names.
+fn debug_assert_split_keys_agree<'a>(degraded: bool, keys: impl IntoIterator<Item = &'a str>) {
+    if cfg!(debug_assertions) {
+        for key in keys {
+            debug_assert_eq!(
+                degraded,
+                crate::lake_build::key_carries_degrade(key),
+                "split flag and key marker diverged on `{key}`"
+            );
+        }
+    }
+}
+
+/// An arm's ONE degrade binding, failing closed: the split flag OR a marker on any key the
+/// arm derived. Debug builds pin the two to agree (the belt above); a release build where
+/// they drifted reads degraded, so its publish gates and its summary name the same
+/// condition the store's entrance refuses, never a store it skipped.
+fn split_keys_degraded<'a, I>(split_degraded: bool, keys: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+    I::IntoIter: Clone,
+{
+    let keys = keys.into_iter();
+    debug_assert_split_keys_agree(split_degraded, keys.clone());
+    split_degraded || keys.into_iter().any(crate::lake_build::key_carries_degrade)
+}
+
 /// The degrade reason a split carries on its marked shards (the split writes
-/// `<PREFIX>:<reason>:<hex>` onto each), for the summary helper above.
+/// `<PREFIX>:<reason>:<hex>` onto each), for the summary helper above. Read through the
+/// ANYWHERE form, the one reason reader the check module uses for marked strings.
 fn split_degrade_reason(split: &splitter::SplitResult) -> Option<&str> {
     split
         .shards
         .iter()
-        .find_map(|s| crate::lake_build::degraded_search_reason(&s.prefix_env_hash))
+        .find_map(|s| crate::lake_build::degraded_search_reason_anywhere(&s.prefix_env_hash))
+}
+
+/// ONE derivation of a remote check request's `LEAN_PATH`, shared by the file arm and
+/// the `--decl` arm so the two requests cannot drift: the project's own disk when a lib
+/// dir exists (no env-cache row is read, so the returned hit flag is `false`, one meaning
+/// on both branches: "a checked cache row contributed to a resolve that succeeded"),
+/// else the checked store-backed read with the shared error policy
+/// (`remote_lean_path_from_store`: a row that fails to parse heals to None there, so an
+/// `Err` is a real store failure and propagates).
+///
+/// The disk branch serves the same entries the store branch would, minus three kinds the
+/// row adds: declared dirs that do not exist yet (no `.olean` to serve), the client
+/// toolchain's own `lib/lean` (the server resolves and runs its own toolchain), and a stale
+/// row's dirs the disk no longer has. Path dependencies are not among them: the project
+/// lib-dir collector reads the Lake manifest's packages wherever they live.
+///
+/// `None` is the resolver's in-band failure answer (the search-path sentinel), never a
+/// search path: the caller verifies locally, as the stateless fast path does, instead of
+/// sending a request the server would refuse, and prints
+/// [`note_remote_declined_for_search_path`] so the skipped remote is visible. Callers derive
+/// the path only once a remote request is certain (after any local hit), so a warm hit
+/// never pays the resolve or its store read.
+fn remote_request_lean_path(
+    store: &TurboStore,
+    canon_dir: &Path,
+    db_warm_on_open: bool,
+) -> Result<Option<(bool, String)>> {
+    #[cfg(test)]
+    {
+        REMOTE_LEAN_PATH_ENTRIES_FOR_TESTS.with(|n| n.set(n.get() + 1));
+        if REMOTE_LEAN_PATH_FAILS_FOR_TESTS.with(|f| f.get()) {
+            anyhow::bail!("planted failure of the remote search-path read");
+        }
+    }
+    let fast_lib_lean = canon_dir.join(".lake/build/lib/lean");
+    let has_pkg_lib_dir = canon_dir.join(".lake/packages").is_dir();
+    let (hit, path) = if fast_lib_lean.exists() || has_pkg_lib_dir {
+        (false, crate::lake_build::resolve_remote_lean_path(canon_dir, None))
+    } else {
+        crate::lake_build::remote_lean_path_from_store(store, canon_dir, db_warm_on_open)?
+    };
+    Ok((path != crate::module_builder::INVALID_LEAN_PATH_SENTINEL).then_some((hit, path)))
+}
+
+// Test-only probes of `remote_request_lean_path`, per thread: how many times it was entered,
+// and a switch that makes it fail as a store error would, so a test can show which paths
+// reach it.
+#[cfg(test)]
+thread_local! {
+    static REMOTE_LEAN_PATH_ENTRIES_FOR_TESTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static REMOTE_LEAN_PATH_FAILS_FOR_TESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Resets the entry count and sets the failure switch for the current thread, and clears
+/// the switch on drop, so a failing assert cannot leave it set for a later step.
+#[cfg(test)]
+struct RemoteLeanPathProbe;
+
+#[cfg(test)]
+impl RemoteLeanPathProbe {
+    fn new(fails: bool) -> Self {
+        REMOTE_LEAN_PATH_FAILS_FOR_TESTS.with(|f| f.set(fails));
+        REMOTE_LEAN_PATH_ENTRIES_FOR_TESTS.with(|n| n.set(0));
+        Self
+    }
+
+    fn entries(&self) -> usize {
+        REMOTE_LEAN_PATH_ENTRIES_FOR_TESTS.with(|n| n.get())
+    }
+}
+
+#[cfg(test)]
+impl Drop for RemoteLeanPathProbe {
+    fn drop(&mut self) {
+        REMOTE_LEAN_PATH_FAILS_FOR_TESTS.with(|f| f.set(false));
+    }
+}
+
+/// The arm-coverage rule, made permanent at the one egress every check summary passes:
+/// a summary without its persistence fields is an arm that broke the rule, and every
+/// test that exercises it fails here.
+fn debug_assert_receipts_fields(res: &serde_json::Value) {
+    debug_assert!(
+        res.get("receipts_persisted").is_some() && res.get("receipts_persistence").is_some(),
+        "a check arm emitted a summary without its persistence fields"
+    );
 }
 
 /// Receipt key of one element of an untrusted set, derived from what its replay depended on: the

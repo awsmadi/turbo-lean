@@ -33,6 +33,9 @@ pub(super) fn emit_remote_decl_result(
     prefix_env_hash: &str,
     total_shards_in_file: usize,
     dur_ms: i64,
+    receipts_persisted: bool,
+    degrade_reason: Option<&str>,
+    subject: &Path,
 ) -> Result<(u64, serde_json::Value)> {
     let server_arch = resp_json
         .get("server_arch")
@@ -63,6 +66,21 @@ pub(super) fn emit_remote_decl_result(
         "elapsed_ms": dur_ms
     });
     kernel_prov.insert_json_fields(&mut out_json);
+    // Every remote-decl caller routes through here, so the persistence field rides every
+    // such summary from one site. A remote cache hit still reads stored: the caller's
+    // local mirror publish runs on both remote statuses.
+    super::note_receipts_persisted(
+        &mut out_json,
+        receipts_persisted,
+        if receipts_persisted {
+            super::ReceiptsPersistence::Stored
+        } else {
+            super::ReceiptsPersistence::SkippedDegraded
+        },
+        (!receipts_persisted)
+            .then(|| degrade_reason.unwrap_or(crate::lake_build::UNKNOWN_DEGRADE_REASON)),
+        subject,
+    );
     if emit_stdout {
         if json_output {
             println!("{}", serde_json::to_string_pretty(&out_json)?);
@@ -170,6 +188,13 @@ fn prepare_stateless_remote_file(
         &canon_dir,
         (!local_lean_path.is_empty()).then_some(local_lean_path.as_str()),
     );
+    // A degraded dep list marks every derived shard key unpublishable by construction;
+    // the stateless fast path would spend a remote request on keys the server's own
+    // store gates refuse. Decline, and let the full check run and report the degrade (its
+    // own remote entrance prints the decline line, so this one stays silent).
+    if crate::lake_build::hashes_degrade_reason(&dep_hashes).is_some() {
+        return Ok(None);
+    }
     let split = splitter::split_lean_source_fast_no_cone(&active_src, &dep_hashes);
     Ok(Some((
         canon_dir,
@@ -398,7 +423,11 @@ pub fn try_stateless_remote_check(
     }
 
     let mut store = TurboStore::open(Some(cache_root))?;
-    if !publish_items.is_empty() {
+    // The publish gate and the summary read the SAME wire keys the server and the local
+    // batch entrance gate on, so neither can drift from the enforcement (and a refusal
+    // shape the entrance might grow can never exit before the note).
+    let publish_ok = !super::wire_items_degraded(&req_items);
+    if publish_ok && !publish_items.is_empty() {
         store.batch_publish_theorem_shards(&toolchain, "trusted", &publish_items)?;
     }
 
@@ -424,14 +453,10 @@ pub fn try_stateless_remote_check(
         "elapsed_ms": dur_ms
     });
     kernel_prov.insert_json_fields(&mut out_json);
-    // The remote arm ships the shard keys as computed: a degraded split's marked keys
-    // are refused by the server's store gates exactly as they would be locally, so the
-    // same flag is this summary's truth too.
-    super::note_receipts_persisted(
-        &mut out_json,
-        !split.deps_degraded,
-        super::split_degrade_reason(&split),
-    );
+    // Derived from the wire keys, like the publish gate above; nothing ties it to the
+    // split flag any more.
+    super::note_wire_receipts_persisted(&mut out_json, &req_items, file);
+    super::debug_assert_receipts_fields(&out_json);
     if json_output {
         println!("{}", serde_json::to_string_pretty(&out_json)?);
     } else {
@@ -601,16 +626,21 @@ fn try_stateless_remote_single_decl_check(
         Some(&attested.kernel_type_hash),
     )?;
     let mut store = TurboStore::open(Some(cache_root))?;
-    store.batch_publish_theorem_shards(
-        &toolchain,
-        "trusted",
-        &[(
-            shard_key.clone(),
-            target_decl.to_string(),
-            receipt,
-            (server_elapsed_ms as i64).max(dur_ms),
-        )],
-    )?;
+    // The belt behind the entrance (a degraded dep list never reaches here): the publish
+    // and the summary read the same binding.
+    let publish_ok = !split.deps_degraded;
+    if publish_ok {
+        store.batch_publish_theorem_shards(
+            &toolchain,
+            "trusted",
+            &[(
+                shard_key.clone(),
+                target_decl.to_string(),
+                receipt,
+                (server_elapsed_ms as i64).max(dur_ms),
+            )],
+        )?;
+    }
 
     cache_shm_stat_split(&store, &canon_file, &active_src, &split, dep_hashes);
     crate::lake_build::recheck_dependents_if_nonlocal(&store, &canon_dir, &canon_file)?;
@@ -629,6 +659,9 @@ fn try_stateless_remote_single_decl_check(
         &shard.prefix_env_hash,
         split.shards.len(),
         dur_ms,
+        publish_ok,
+        super::split_degrade_reason(&split),
+        file,
     )?;
     Ok(true)
 }
