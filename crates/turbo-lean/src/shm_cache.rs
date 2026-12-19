@@ -1128,16 +1128,21 @@ pub enum NonTableValue {
     /// Refuse the update, naming what is there.
     Refuse,
     /// Replace it with the written settings and report it (`Upserted::replaced`). A replaced
-    /// top-level value also stays in the file, as a comment above the new table.
+    /// value also stays in the file as a comment: a top-level one above the new table, a
+    /// written key's one above that key (above the table's own line when the table is
+    /// inline, since a comment cannot sit inside an inline table).
     Replace,
 }
 
-/// A successful upsert: the updated text, and each value it replaced under
-/// `NonTableValue::Replace`, as `name = value` / `name.key = value` TOML text.
+/// A successful upsert: the updated text, each value it replaced under
+/// `NonTableValue::Replace` (as `name = value` / `name.key = value` TOML text), and notes
+/// for the user about the file as written (`notes`), such as a second `[name]` table hidden
+/// in a multi-line string that never closes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Upserted {
     pub text: String,
     pub replaced: Vec<String>,
+    pub notes: Vec<String>,
 }
 
 /// Upsert `[section_name]` with `kv_lines`, refusing where a value no reader reads stands in
@@ -1176,11 +1181,12 @@ pub fn upsert_toml_section_with(
     match existing.parse::<toml::Table>() {
         Ok(before) => upsert_toml_document(existing, &before, section_name, kv_lines, non_table),
         Err(_) => {
-            let text = upsert_toml_section_lines(existing, section_name, kv_lines);
+            let (text, notes) = upsert_toml_section_lines(existing, section_name, kv_lines);
             check_line_upsert(existing, &text, section_name, kv_lines)?;
             Ok(Upserted {
                 text,
                 replaced: Vec::new(),
+                notes,
             })
         }
     }
@@ -1233,12 +1239,7 @@ fn upsert_toml_document(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("\n")
                 .to_string();
-            let commented: String = format!(
-                "replaced by an update of `[{section_name}]`; no reader read this value:\n{was}"
-            )
-            .lines()
-            .map(|line| format!("# {line}\n"))
-            .collect();
+            let commented = replaced_value_comment(section_name, &was);
             table.decor_mut().set_prefix(format!("{above}{commented}"));
             root.remove(section_name);
             replaced.push(was);
@@ -1246,7 +1247,11 @@ fn upsert_toml_document(
         root.insert(section_name, Item::Table(table));
     }
     // A written key that holds a table in any spelling (`[name.key]`, `key = { .. }`, `key =
-    // [{ .. }]`) is not that setting to any reader, so it goes through `non_table` too.
+    // [{ .. }]`) is not that setting to any reader, so it goes through `non_table` too. A
+    // replaced value is kept as a comment, as a top-level one is: above the key (its leaf
+    // decor prefix starts the key's line, dotted or not), or for an inline table above the
+    // table's own line.
+    let mut inline_comments = String::new();
     match root.get_mut(section_name) {
         Some(Item::Table(table)) => {
             for (key, value) in values {
@@ -1255,9 +1260,17 @@ fn upsert_toml_document(
                     Some(item) => !item.is_none(),
                     None => false,
                 };
-                if unread {
-                    replace_unread_key(before, section_name, key, non_table, &mut replaced)?;
-                }
+                let was = if unread {
+                    Some(replace_unread_key(
+                        before,
+                        section_name,
+                        key,
+                        non_table,
+                        &mut replaced,
+                    )?)
+                } else {
+                    None
+                };
                 match table.get_mut(key) {
                     Some(Item::Value(old)) => replace_toml_value(old, value),
                     Some(item) if !item.is_none() => {
@@ -1268,12 +1281,18 @@ fn upsert_toml_document(
                         table.insert(key, Item::Value(value));
                     }
                 }
+                if let (Some(was), Some(mut leaf)) = (was, table.key_mut(key)) {
+                    let comment = replaced_value_comment(section_name, &was);
+                    comment_above_key(leaf.leaf_decor_mut(), &comment);
+                }
             }
         }
         Some(Item::Value(Value::InlineTable(table))) => {
             for (key, value) in values {
                 if table.get(key).is_some_and(is_table_shaped) {
-                    replace_unread_key(before, section_name, key, non_table, &mut replaced)?;
+                    let was =
+                        replace_unread_key(before, section_name, key, non_table, &mut replaced)?;
+                    inline_comments.push_str(&replaced_value_comment(section_name, &was));
                 }
                 match table.get_mut(key) {
                     Some(old) => replace_toml_value(old, value),
@@ -1284,6 +1303,11 @@ fn upsert_toml_document(
             }
         }
         _ => return Err(format!("`{section_name}` could not be written as a table")),
+    }
+    if !inline_comments.is_empty() {
+        if let Some(mut line) = root.key_mut(section_name) {
+            comment_above_key(line.leaf_decor_mut(), &inline_comments);
+        }
     }
     let text = doc.to_string();
     let after: toml::Table = text.parse().map_err(|e: toml::de::Error| {
@@ -1321,7 +1345,39 @@ fn upsert_toml_document(
             ));
         }
     }
-    Ok(Upserted { text, replaced })
+    Ok(Upserted {
+        text,
+        replaced,
+        notes: Vec::new(),
+    })
+}
+
+/// The comment a replaced value leaves in the file: a line naming the update, then `was`
+/// (the value as `name = value` / `name.key = value` TOML text), each line commented out.
+fn replaced_value_comment(section_name: &str, was: &str) -> String {
+    format!("replaced by an update of `[{section_name}]`; no reader read this value:\n{was}")
+        .lines()
+        .map(|line| format!("# {line}\n"))
+        .collect()
+}
+
+/// Put `comment` (whole `# ..` lines) just above a key, in its leaf decor prefix: after what
+/// the prefix already holds (blank lines, the user's comments), indented as the key is.
+fn comment_above_key(decor: &mut toml_edit::Decor, comment: &str) {
+    let prefix = decor
+        .prefix()
+        .and_then(|raw| raw.as_str())
+        .unwrap_or("")
+        .to_string();
+    let (lines, indent) = match prefix.rfind('\n') {
+        Some(at) => prefix.split_at(at + 1),
+        None => ("", prefix.as_str()),
+    };
+    let indented: String = comment
+        .lines()
+        .map(|line| format!("{indent}{line}\n"))
+        .collect();
+    decor.set_prefix(format!("{lines}{indented}{indent}"));
 }
 
 /// Whether a value is a table in an inline spelling: an inline table, or a non-empty array
@@ -1337,14 +1393,15 @@ fn is_table_shaped(value: &toml_edit::Value) -> bool {
 }
 
 /// The written key `[section_name] key` holds a table no reader reads as that setting:
-/// refuse under `NonTableValue::Refuse`, naming its shape, else record it as replaced.
+/// refuse under `NonTableValue::Refuse`, naming its shape, else record it as replaced and
+/// answer what was replaced (`name.key = value`), for the comment the file keeps.
 fn replace_unread_key(
     before: &toml::Table,
     section_name: &str,
     key: &str,
     non_table: NonTableValue,
     replaced: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let old = parsed_toml_entry(before, section_name, key);
     if non_table == NonTableValue::Refuse {
         let name = format!("{section_name}.{key}");
@@ -1354,11 +1411,12 @@ fn replace_unread_key(
              setting, and this update would have to replace it; remove it and run it again"
         ));
     }
-    replaced.push(format!(
+    let was = format!(
         "{section_name}.{key} = {}",
         old.map(ToString::to_string).unwrap_or_default()
-    ));
-    Ok(())
+    );
+    replaced.push(was.clone());
+    Ok(was)
 }
 
 /// Put `value` where `old` was, keeping `old`'s spacing and trailing comment.
@@ -1477,17 +1535,23 @@ pub(crate) fn toml_value_shape(name: &str, value: &toml::Value) -> String {
 /// header-shaped line inside a multi-line string or array is content and stays with it, and
 /// a join the walker could not close is never an entry, so its lines stay too.
 ///
-/// With no such header, a new section is appended, unless a join is still open at EOF (a
-/// multi-line string or array that never closes): the walker reads nothing from that join
-/// on, so an appended section would never be read. The section then goes just before the
-/// header of the section holding the join, which keeps that section whole, or, for a join
-/// in the root table, just before the join's first line. Either way every line the walker
-/// read before is read as before, and the written keys are read back.
+/// With no such header, a new section is appended, unless a multi-line string is still open
+/// at EOF: the walker reads nothing after the line that opened it, so an appended section
+/// would be string text, never read. The section then goes just before the header of the
+/// section holding that string's setting, which keeps that section whole, or, for a setting
+/// in the root table, just before its first line. Either way every line the walker read
+/// before is read as before, and the written keys are read back. An array open at EOF
+/// keeps the plain append: the appended header ends the array for the walker, and a
+/// section placed above it would take the user's list once they close it.
+///
+/// Answers the text and the notes for the user (`Upserted::notes`): a `[section_name]`
+/// header inside the string open at EOF is named, since closing that string would leave
+/// two such tables, the later one read over the one written here.
 fn upsert_toml_section_lines(
     existing: &str,
     section_name: &str,
     kv_lines: &[(&str, String)],
-) -> String {
+) -> (String, Vec<String>) {
     let header = format!("[{}]", section_name);
     // The line of every header the walker reads (and whether it is this section's), and the
     // lines of every entry of a written key in this section.
@@ -1502,20 +1566,25 @@ fn upsert_toml_section_lines(
         }
         Some(_) => {}
     });
-    // Where a new section goes when the file has none: before the join open at EOF, if any
-    // (only one join can reach EOF), at the header of the section holding it.
+    // The multi-line string open at EOF, if any (only one join can reach EOF): its text runs
+    // from the line after the one that opened it to EOF.
+    let open_string = unclosed
+        .iter()
+        .find(|join| join.header.is_none() && join.string);
+    let notes = open_string
+        .map(|join| hidden_section_notes(existing, &header, join))
+        .unwrap_or_default();
+    // Where a new section goes when the file has none: before that string's setting, at the
+    // header of the section holding it.
     let insert_at = if headers.values().any(|&is_target| is_target) {
         None
     } else {
-        unclosed
-            .iter()
-            .find(|join| join.header.is_none())
-            .map(|join| {
-                headers
-                    .range(..join.start)
-                    .next_back()
-                    .map_or(join.start, |(&line, _)| line)
-            })
+        open_string.map(|join| {
+            headers
+                .range(..join.start)
+                .next_back()
+                .map_or(join.start, |(&line, _)| line)
+        })
     };
     let (mut out, mut written) = (Vec::new(), false);
     let emit = |dst: &mut Vec<String>| {
@@ -1549,7 +1618,32 @@ fn upsert_toml_section_lines(
     if !res.ends_with('\n') {
         res.push('\n');
     }
-    res
+    (res, notes)
+}
+
+/// A note for each line of the string `join` (open at EOF) that reads as the `header` table
+/// (`normalize_section_header`, a trailing comment left out): the walker reads it as string
+/// text today, but once the string is closed the file holds a second such table.
+fn hidden_section_notes(existing: &str, header: &str, join: &UnclosedTomlJoin) -> Vec<String> {
+    existing
+        .lines()
+        .enumerate()
+        .skip(join.opened + 1)
+        .filter(|(_, line)| {
+            let line = line.split('#').next().unwrap_or("").trim();
+            normalize_section_header(line) == header
+        })
+        .map(|(at, _)| {
+            format!(
+                "line {} holds a `{header}` header inside the multi-line string opened on line \
+                 {}, which never closes, so it is read as string text; if that string is \
+                 closed, the file holds two `{header}` tables and the line-based readers read \
+                 the later one's settings over the ones written now",
+                at + 1,
+                join.opened + 1
+            )
+        })
+        .collect()
 }
 
 /// Why the full parser rejects `text`, as `line N: <the parser's message>`, or `None`
@@ -5562,11 +5656,13 @@ mod tests {
         );
     }
 
-    /// With no `[name]` header and a join open at EOF (which the line-based readers read
-    /// nothing after), the new section goes just before the header of the section holding
-    /// the join, keeping that section whole, or, in the root table, just before the join's
-    /// first line. Every setting read before is read as before, and the written keys read
-    /// back. An array open at EOF is handled the same way as a string.
+    /// With no `[name]` header and a multi-line string open at EOF (which the line-based
+    /// readers read nothing after), the new section goes just before the header of the
+    /// section holding the string's setting, keeping that section whole, or, in the root
+    /// table, just before the setting's first line. Every setting read before is read as
+    /// before, and the written keys read back. An array open at EOF is not moved past: the
+    /// section is appended, where its header ends the array for the readers, so the user's
+    /// list stays in its own section once they close it.
     #[test]
     fn line_upsert_writes_before_a_join_open_at_eof() {
         let set = &[("enabled", "false".to_string())];
@@ -5581,7 +5677,11 @@ mod tests {
             ),
             (
                 "[hygiene]\ntest_modules = [\n\"A\",\n",
-                "[telemetry]\nenabled = false\n\n[hygiene]\ntest_modules = [\n\"A\",\n",
+                "[hygiene]\ntest_modules = [\n\"A\",\n\n[telemetry]\nenabled = false\n",
+            ),
+            (
+                "[hygiene]\nx = [\n\"a\",\n\"\"\"\nopen\n",
+                "[telemetry]\nenabled = false\n\n[hygiene]\nx = [\n\"a\",\n\"\"\"\nopen\n",
             ),
         ] {
             assert!(existing.parse::<toml::Table>().is_err(), "{existing}");
@@ -5607,6 +5707,99 @@ mod tests {
             .as_deref(),
             Some("1"),
             "control: a section after the inserted one is read"
+        );
+    }
+
+    /// A `[name]` header inside a multi-line string open at EOF is string text to the
+    /// readers, but closing the string would leave a second `[name]` table, read over the
+    /// one written: the update names it in a note, the header in any spacing TOML allows. A
+    /// hidden header of another table draws no note.
+    #[test]
+    fn line_upsert_names_a_table_hidden_in_a_string_open_at_eof() {
+        use super::NonTableValue::Replace;
+        let set = &[("enabled", "false".to_string())];
+        for hidden in [
+            "[hygiene]\nnote = \"\"\"\nnever closed\n[telemetry]\nremote = true\n",
+            "[hygiene]\nnote = \"\"\"\nnever closed\n[ telemetry ] # old\nremote = true\n",
+        ] {
+            let upserted = super::upsert_toml_section_with(hidden, "telemetry", set, Replace)
+                .unwrap_or_else(|why| panic!("{hidden}: {why}"));
+            assert_eq!(upserted.notes.len(), 1, "{:?}", upserted.notes);
+            let note = &upserted.notes[0];
+            assert!(
+                note.contains("line 4 holds a `[telemetry]` header")
+                    && note.contains("opened on line 2")
+                    && note.contains("two `[telemetry]` tables"),
+                "{note}"
+            );
+        }
+        let other = "[hygiene]\nnote = \"\"\"\nnever closed\n[other]\nk = 1\n";
+        let upserted = super::upsert_toml_section_with(other, "telemetry", set, Replace).unwrap();
+        assert!(
+            upserted.notes.is_empty(),
+            "control: another table hidden in the string draws no note: {:?}",
+            upserted.notes
+        );
+    }
+
+    /// A value replaced at a written key stays in the file as a comment above the key, as a
+    /// replaced top-level value does above the new table: above the key's own line in a
+    /// `[name]` table or a dotted spelling, above the table's line for an inline table.
+    /// Control: the top-level replacement's output is unchanged.
+    #[test]
+    fn upsert_toml_section_keeps_a_replaced_key_as_a_comment() {
+        use super::NonTableValue::Replace;
+        let set = &[("remote", "false".to_string())];
+        let why = "# replaced by an update of `[telemetry]`; no reader read this value:\n";
+        for (existing, kept) in [
+            (
+                "[telemetry]\nremote = { k = 1 }\n",
+                "# telemetry.remote = { k = 1 }\nremote = false",
+            ),
+            (
+                "[telemetry]\nsink = \"x\"\n  remote = { k = 1 }\n",
+                "  # telemetry.remote = { k = 1 }\n  remote = false",
+            ),
+            (
+                "telemetry.remote = { k = 1 }\n",
+                "# telemetry.remote = { k = 1 }\ntelemetry.remote = false",
+            ),
+            (
+                "[telemetry.remote]\nk = 1\n",
+                "# telemetry.remote = { k = 1 }\nremote = false",
+            ),
+            (
+                "telemetry = { remote = [{ k = 1 }] }\n",
+                "# telemetry.remote = [{ k = 1 }]\ntelemetry = {",
+            ),
+        ] {
+            let upserted = super::upsert_toml_section_with(existing, "telemetry", set, Replace)
+                .unwrap_or_else(|e| panic!("{existing}: {e}"));
+            let text = &upserted.text;
+            let after: toml::Table = text
+                .parse()
+                .unwrap_or_else(|e| panic!("the result stays valid TOML ({e}):\n{text}"));
+            assert_eq!(
+                after["telemetry"]["remote"].as_bool(),
+                Some(false),
+                "{text}"
+            );
+            assert!(
+                text.contains(why) && text.contains(kept),
+                "{existing}:\n{text}"
+            );
+        }
+        let top = super::upsert_toml_section_with(
+            "telemetry = \"off\"\n",
+            "telemetry",
+            &[("enabled", "false".to_string())],
+            Replace,
+        )
+        .unwrap();
+        assert_eq!(
+            top.text,
+            format!("\n{why}# telemetry = \"off\"\n[telemetry]\nenabled = false\n"),
+            "control: the top-level replacement is unchanged"
         );
     }
 

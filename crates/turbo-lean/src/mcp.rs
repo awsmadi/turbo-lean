@@ -564,6 +564,9 @@ pub fn run_telemetry_command(
                 cfg_path.display()
             );
         }
+        for note in &updated.notes {
+            eprintln!("turbo-lean: note: {}: {note}", cfg_path.display());
+        }
     }
 
     let policy = resolve_telemetry_policy(project_dir);
@@ -6265,15 +6268,17 @@ mod tests {
             "{after}"
         );
         // A table at a key the command writes, in an inline spelling, is refused the same way
-        // by `enable`, and replaced by `disable`.
-        for (shaped, shape) in [
+        // by `enable`, and replaced by `disable`, the old value kept as a comment.
+        for (shaped, shape, kept) in [
             (
                 "[telemetry]\nremote = { k = 1 }\n[axioms]\nallow = [\"x\"]\n",
                 "`[telemetry] remote` is a table",
+                "# telemetry.remote = { k = 1 }\n",
             ),
             (
                 "telemetry = { remote = [{ k = 1 }] }\n[axioms]\nallow = [\"x\"]\n",
                 "`[telemetry] remote` is an array of tables",
+                "# telemetry.remote = [{ k = 1 }]\n",
             ),
         ] {
             fs::write(&cfg, shaped).unwrap();
@@ -6289,8 +6294,14 @@ mod tests {
             assert_eq!(fs::read_to_string(&cfg).unwrap(), shaped);
             run_telemetry_command("disable", Some(&proj_dir), true).unwrap();
             let after = parses("disable");
+            let read: toml::Table = after.parse().unwrap();
+            assert_eq!(
+                read["telemetry"]["remote"].as_bool(),
+                Some(false),
+                "{after}"
+            );
             assert!(
-                after.contains("[axioms]") && !after.contains("k = 1"),
+                after.contains("[axioms]") && after.contains(kept),
                 "{after}"
             );
             let policy = resolve_telemetry_policy(Some(&proj_dir));
