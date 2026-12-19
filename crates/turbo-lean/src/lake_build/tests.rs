@@ -955,7 +955,9 @@ mod check_ownership {
 
     /// A cached entry that has since become a symlink to a non-UTF-8 dir ends in a failing
     /// resolve: the hit re-validates, the bad row is discarded, and the fresh spawn rejects
-    /// the project, with or without a caller `LEAN_PATH`.
+    /// the project, with or without a caller `LEAN_PATH`. (The user-visible half is pinned by
+    /// `eval_fails_closed_when_the_project_lake_env_does_not_resolve` in
+    /// `tests/daemon_lifecycle.rs`.)
     /// Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name.
     #[cfg(target_os = "linux")]
     #[test]
@@ -996,7 +998,8 @@ mod check_ownership {
 
     /// A relative cached `LEAN_PATH` entry (bad row, healthy disk) self-heals: the row is
     /// discarded and a fresh spawn re-seeds the cache, so the resolve succeeds and the stored
-    /// row is absolute again. Which check rejects the row first is not observed here.
+    /// row is absolute again. Which check rejects the row first is not observed here (the
+    /// validator's own message is pinned by `serving_a_lake_env_validates_without_a_toolchain`).
     #[cfg(unix)]
     #[test]
     fn cached_lake_env_heals_a_relative_lean_path_entry() -> Result<()> {
@@ -1254,7 +1257,8 @@ mod check_ownership {
 
     /// A project dir carrying `;` spawns: Lean splits only on `:`, so its LEAN_PATH entries
     /// serve whole, while every `LD_LIBRARY_PATH` push derived from it drops (ld.so splits
-    /// on `;` too).
+    /// on `;` too). A `:` still fails the whole resolve at the front door
+    /// (`absolute_project_dir_never_returns_relative` pins that half).
     #[cfg(unix)]
     #[test]
     fn spawn_keeps_lean_path_and_drops_ld_entries_under_a_semicolon_project() -> Result<()> {
@@ -1448,7 +1452,9 @@ mod check_ownership {
         let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
         let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
         let mut env = HashMap::from([("LEAN_PATH".to_string(), "rel/bogus".to_string())]);
-        // With a caller LEAN_PATH set, this env fails validation, naming the rejected entry.
+        // With a caller LEAN_PATH set, this env fails validation, naming the rejected entry
+        // (the validator's exact wording is pinned by
+        // `serving_a_lake_env_validates_without_a_toolchain`).
         // The validator and the lake-entry rule share the "must be absolute" phrase, so the
         // assert checks the entry and the phrase, not which produced it.
         std::env::set_var("LEAN_PATH", std::env::temp_dir());
@@ -2830,7 +2836,8 @@ mod check_ownership {
     /// A non-UTF-8 folder under .lake/packages that no manifest lists is scan-only: both
     /// sides skip it with a warning instead of failing every resolve. The claim is equality
     /// with the pre-stray control env, since the conversion rejects a non-UTF-8 path rather
-    /// than minting U+FFFD. (A manifest-listed package is hard on LEAN_PATH; LD drops it.)
+    /// than minting U+FFFD. (An existing manifest-listed package is hard on LEAN_PATH, pinned by
+    /// `manifest_listed_package_fails_the_spawn_hard`; LD drops it.)
     /// Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name.
     #[cfg(target_os = "linux")]
     #[test]
@@ -2944,7 +2951,8 @@ mod check_ownership {
     /// A manifest-listed package resolving into an existing non-UTF-8 dir fails the spawn
     /// hard with the LEAN_PATH cause: a declared dependency is not skippable. (An absent one
     /// is skipped and makes the spawn uncacheable; the LD side drops rather than fails, which
-    /// is unobservable here since the spawn refuses first.)
+    /// is unobservable here since the spawn refuses first, and is pinned by
+    /// `existing_non_utf8_manifest_package_drops_from_ld_not_the_spawn`.)
     /// Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name.
     #[cfg(target_os = "linux")]
     #[test]
