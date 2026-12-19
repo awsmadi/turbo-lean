@@ -1525,7 +1525,8 @@ impl TurboStore {
     }
 
     /// Batch-store raw `(file_hash, split_json)` pairs into `file_splits.sst` (`LeanSys.Lsm`)
-    /// and `file_split_cache`.
+    /// and `file_split_cache`. Unlike `batch_put_file_splits`, this raw form takes no degrade
+    /// gate (it never parses the JSON), so callers that hold a split use that typed put.
     pub fn batch_put_cached_file_splits(&self, entries: &[(String, String)]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
@@ -1557,6 +1558,15 @@ impl TurboStore {
     }
 
     /// Batch-store multiple parsed `SplitResult`s into `file_split_cache` in a single SQLite transaction.
+    ///
+    /// The store's belt for the split persist gate: an entry whose split is marked
+    /// `deps_degraded` is left out, in every build, and the rest are stored. The writers
+    /// already skip such rows (the shm-split write helpers in `lake_build`); this catches a
+    /// writer that does not. The belt sees only the split's flag, not its dep list (the key
+    /// is a plain hash), so the full two-signal check stays in the writers. A split computed
+    /// from a degraded dep list records the flag at fold time, so the flag is set for every
+    /// such split; a row that slipped through anyway could never be read back, since its key
+    /// embeds a per-call nonce.
     pub fn batch_put_file_splits(
         &self,
         entries: &[(String, &crate::splitter::SplitResult)],
@@ -1565,6 +1575,9 @@ impl TurboStore {
             return Ok(());
         }
         let raw_entries = par_filter_map(entries, |(fh, split)| {
+            if split.deps_degraded() {
+                return None;
+            }
             let mut compact = (*split).clone();
             let keep_proof_text = compact.hygiene.has_sorry;
             compact.skeleton_source.clear();

@@ -2677,6 +2677,47 @@ mod check_ownership {
         Ok(())
     }
 
+    /// The store's split put is a belt behind the writers: handed a split marked
+    /// `deps_degraded` directly, it stores no row and the key misses, while a clean split
+    /// beside it is stored and reads back (the control).
+    #[test]
+    fn store_refuses_degraded_split_rows() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("degraded-store-belt-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let degraded = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-3:call0");
+        let src = "import App\ndef x : Nat := 1\n";
+        let degraded_split = crate::splitter::split_lean_source(src, std::slice::from_ref(&degraded));
+        assert!(degraded_split.deps_degraded(), "control: the split records the degrade");
+        let clean_split = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
+        let degraded_key = "d".repeat(64);
+        let clean_key = "c".repeat(64);
+        let before = store.file_split_and_stat_row_counts()?;
+        store.batch_put_file_splits(&[(degraded_key.clone(), &degraded_split)])?;
+        assert_eq!(store.file_split_and_stat_row_counts()?, before, "a degraded split stores no row");
+        store.batch_put_file_splits(&[(degraded_key.clone(), &degraded_split), (clean_key.clone(), &clean_split)])?;
+        let after = store.file_split_and_stat_row_counts()?;
+        assert_eq!(after.0, before.0 + 1, "a mixed put stores exactly its clean row");
+        let read = store.batch_get_file_splits(&[degraded_key.clone(), clean_key.clone()])?;
+        assert!(!read.contains_key(&degraded_key), "the degraded key misses");
+        assert!(read.contains_key(&clean_key), "control: the clean key reads back");
+        Ok(())
+    }
+
+    /// The shm serializer is the last belt: a degraded split reaching it means its writer
+    /// skipped the persist gate, and debug and test builds fail on the spot.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a degraded split reached the shm serializer")]
+    fn shm_serializer_panics_on_a_degraded_split_in_debug_builds() {
+        let degraded = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-4:call0");
+        let split = crate::splitter::split_lean_source("def x : Nat := 1\n", std::slice::from_ref(&degraded));
+        assert!(split.deps_degraded(), "control: the split records the degrade");
+        let _ = compact_split_for_shm_cache(&split);
+    }
+
     /// Degraded shard identities never reach the store, whatever the writer: the split
     /// mints the marker into every shard's `prefix_env_hash`, the key derivations carry
     /// it outward (the theorem-shard key re-applies it on its hash output; the fission

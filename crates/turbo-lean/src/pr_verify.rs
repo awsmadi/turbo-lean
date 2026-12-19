@@ -714,7 +714,8 @@ impl PrClassificationAccum {
 /// entries rather than rebuilding them, so a map that held one would carry it indefinitely.
 /// It filters entries instead of writing files, so it reads the predicate itself; the
 /// predicate's other users are the shm-split write helpers beside
-/// `lake_build::shm_file_splits_dir`.
+/// `lake_build::shm_file_splits_dir`, and the store's split put carries a belt on the
+/// split's flag.
 fn head_tree_entry_unless_degraded(
     base_src: &str,
     sp: &splitter::SplitResult,
@@ -4155,7 +4156,12 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
             }
         }
         let sp = split_lean_source(src, &dep_hashes);
-        let _ = store.batch_put_file_splits(&[(fk, &sp)]);
+        // The split persist gate, at a split put outside the cache helpers whose dep list
+        // can be degraded: such a row could never be read back (its key embeds a per-call
+        // nonce).
+        if !crate::lake_build::split_row_degraded(&dep_hashes, sp.deps_degraded()) {
+            let _ = store.batch_put_file_splits(&[(fk, &sp)]);
+        }
         Ok(sp)
     };
 

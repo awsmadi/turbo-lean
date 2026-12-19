@@ -2095,7 +2095,14 @@ pub(crate) fn compute_single_stat_hash(pk: &str, ms: i64, mn: i64, sz: i64) -> S
     h.finalize().to_hex().to_string()
 }
 
+/// The shm form of a split. Every shm-split serialization goes through here, after the
+/// persist gate, so a degraded split reaching it is a writer that skipped the gate: debug
+/// and test builds fail on the spot (the flag half of the gate; the dep list is not in view).
 pub(crate) fn compact_split_for_shm_cache(split: &splitter::SplitResult) -> splitter::SplitResult {
+    debug_assert!(
+        !split.deps_degraded(),
+        "a degraded split reached the shm serializer: its writer skipped the shm-split persist gate"
+    );
     let mut compact = split.clone();
     let keep_proof_text = compact.hygiene.has_sorry;
     compact.skeleton_source.clear();
@@ -2668,8 +2675,8 @@ pub(crate) fn load_and_split_files_cached(
 /// derivations (see `key_carries_degrade`). Do not re-prepend the marker here: every `fk_`
 /// name takes the key's first 24 bytes, which a 31-byte marker prefix would make one name
 /// shared by every degraded file, and the v12 slice key hashes these keys again. The
-/// persist gate for this key's consumers lives in the shm-split write helpers, not in the
-/// key.
+/// persist gate for this key's consumers lives in the shm-split write helpers and the
+/// store's split put (`TurboStore::batch_put_file_splits`), not in the key.
 pub(crate) fn compute_file_split_key_with_deps(src_blake3: &str, dep_hashes: &[String]) -> String {
     if dep_hashes.is_empty() {
         return TurboStore::compute_file_split_key_from_src_hash(src_blake3);
