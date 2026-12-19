@@ -33,7 +33,7 @@ pub(super) fn emit_remote_decl_result(
     prefix_env_hash: &str,
     total_shards_in_file: usize,
     dur_ms: i64,
-    receipts_persisted: bool,
+    persistence: (bool, super::ReceiptsPersistence),
     degrade_reason: Option<&str>,
     subject: &Path,
 ) -> Result<(u64, serde_json::Value)> {
@@ -67,20 +67,11 @@ pub(super) fn emit_remote_decl_result(
     });
     kernel_prov.insert_json_fields(&mut out_json);
     // Every remote-decl caller routes through here, so the persistence field rides every
-    // such summary from one site. A remote cache hit still reads stored: the caller's
-    // local mirror publish runs on both remote statuses.
-    let persisted = super::note_receipts_persisted(
-        &mut out_json,
-        receipts_persisted,
-        if receipts_persisted {
-            super::ReceiptsPersistence::Stored
-        } else {
-            super::ReceiptsPersistence::SkippedDegraded
-        },
-        (!receipts_persisted)
-            .then(|| degrade_reason.unwrap_or(crate::lake_build::UNKNOWN_DEGRADE_REASON)),
-        subject,
-    );
+    // such summary from one site. The caller passes the outcome its gate computed, typed, so
+    // a false that is not a degrade cannot read as one; the reason rides only the skipped
+    // state. A remote cache hit still reads stored: the caller's local mirror publish runs
+    // on both remote statuses.
+    let persisted = super::note_receipts_state(&mut out_json, persistence, degrade_reason, subject);
     if emit_stdout {
         if json_output {
             println!("{}", serde_json::to_string_pretty(&out_json)?);
@@ -641,9 +632,11 @@ fn try_stateless_remote_single_decl_check(
         Some(&attested.kernel_type_hash),
     )?;
     let mut store = TurboStore::open(Some(cache_root))?;
-    // The belt behind the entrance (a degraded dep list never reaches here): the publish
-    // and the summary read the same binding.
-    let publish_ok = !split.deps_degraded();
+    // The belt behind the entrance (a degraded dep list never reaches here): the arm's ONE
+    // degrade binding, the split flag OR a marker on the key it publishes, which the publish
+    // and the summary both read, as every other keyed arm does.
+    let degraded = super::split_keys_degraded(split.deps_degraded(), [shard_key.as_str()]);
+    let publish_ok = !degraded;
     if publish_ok {
         store.batch_publish_theorem_shards(
             &toolchain,
@@ -674,7 +667,7 @@ fn try_stateless_remote_single_decl_check(
         &shard.prefix_env_hash,
         split.shards.len(),
         dur_ms,
-        publish_ok,
+        super::receipts_outcome(true, true, degraded),
         super::split_degrade_reason(&split),
         file,
     )?;

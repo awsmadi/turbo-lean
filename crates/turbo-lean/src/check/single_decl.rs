@@ -4836,7 +4836,7 @@ pub(super) fn check_single_decl(
                 &shard.prefix_env_hash,
                 split.shards.len(),
                 dur_ms,
-                publish_ok,
+                super::receipts_outcome(true, true, remote_degraded),
                 super::split_degrade_reason(split),
                 file,
             )?;

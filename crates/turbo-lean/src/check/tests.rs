@@ -149,6 +149,47 @@ fn note_receipts_persisted_refuses_a_reason_without_the_skip() {
     );
 }
 
+/// The remote-decl summary reports the outcome its caller computed, typed: a false that is
+/// not a degrade keeps its own state and names no reason, the degraded skip names its
+/// reason, and a stored publish reads stored.
+#[test]
+fn remote_decl_result_reports_the_typed_outcome() -> Result<()> {
+    let prov = test_kernel_prov(crate::kernel::ResolvedKernelEngine::Standard, false);
+    let reply = serde_json::json!({});
+    let emit = |persistence, reason| {
+        super::remote::emit_remote_decl_result(
+            true,
+            false,
+            &prov,
+            &reply,
+            "remote_theorem_verified",
+            "T.a",
+            "key",
+            "http://127.0.0.1:1",
+            false,
+            "ih",
+            "peh",
+            1,
+            0,
+            persistence,
+            reason,
+            Path::new("Remote.lean"),
+        )
+        .map(|(_, out)| out)
+    };
+    let partial = emit((false, ReceiptsPersistence::Partial), None)?;
+    assert_eq!(partial["receipts_persistence"], "partial");
+    assert_eq!(partial["receipts_persisted"], false);
+    assert!(partial.get("degrade_reason").is_none(), "a non-degrade false names no reason");
+    let skipped = emit((false, ReceiptsPersistence::SkippedDegraded), Some("invalid_project_lib_dirs"))?;
+    assert_eq!(skipped["receipts_persistence"], "skipped_degraded");
+    assert_eq!(skipped["degrade_reason"], "invalid_project_lib_dirs");
+    let stored = emit((true, ReceiptsPersistence::Stored), None)?;
+    assert_eq!(stored["receipts_persistence"], "stored");
+    assert_eq!(stored["receipts_persisted"], true);
+    Ok(())
+}
+
 /// A row an older binary wrote carries only the degraded flag and no recorded reason; the
 /// summary still names the cause, off the shards' marked keys (the store-enforced carrier).
 /// A split this binary builds records its reason, and the field and the keys agree.
