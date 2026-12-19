@@ -6182,6 +6182,8 @@ lean_lib Smoke where
     /// A module-unit key does not bind the trust domain, so an untrusted run can meet a
     /// trusted row for the same key: its publish is refused (no row update), and the
     /// publisher answers `Ok(None)`, never `Some(entries)` for an action it did not publish.
+    /// The refusal is read before staging, so no blob is registered or pinned for it, and
+    /// no `.done` stamp is left for a waiting peer to read as a hit.
     #[test]
     fn module_unit_publish_refused_over_a_trusted_row_answers_none() -> Result<()> {
         let dir = make_temp_test_dir("unit_conflict_refused");
@@ -6193,14 +6195,14 @@ lean_lib Smoke where
             [],
         )?;
         let bytes = b"untrusted-unit-artifact".to_vec();
-        let items = vec![(
-            blake3::hash(&bytes).to_hex().to_string(),
-            bytes.clone(),
-            "olean".to_string(),
-            "lib/lean/U.olean".to_string(),
-            bytes.len() as u64,
-        )];
-        let answer = commit_staged_module_cas_entry(&mut store, "shared_unit_key", "tc", "untrusted:pr", 0, 1, items)?;
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let items = || {
+            vec![(hash.clone(), bytes.clone(), "olean".to_string(), "lib/lean/U.olean".to_string(), bytes.len() as u64)]
+        };
+        let blob_rows = |st: &TurboStore| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM blobs WHERE blob_hash = ?1", [&hash], |r| r.get(0))?)
+        };
+        let answer = commit_staged_module_cas_entry(&mut store, "shared_unit_key", "tc", "untrusted:pr", 1, 1, items())?;
         assert!(answer.is_none(), "a refused module-unit publish answers None: {answer:?}");
         let row: (String, String) = store.conn.query_row(
             "SELECT output_manifest_hash, trust_domain FROM actions WHERE action_key = 'shared_unit_key'",
@@ -6208,6 +6210,17 @@ lean_lib Smoke where
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         assert_eq!(row, ("trusted-manifest".to_string(), "trusted".to_string()), "the trusted row is untouched");
+        assert!(
+            !store.root.join("locks/shared_unit_key.done").exists(),
+            "a refused publish leaves no `.done` stamp"
+        );
+        assert_eq!(blob_rows(&store)?, 0, "a refusal seen before staging registers no blob");
+        assert!(!store.blob_path(&hash).exists(), "a refusal seen before staging writes no blob");
+        // Control: the same items under a fresh key stage and publish, so the blob checks
+        // above can see a staged blob.
+        let clean = commit_staged_module_cas_entry(&mut store, "fresh_unit_key", "tc", "untrusted:pr", 1, 1, items())?;
+        assert!(clean.is_some_and(|e| e.len() == 1), "control: a fresh key publishes its entry");
+        assert_eq!(blob_rows(&store)?, 1, "control: the fresh key's blob is registered");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

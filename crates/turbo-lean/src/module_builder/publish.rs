@@ -5333,6 +5333,14 @@ pub(super) fn commit_staged_module_cas_entry(
 ) -> Result<Option<Vec<BlobEntry>>> {
     match store.acquire_singleflight(mod_action_key, toolchain, "module_unit", trust_domain)? {
         SingleflightOutcome::Leader(mut lease) => {
+            // Module-unit keys do not bind the trust domain, so an untrusted run can lead a
+            // key that a trusted row already holds, and its publish would be refused. Read
+            // that refusal BEFORE staging: blobs staged for it would stay registered and
+            // pinned with no action row pointing at them. (The publish's own upsert still
+            // decides, should a trusted row land in between.)
+            if store.publish_would_be_refused(lease.action_key(), trust_domain)? {
+                return Ok(None);
+            }
             let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
             let ingest = (trust_domain == "trusted")
                 .then(|| store.native_ingest_guard())
@@ -5345,9 +5353,9 @@ pub(super) fn commit_staged_module_cas_entry(
             };
             match store.publish_action(&lease, &entries, dur_ms, 0, 0, trust_domain) {
                 Ok(Some(_)) => Ok(Some(entries)),
-                // Refused over a trusted row (module-unit keys do not bind the trust
-                // domain): the staged blobs stay registered with no new action pointing at
-                // them (GC owns them), and nothing was published.
+                // Refused over a trusted row that landed after the read above: nothing was
+                // published, and the blobs staged for it stay registered with no new action
+                // pointing at them until GC. The publisher writes no `.done` on a refusal.
                 Ok(None) => Ok(None),
                 Err(e) => {
                     store.remove_singleflight_done(lease.action_key());

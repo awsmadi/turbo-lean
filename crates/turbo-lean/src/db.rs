@@ -2145,6 +2145,23 @@ impl TurboStore {
             && self.entries_intact_on_disk(outputs)
     }
 
+    /// Whether the action publishers would refuse a `trust_domain` publish of `action_key`
+    /// now: their upsert admits a trusted publish always, and any other only when no
+    /// trusted row holds the key (in any status). A caller that stages blobs ahead of its
+    /// publish reads this first, so a refusal it can see coming stages nothing: staged
+    /// blobs with no action row stay registered (and pinned at the staging level) until GC.
+    /// The publish's own upsert still decides; this is the early read of the same rule.
+    pub(crate) fn publish_would_be_refused(&self, action_key: &str, trust_domain: &str) -> Result<bool> {
+        if trust_domain == "trusted" {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM actions WHERE action_key = ?1 AND trust_domain = 'trusted')",
+            params![action_key],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn get_cached_action_no_hit_bump(
         &self,
         action_key: &str,
