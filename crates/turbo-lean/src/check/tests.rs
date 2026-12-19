@@ -5523,35 +5523,145 @@ fn static_preflight_refuses_bad_lakefile_and_unknown_decl_with_suggestions() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The sharded modulo-sorry arm's plain line (a file that used no sorry) counts every miss:
-/// a shard that verified only modulo sorry without using one is a policy verify, never
-/// stored, and the line names it beside the clean verifies, so its total matches
-/// `shard_misses` and it agrees with the JSON note, which reads (false, not_due) whenever
-/// such a verify happened.
+/// The sharded modulo-sorry arm's lines count every miss and name each class that verified
+/// beside the clean one, and each cell's outcome rule reads what its words say: a degrade
+/// that skipped a clean verify reads skipped_degraded, an uncertified verify reads partial,
+/// a policy verify alone reads (false, not_due), and clean verifies alone read stored.
+/// `degraded` is read off the clean word, as the arm derives the word from its degrade
+/// binding ("NOT persisted" exactly when the degrade skipped a clean mint).
 #[test]
-fn sharded_plain_line_counts_policy_verifies_beside_clean_ones() {
+fn sharded_lines_count_every_class_beside_clean_ones() {
     use super::single_file::sharded_miss_words;
-    for (clean, policy, word, want) in [
-        (2, 0, "cached", "2 misses cached"),
-        (2, 1, "cached", "3 misses (2 cached, 1 verified, not stored (policy))"),
-        (0, 1, "cached", "1 misses (0 cached, 1 verified, not stored (policy))"),
+    use ReceiptsPersistence::{NotDue, Partial, SkippedDegraded, Stored};
+    const UNCERT: &str = "verified, not certified (the strict check did not finish)";
+    let cells: [(usize, usize, usize, &str, String, (bool, ReceiptsPersistence)); 7] = [
+        (2, 0, 0, "cached", "2 misses cached".to_string(), (true, Stored)),
+        (
+            2,
+            0,
+            1,
+            "cached",
+            "3 misses (2 cached, 1 verified, not stored (policy))".to_string(),
+            (false, NotDue),
+        ),
+        (
+            0,
+            0,
+            1,
+            "cached",
+            "1 misses (0 cached, 1 verified, not stored (policy))".to_string(),
+            (false, NotDue),
+        ),
         (
             1,
+            0,
             2,
             "NOT persisted",
-            "3 misses (1 NOT persisted, 2 verified, not stored (policy))",
+            "3 misses (1 NOT persisted, 2 verified, not stored (policy))".to_string(),
+            (false, SkippedDegraded),
         ),
-    ] {
-        assert_eq!(sharded_miss_words(clean, policy, word), want, "clean={clean} policy={policy}");
-        let (persisted, state) = receipts_outcome_by_class(clean > 0, policy > 0, false);
-        if policy > 0 {
-            assert_eq!(
-                (persisted, state),
-                (false, ReceiptsPersistence::NotDue),
-                "a line that names policy verifies sits beside the note's policy pairing"
-            );
-        }
+        (
+            0,
+            1,
+            0,
+            "cached",
+            format!("1 misses (0 cached, 1 {UNCERT})"),
+            (false, Partial),
+        ),
+        (
+            1,
+            1,
+            1,
+            "cached",
+            format!("3 misses (1 cached, 1 {UNCERT}, 1 verified, not stored (policy))"),
+            (false, Partial),
+        ),
+        (
+            1,
+            1,
+            0,
+            "NOT persisted",
+            format!("2 misses (1 NOT persisted, 1 {UNCERT})"),
+            (false, SkippedDegraded),
+        ),
+    ];
+    for (clean, uncertified, policy, word, want_line, want_outcome) in cells {
+        let degraded = word == "NOT persisted";
+        assert_eq!(
+            sharded_miss_words(clean, uncertified, policy, word),
+            want_line,
+            "clean={clean} uncertified={uncertified} policy={policy} word={word}"
+        );
+        assert_eq!(
+            receipts_outcome_by_classes(clean > 0, uncertified > 0, policy > 0, degraded),
+            want_outcome,
+            "clean={clean} uncertified={uncertified} policy={policy} degraded={degraded}"
+        );
     }
+}
+
+/// A no-sorry shard whose strict check crashed, timed out or failed its import, and which
+/// then passed only modulo sorry with no sorry used, counts as not certified, never as a
+/// policy verify: the reply predicate says the strict check never reached a verdict, the
+/// outcome reads `partial`, and directory mode folds that as a shortfall instead of
+/// counting the file policy-gated. A strict check that finished and rejected the shard is a
+/// verdict, so its modulo pass stays a policy verify (a clean-text shard that depends on a
+/// sorry upstream).
+#[test]
+fn a_crashed_strict_check_reads_not_certified_not_policy() {
+    use super::directory::WholeRunsPersistence;
+    use super::single_file::strict_reply_unfinished;
+    use crate::zygote::ZygoteEvalReply;
+    let finished_ok = ZygoteEvalReply {
+        ok: true,
+        import_ok: true,
+        ..Default::default()
+    };
+    let finished_rejected = ZygoteEvalReply {
+        ok: false,
+        import_ok: true,
+        ..Default::default()
+    };
+    let crashed = ZygoteEvalReply {
+        import_ok: true,
+        crashed: true,
+        ..Default::default()
+    };
+    let timed_out = ZygoteEvalReply {
+        import_ok: true,
+        timed_out: true,
+        ..Default::default()
+    };
+    let import_failed = ZygoteEvalReply {
+        import_ok: false,
+        ..Default::default()
+    };
+    assert!(!strict_reply_unfinished(&finished_ok));
+    assert!(
+        !strict_reply_unfinished(&finished_rejected),
+        "a finished rejection is a verdict"
+    );
+    for reply in [&crashed, &timed_out, &import_failed] {
+        assert!(strict_reply_unfinished(reply), "{reply:?}");
+    }
+    // The crashed-strict run: nothing clean, one uncertified verify. The rule it used to
+    // fall under, the two-class one, read it as the policy pairing.
+    assert_eq!(
+        receipts_outcome_by_class(false, true, false),
+        (false, ReceiptsPersistence::NotDue),
+        "control: as a policy verify it read the policy signature"
+    );
+    let outcome = receipts_outcome_by_classes(false, true, false, false);
+    assert_eq!(outcome, (false, ReceiptsPersistence::Partial));
+    let mut out = serde_json::json!({});
+    note_receipts_state(&mut out, outcome, None, Path::new("Crash.lean"));
+    assert_receipts_fields(&out, false, "partial");
+    let mut fold = WholeRunsPersistence::default();
+    fold.absorb(&out);
+    assert!(
+        fold.any_partial && fold.policy_unpersisted == 0,
+        "directory mode folds it as a shortfall, never as a policy-gated file"
+    );
 }
 
 /// The alien `--emit-olean` arm publishes the deferred shards only on an accepted verdict:

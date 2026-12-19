@@ -34,26 +34,43 @@ pub(super) struct DeferredShardPublish {
     pub dur_ms: i64,
 }
 
-/// The miss part of the sharded modulo-sorry arm's plain verified line (the file used no
-/// sorry). A shard can still verify only modulo sorry without using one (it failed the
-/// strict check), and such a verify is never stored (policy), so when any did, the line
-/// counts every miss and names both classes: the clean verifies with `clean_word` (their
-/// own stored or skipped outcome) and the policy verifies as not stored. The total then
-/// matches `shard_misses`, and the line agrees with the JSON note, which reads
-/// (false, not_due) for that run.
+/// The miss part of the sharded modulo-sorry arm's two verified lines. Every miss verified,
+/// in one of three classes: clean (with `clean_word`, their own stored or skipped outcome),
+/// uncertified (passed only modulo sorry, with no sorry used, after a strict check that
+/// never reached a verdict; never stored), and policy (any other modulo-sorry verify; never
+/// stored by design). When only the clean class verified, the words stay short; otherwise
+/// they count every miss and name each class that verified, so the total matches
+/// `shard_misses`.
 pub(super) fn sharded_miss_words(
     clean_verified: usize,
+    uncertified_verified: usize,
     policy_verified: usize,
     clean_word: &str,
 ) -> String {
-    if policy_verified == 0 {
-        format!("{clean_verified} misses {clean_word}")
-    } else {
-        format!(
-            "{} misses ({clean_verified} {clean_word}, {policy_verified} verified, not stored (policy))",
-            clean_verified + policy_verified
-        )
+    if uncertified_verified == 0 && policy_verified == 0 {
+        return format!("{clean_verified} misses {clean_word}");
     }
+    let mut classes = vec![format!("{clean_verified} {clean_word}")];
+    if uncertified_verified > 0 {
+        classes.push(format!(
+            "{uncertified_verified} verified, not certified (the strict check did not finish)"
+        ));
+    }
+    if policy_verified > 0 {
+        classes.push(format!("{policy_verified} verified, not stored (policy)"));
+    }
+    format!(
+        "{} misses ({})",
+        clean_verified + uncertified_verified + policy_verified,
+        classes.join(", ")
+    )
+}
+
+/// Whether a strict check ran without reaching a verdict: it crashed, timed out or failed
+/// its import. A shard that then passes only modulo sorry, with no sorry used, was not
+/// certified for an infrastructure reason, which is neither a policy nor a degrade.
+pub(super) fn strict_reply_unfinished(reply: &crate::zygote::ZygoteEvalReply) -> bool {
+    reply.crashed || reply.timed_out || !reply.import_ok
 }
 
 /// Gate the whole-file fresh read's compare on the cached and fresh DEGRADE STATES
@@ -325,6 +342,7 @@ pub(super) fn check_single_file(
                 uncached_shards.iter().map(|(k, _)| k.as_str()),
             );
             let mut clean_verified = 0usize;
+            let mut uncertified_verified = 0usize;
             for (shard_key, shard) in &uncached_shards {
                 let shard_has_sorry = shard_text_contains_sorry_or_admit(shard);
                 let rooted_target = shard.rooted_name();
@@ -340,6 +358,10 @@ pub(super) fn check_single_file(
                     .unwrap_or_default();
                 let shard_t0 = Instant::now();
                 let targets_vec = vec![rooted_target.clone()];
+                // Whether the strict check ran and never reached a verdict (it crashed,
+                // timed out or failed its import): a modulo-sorry pass after that, with no
+                // sorry used, is a verify the strict check could not certify, not a policy.
+                let mut strict_unfinished = false;
 
                 if !shard_has_sorry {
                     // Try strict verification first so clean sibling shards with `0 sorryAx`
@@ -355,6 +377,7 @@ pub(super) fn check_single_file(
                         Some(crate::zygote::remaining_timeout_ms(None, *t0)),
                         &file_lean_args,
                     )?;
+                    strict_unfinished = strict_reply_unfinished(&strict_reply);
                     let c_abi_sound = unsafe {
                         crate::splitter::turbo_spec_is_sound_decl_summary(
                             0,
@@ -437,6 +460,9 @@ pub(super) fn check_single_file(
                         || mod_reply.used_sorry
                         || !mod_reply.sorry_decls.is_empty();
                     file_used_sorry |= this_used_sorry;
+                    if strict_unfinished && !this_used_sorry {
+                        uncertified_verified += 1;
+                    }
                     for sd in mod_reply.sorry_decls {
                         if !file_sorry_decls.contains(&sd) {
                             file_sorry_decls.push(sd);
@@ -549,13 +575,15 @@ pub(super) fn check_single_file(
                 }
             }
 
-            // Every miss above verified (a failure bails), in one of two classes: a clean
-            // verify OWES its receipt, and a modulo-sorry verify is never stored on any env
-            // (policy), so the next run verifies it again whatever the env. A degrade
-            // blames only the clean class. The batch is empty under a degrade by
-            // construction (the mints above never built one), so `clean_shards_cached`
-            // says what was stored.
-            let policy_verified = uncached_shards.len() - clean_verified;
+            // Every miss above verified (a failure bails), in one of three classes: a clean
+            // verify OWES its receipt; a verify that passed only modulo sorry, with no sorry
+            // used, after a strict check that never reached a verdict is not certified (an
+            // infrastructure miss, never stored, nothing to blame); and any other modulo-sorry
+            // verify is never stored on any env (policy). The last two verify again on the
+            // next run. A degrade blames only the clean class. The batch is empty under a
+            // degrade by construction (the mints above never built one), so
+            // `clean_shards_cached` says what was stored.
+            let policy_verified = uncached_shards.len() - clean_verified - uncertified_verified;
             if !clean_batch_items.is_empty() {
                 store.batch_publish_theorem_shards(toolchain, "trusted", &clean_batch_items)?;
             }
@@ -578,18 +606,20 @@ pub(super) fn check_single_file(
                 "shard_hits": hits,
                 "shard_misses": misses,
                 "clean_shards_cached": clean_batch_items.len(),
+                "uncertified_verified": uncertified_verified,
                 "lake_env_cache_hit": env_cache_hit,
                 "interface_hash": split.interface_hash,
                 "elapsed_ms": dur_ms
             });
             kernel_prov.insert_json_fields(&mut out_json);
             // The facts the mint gates read: each class's count, and the arm's one degrade
-            // binding. A sorry verify reads (false, not_due), and a skipped clean verify
-            // reads skipped with the reason.
+            // binding. A skipped clean verify reads skipped with the reason, an uncertified
+            // verify reads `partial`, and a sorry verify reads (false, not_due).
             super::note_receipts_state(
                 &mut out_json,
-                super::receipts_outcome_by_class(
+                super::receipts_outcome_by_classes(
                     clean_verified > 0,
+                    uncertified_verified > 0,
                     policy_verified > 0,
                     degraded,
                 ),
@@ -597,9 +627,9 @@ pub(super) fn check_single_file(
                 file,
             );
             // The word the human lines give the CLEAN verifies is the clean class's own
-            // outcome: stored unless the degrade skipped the mint. The plain line also names
-            // the policy verifies beside them (`sharded_miss_words`), so its count matches
-            // `shard_misses`.
+            // outcome: stored unless the degrade skipped the mint. Both lines name the
+            // uncertified and policy verifies beside them (`sharded_miss_words`), so their
+            // counts match `shard_misses`.
             let persisted_word = if degraded && clean_verified > 0 {
                 "NOT persisted"
             } else {
@@ -611,13 +641,17 @@ pub(super) fn check_single_file(
                     println!("{}", serde_json::to_string_pretty(&out_json)?);
                 } else if file_used_sorry {
                     println!(
-                        "[turbo-lean] VERIFIED MODULO SORRY {} ({} sorry decl(s): [{}], {} clean hits, {} clean misses {}, interface_hash={}.., {} ms)",
+                        "[turbo-lean] VERIFIED MODULO SORRY {} ({} sorry decl(s): [{}], {} clean hits, {}, interface_hash={}.., {} ms)",
                         file.display(),
                         file_sorry_decls.len(),
                         file_sorry_decls.join(", "),
                         hits,
-                        clean_verified,
-                        persisted_word,
+                        sharded_miss_words(
+                            clean_verified,
+                            uncertified_verified,
+                            policy_verified,
+                            persisted_word
+                        ),
                         &split.interface_hash[..12],
                         dur_ms
                     );
@@ -626,7 +660,12 @@ pub(super) fn check_single_file(
                         "[turbo-lean] VERIFIED {} ({} hits, {}, interface_hash={}.., {} ms)",
                         file.display(),
                         hits,
-                        sharded_miss_words(clean_verified, policy_verified, persisted_word),
+                        sharded_miss_words(
+                            clean_verified,
+                            uncertified_verified,
+                            policy_verified,
+                            persisted_word
+                        ),
                         &split.interface_hash[..12],
                         dur_ms
                     );

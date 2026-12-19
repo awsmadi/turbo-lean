@@ -1403,9 +1403,10 @@ fn publish_deferred_after_alien_verdict(
 ///   reply did not attest every item (the offload helper mints a row only for an attested
 ///   item; the arm reads its rows back to know); a directory's remote cross-file verify,
 ///   whose rows are all client-attested while the directory's lookup reads plain keys
-///   (`remote_unmirrored` names the count); and one release-only fallback for a sub-run
-///   that broke its contract (a directory sub-run summary the fold could not read). Always
-///   reads false.
+///   (`remote_unmirrored` names the count); a sharded modulo-sorry run with a verify the
+///   strict check never finished (`uncertified_verified`); and one release-only fallback
+///   for a sub-run that broke its contract (a directory sub-run summary the fold could not
+///   read). Always reads false.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ReceiptsPersistence {
     Stored,
@@ -1494,6 +1495,27 @@ fn receipts_outcome_by_class(
         (true, ReceiptsPersistence::Stored)
     } else {
         (true, ReceiptsPersistence::NotDue)
+    }
+}
+
+/// [`receipts_outcome_by_class`] with a third class, `uncertified_owed`: a verify that
+/// passed only the modulo-sorry check, with no sorry used, because the strict check never
+/// reached a verdict (it crashed, timed out or failed its import). It is never stored, and
+/// it is neither a policy (nothing in the shard needs a sorry) nor a degrade, so it reads
+/// `partial`: verified, with no row a repeat run reads and nothing to blame. A degrade that
+/// skipped a storable verify still decides first, as the directory note's order has it.
+fn receipts_outcome_by_classes(
+    storable_owed: bool,
+    uncertified_owed: bool,
+    policy_owed: bool,
+    degraded: bool,
+) -> (bool, ReceiptsPersistence) {
+    if storable_owed && degraded {
+        (false, ReceiptsPersistence::SkippedDegraded)
+    } else if uncertified_owed {
+        (false, ReceiptsPersistence::Partial)
+    } else {
+        receipts_outcome_by_class(storable_owed, policy_owed, degraded)
     }
 }
 
