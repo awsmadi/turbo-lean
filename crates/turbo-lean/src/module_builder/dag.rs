@@ -16320,10 +16320,12 @@ mod tests {
 
     /// The block parser's can't-model refusals carry the marker with their message: a `;` on a
     /// declaration block's field line reaches the parser on a dependency (the root's `;` is the
-    /// guard's refusal, which the wrap already marks).
+    /// guard's refusal, which the wrap already marks). The fixtures name no option field
+    /// (`leanOptions`, `moreLeanArgs`, `weakLeanArgs`, `needs`): with a `;` in the file those
+    /// trip the scoped-options gate first (pinned by `dep_semicolon_with_option_field_draws_the_scoped_options_gate`).
     #[test]
     fn dep_semicolon_on_block_field_line_carries_marker() -> Result<()> {
-        let body = "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  libName := \"a\"; moreLeanArgs := #[\"-a\"]\n";
+        let body = "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  libName := \"a\"; srcDir := \"x\"\n";
         let (msg, marked) = lean_config_refusal("blk-semi-field", body, false)?;
         assert!(msg.contains("`;` inside declaration block at line 5: fail-closed static Lake config gate"), "the block parser's arm: {msg}");
         assert!(marked, "a dependency's `;` in a declaration block is a can't-model refusal: {msg}");
@@ -16332,13 +16334,32 @@ mod tests {
         Ok(())
     }
 
-    /// A `;` on a continuation line a field's value consumed is the same can't-model refusal.
+    /// A `;` on a continuation line a field's value consumed is the same can't-model refusal (a
+    /// non-option field, for the reason the field-line test states).
     #[test]
     fn dep_semicolon_on_block_continuation_carries_marker() -> Result<()> {
-        let body = "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  moreLeanArgs := #[\"-a\",\n    \"-b\"]; foo\n";
+        let body = "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  moreLinkArgs := #[\"-a\",\n    \"-b\"]; foo\n";
         let (msg, marked) = lean_config_refusal("blk-semi-cont", body, false)?;
         assert!(msg.contains("`;` inside declaration block at line 6: fail-closed static Lake config gate"), "the continuation arm: {msg}");
         assert!(marked, "a `;` on a consumed continuation line is a can't-model refusal: {msg}");
+        Ok(())
+    }
+
+    /// Control for the ordering the two tests above avoid: a dependency whose file has a `;`
+    /// (which makes its bindings scoped) and an option field fails hard at the scoped-options gate
+    /// before the block parser runs, plain and unmarked. That gate is deliberate: option values a
+    /// scoped binding could change are a soundness surface, so they never reach the fallback.
+    #[test]
+    fn dep_semicolon_with_option_field_draws_the_scoped_options_gate() -> Result<()> {
+        for (tag, body) in [
+            ("blk-semi-opt-field", "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  libName := \"a\"; moreLeanArgs := #[\"-a\"]\n"),
+            ("blk-semi-opt-cont", "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  moreLeanArgs := #[\"-a\",\n    \"-b\"]; foo\n"),
+        ] {
+            let (msg, marked) = lean_config_refusal(tag, body, false)?;
+            assert!(msg.contains("Unsupported `leanOptions` / `needs` in") && msg.contains("lakefile.lean is not plain"), "the scoped-options gate's refusal: {msg}");
+            assert!(!msg.contains("inside declaration block"), "the block parser is never reached: {msg}");
+            assert!(!marked, "the gate's refusal carries no marker: {msg}");
+        }
         Ok(())
     }
 
