@@ -125,61 +125,83 @@ impl WholeRunsPersistence {
     }
 }
 
+/// The cross-file shard batch's half of the directory note, as the batch reports it:
+/// `degraded`, whether the keys its mint skips gate on carry the degrade marker, with the
+/// first `reason` they carry; `unmirrored`, the shards a remote verify left with no row
+/// under a key this lookup reads; `stored`, whether the batch's own mints ran for any
+/// shard. The zero-miss path has no batch and passes the default: nothing degraded,
+/// unmirrored or stored.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ShardBatchFacts<'a> {
+    pub(super) degraded: bool,
+    pub(super) reason: Option<&'a str>,
+    pub(super) unmirrored: usize,
+    pub(super) stored: bool,
+}
+
+/// What the directory note decided, for the human lines to read off the same facts the
+/// JSON carries: `persisted` is the summary's bool, and `policy_gated_unpersisted` counts
+/// the files this run never stores by policy (kernel-gate deferrals and sub-runs that
+/// paired themselves as policy-gated), which the lines name on their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DirectoryReceipts {
+    pub(super) persisted: bool,
+    pub(super) policy_gated_unpersisted: usize,
+}
+
 /// The directory's persistence note, shared by both summaries and read off the facts its
-/// two halves report: the shard batch (`shard_batch_degraded`, from the keys its mint
-/// skips gate on; `remote_unmirrored`, the shards a remote verify left with rows only
-/// under keys this lookup does not read; `shard_batch_stored`, whether its mints ran) and
-/// the folded sub-runs (`whole`). Precedence: a degrade skip names its first reason; a
-/// remote shortfall (the shard batch's, or a sub-run's own `partial`) or a sub-run summary
-/// that broke its contract (counted as `contract_violations`) reads `partial`; a
-/// policy-gated file (a kernel-gate deferral or a sub-run's own policy pairing) reads
-/// (false, not_due), the per-file signature; otherwise
-/// the run stored what it owed or owed nothing. The bool is true only when a repeat
-/// directory run finds every verify this one made. Writes the two counts beside the
-/// state and returns the bool.
-#[allow(clippy::too_many_arguments)]
+/// two halves report: the shard batch (`batch`) and the folded sub-runs (`whole`).
+/// Precedence: a degrade skip names its first reason; a remote shortfall (the shard
+/// batch's, or a sub-run's own `partial`) or a sub-run summary that broke its contract
+/// (counted as `contract_violations`) reads `partial`; a policy-gated file (a kernel-gate
+/// deferral or a sub-run's own policy pairing) reads (false, not_due), the per-file
+/// signature; otherwise the run stored what it owed or owed nothing. The bool is true only
+/// when a repeat directory run finds every verify this one made. Writes the counts beside
+/// the state and returns what it decided.
 pub(super) fn note_directory_receipts(
     out_json: &mut serde_json::Value,
     whole: &WholeRunsPersistence,
     deferred_verified_files: usize,
-    shard_batch_degraded: bool,
-    shard_batch_reason: Option<&str>,
-    remote_unmirrored: usize,
-    shard_batch_stored: bool,
+    batch: ShardBatchFacts<'_>,
     subject: &Path,
-) -> bool {
+) -> DirectoryReceipts {
     let policy_gated_unpersisted = deferred_verified_files + whole.policy_unpersisted;
     out_json["policy_gated_unpersisted"] = policy_gated_unpersisted.into();
-    if remote_unmirrored > 0 {
-        out_json["remote_unmirrored"] = remote_unmirrored.into();
+    if batch.unmirrored > 0 {
+        out_json["remote_unmirrored"] = batch.unmirrored.into();
     }
     if whole.contract_violations > 0 {
         out_json["contract_violations"] = whole.contract_violations.into();
     }
-    let skipped = shard_batch_degraded || whole.skipped_degraded;
-    let partial = remote_unmirrored > 0 || whole.any_partial || whole.contract_violations > 0;
+    let skipped = batch.degraded || whole.skipped_degraded;
+    let partial = batch.unmirrored > 0 || whole.any_partial || whole.contract_violations > 0;
     let state = if skipped {
         super::ReceiptsPersistence::SkippedDegraded
     } else if partial {
         super::ReceiptsPersistence::Partial
     } else if policy_gated_unpersisted > 0 {
         super::ReceiptsPersistence::NotDue
-    } else if shard_batch_stored || whole.any_stored {
+    } else if batch.stored || whole.any_stored {
         super::ReceiptsPersistence::Stored
     } else {
         super::ReceiptsPersistence::NotDue
     };
-    super::note_receipts_persisted(
+    let persisted = super::note_receipts_persisted(
         out_json,
         !skipped && !partial && policy_gated_unpersisted == 0,
         state,
         skipped.then(|| {
-            shard_batch_reason
+            batch
+                .reason
                 .or(whole.degrade_reason.as_deref())
                 .unwrap_or(crate::lake_build::UNKNOWN_DEGRADE_REASON)
         }),
         subject,
-    )
+    );
+    DirectoryReceipts {
+        persisted,
+        policy_gated_unpersisted,
+    }
 }
 
 /// The human line the zero-miss directory path prints (outside the sorry line), chosen
@@ -536,18 +558,14 @@ pub(super) fn check_directory(
         // the kernel-gate deferrals are the whole truth: hits were persisted when they were
         // made, and a whole-file run that verified without minting said so in its own
         // summary.
-        let policy_gated_unpersisted =
-            deferred_verified_files + whole_persistence.policy_unpersisted;
-        let persisted = note_directory_receipts(
+        let receipts = note_directory_receipts(
             &mut out_json,
             &whole_persistence,
             deferred_verified_files,
-            false,
-            None,
-            0,
-            false,
+            ShardBatchFacts::default(),
             file,
         );
+        let policy_gated_unpersisted = receipts.policy_gated_unpersisted;
         kernel_prov.insert_json_fields(&mut out_json);
         // The sub-runs never print their own lines (this call passes emit_stdout off),
         // and a policy deferral has no stderr reason, so the directory's lines carry both
@@ -555,7 +573,7 @@ pub(super) fn check_directory(
         let line = zero_miss_line(
             whole_misses,
             deferred_verified_files,
-            persisted,
+            receipts.persisted,
             &whole_persistence,
         );
         if emit_stdout {
@@ -1131,21 +1149,24 @@ pub(super) fn check_directory(
     // off the keys the mint skips gate on) or a whole-file sub-run's own degrade skip reads
     // skipped, naming the first reason either carried; a remote verify that left its shards
     // with no row this lookup reads reads `partial`; a policy-gated file reads the per-file
-    // (false, not_due) signature. Every shard miss on this path was minted otherwise (the
-    // zero-miss case returned above), so the shard batch stored what it owed. The human line
-    // below says "NOT all persisted" rather than "cached" whenever the bool is false.
-    let policy_gated_unpersisted = deferred_verified_files + whole_persistence.policy_unpersisted;
-    let dir_persisted = note_directory_receipts(
+    // (false, not_due) signature. Every other shard miss on this path was verified into the
+    // batch the publish above took (the zero-miss case returned earlier), so the batch
+    // stored whenever it held any shard. The human line below says "NOT all persisted"
+    // rather than "cached" whenever the bool is false.
+    let receipts = note_directory_receipts(
         &mut out_json,
         &whole_persistence,
         deferred_verified_files,
-        any_degraded_key,
-        dir_degrade_reason,
-        remote_unmirrored,
-        true,
+        ShardBatchFacts {
+            degraded: any_degraded_key,
+            reason: dir_degrade_reason,
+            unmirrored: remote_unmirrored,
+            stored: !all_batch_items.is_empty(),
+        },
         file,
     );
-    let misses_word = if dir_persisted {
+    let policy_gated_unpersisted = receipts.policy_gated_unpersisted;
+    let misses_word = if receipts.persisted {
         "cached"
     } else {
         "NOT all persisted"

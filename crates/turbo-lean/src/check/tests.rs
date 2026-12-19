@@ -376,7 +376,7 @@ fn wire_receipts_note_derives_from_the_keys() {
 /// adds the shard-batch facts, and asserts the emitted fields.
 #[test]
 fn directory_receipts_note_emits_the_folded_truth() {
-    use super::directory::{note_directory_receipts, WholeRunsPersistence};
+    use super::directory::{note_directory_receipts, ShardBatchFacts, WholeRunsPersistence};
     let subject = Path::new("Dir");
     let first = crate::lake_build::DegradeReason::InvalidCallerLeanPath.as_str();
     let second = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
@@ -408,17 +408,26 @@ fn directory_receipts_note_emits_the_folded_truth() {
             fold.absorb(r);
         }
         let mut out = serde_json::json!({});
-        let persisted = note_directory_receipts(
+        let receipts = note_directory_receipts(
             &mut out,
             &fold,
             deferred,
-            batch_degraded.is_some(),
-            batch_degraded,
-            unmirrored,
-            batch_stored,
+            ShardBatchFacts {
+                degraded: batch_degraded.is_some(),
+                reason: batch_degraded,
+                unmirrored,
+                stored: batch_stored,
+            },
             subject,
         );
-        assert_eq!(out["receipts_persisted"], persisted, "the bool returned is the bool written");
+        assert_eq!(
+            out["receipts_persisted"], receipts.persisted,
+            "the bool returned is the bool written"
+        );
+        assert_eq!(
+            out["policy_gated_unpersisted"], receipts.policy_gated_unpersisted,
+            "the count returned is the count written"
+        );
         out
     };
 
@@ -529,7 +538,9 @@ fn directory_fold_classifies_only_the_legal_per_file_pairs() {
 /// with its own reason.
 #[test]
 fn directory_fold_reads_an_unreadable_summary_as_partial_without_a_reason() {
-    use super::directory::{note_directory_receipts, SubRunPersistence, WholeRunsPersistence};
+    use super::directory::{
+        note_directory_receipts, ShardBatchFacts, SubRunPersistence, WholeRunsPersistence,
+    };
     let subject = Path::new("Dir");
     let broken = serde_json::json!({ "file": "Sub.lean", "degrade_reason": "stray" });
     let mut fold = WholeRunsPersistence::default();
@@ -537,7 +548,7 @@ fn directory_fold_reads_an_unreadable_summary_as_partial_without_a_reason() {
     assert_eq!(fold.contract_violations, 1);
     assert!(!fold.any_partial && !fold.skipped_degraded && fold.degrade_reason.is_none());
     let mut out = serde_json::json!({});
-    assert!(!note_directory_receipts(&mut out, &fold, 0, false, None, 0, false, subject));
+    assert!(!note_directory_receipts(&mut out, &fold, 0, ShardBatchFacts::default(), subject).persisted);
     assert_receipts_fields(&out, false, "partial");
     assert_eq!(out["contract_violations"], 1);
     assert!(out.get("degrade_reason").is_none());
@@ -549,7 +560,7 @@ fn directory_fold_reads_an_unreadable_summary_as_partial_without_a_reason() {
     });
     fold.absorb_class(Some(SubRunPersistence::SkippedDegraded), &skip);
     let mut out = serde_json::json!({});
-    assert!(!note_directory_receipts(&mut out, &fold, 0, false, None, 0, false, subject));
+    assert!(!note_directory_receipts(&mut out, &fold, 0, ShardBatchFacts::default(), subject).persisted);
     assert_receipts_fields(&out, false, "skipped_degraded");
     assert_eq!(out["degrade_reason"], reason);
 }
@@ -560,14 +571,17 @@ fn directory_fold_reads_an_unreadable_summary_as_partial_without_a_reason() {
 #[cfg(not(debug_assertions))]
 #[test]
 fn directory_fold_absorbs_an_empty_summary_in_release_as_a_contract_violation() {
-    use super::directory::{note_directory_receipts, WholeRunsPersistence};
+    use super::directory::{note_directory_receipts, ShardBatchFacts, WholeRunsPersistence};
     let mut fold = WholeRunsPersistence::default();
     fold.absorb(&serde_json::json!({ "file": "Sub.lean" }));
     fold.absorb(&serde_json::json!({}));
     assert_eq!(fold.contract_violations, 2);
     assert!(!fold.skipped_degraded && !fold.any_partial && fold.degrade_reason.is_none());
     let mut out = serde_json::json!({});
-    assert!(!note_directory_receipts(&mut out, &fold, 0, false, None, 0, false, Path::new("Dir")));
+    assert!(
+        !note_directory_receipts(&mut out, &fold, 0, ShardBatchFacts::default(), Path::new("Dir"))
+            .persisted
+    );
     assert_receipts_fields(&out, false, "partial");
     assert_eq!(out["contract_violations"], 2);
     assert!(out.get("degrade_reason").is_none());
@@ -578,11 +592,17 @@ fn directory_fold_absorbs_an_empty_summary_in_release_as_a_contract_violation() 
 /// otherwise, so a skip never reaches the summary without its reason field.
 #[test]
 fn directory_note_names_a_reason_for_a_degraded_batch_with_none() {
-    use super::directory::{note_directory_receipts, SubRunPersistence, WholeRunsPersistence};
+    use super::directory::{
+        note_directory_receipts, ShardBatchFacts, SubRunPersistence, WholeRunsPersistence,
+    };
     let subject = Path::new("Dir");
+    let degraded_batch = ShardBatchFacts {
+        degraded: true,
+        ..ShardBatchFacts::default()
+    };
     let fold = WholeRunsPersistence::default();
     let mut out = serde_json::json!({});
-    assert!(!note_directory_receipts(&mut out, &fold, 0, true, None, 0, false, subject));
+    assert!(!note_directory_receipts(&mut out, &fold, 0, degraded_batch, subject).persisted);
     assert_receipts_fields(&out, false, "skipped_degraded");
     assert_eq!(out["degrade_reason"], crate::lake_build::UNKNOWN_DEGRADE_REASON);
     let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
@@ -596,7 +616,7 @@ fn directory_note_names_a_reason_for_a_degraded_batch_with_none() {
         }),
     );
     let mut out = serde_json::json!({});
-    assert!(!note_directory_receipts(&mut out, &fold, 0, true, None, 0, false, subject));
+    assert!(!note_directory_receipts(&mut out, &fold, 0, degraded_batch, subject).persisted);
     assert_eq!(out["degrade_reason"], reason, "the sub-run's reason stands in for the batch's");
 }
 
@@ -608,8 +628,8 @@ fn directory_note_names_a_reason_for_a_degraded_batch_with_none() {
 #[test]
 fn directory_zero_miss_line_honors_the_persistence_note() {
     use super::directory::{
-        note_directory_receipts, zero_miss_line, SubRunPersistence, WholeRunsPersistence,
-        ZeroMissLine,
+        note_directory_receipts, zero_miss_line, ShardBatchFacts, SubRunPersistence,
+        WholeRunsPersistence, ZeroMissLine,
     };
     let subject = Path::new("Dir");
     let empty = serde_json::json!({});
@@ -627,8 +647,14 @@ fn directory_zero_miss_line_honors_the_persistence_note() {
         let mut fold = WholeRunsPersistence::default();
         fold.absorb_class(Some(run), &empty);
         let mut out = serde_json::json!({});
-        let persisted =
-            note_directory_receipts(&mut out, &fold, deferred, false, None, 0, false, subject);
+        let persisted = note_directory_receipts(
+            &mut out,
+            &fold,
+            deferred,
+            ShardBatchFacts::default(),
+            subject,
+        )
+        .persisted;
         assert_eq!(
             zero_miss_line(whole_misses, deferred, persisted, &fold),
             want,
@@ -640,7 +666,9 @@ fn directory_zero_miss_line_honors_the_persistence_note() {
     let mut fold = WholeRunsPersistence::default();
     fold.absorb_class(None, &empty);
     let mut out = serde_json::json!({});
-    let persisted = note_directory_receipts(&mut out, &fold, 0, false, None, 0, false, subject);
+    let persisted =
+        note_directory_receipts(&mut out, &fold, 0, ShardBatchFacts::default(), subject)
+            .persisted;
     assert_eq!(zero_miss_line(1, 0, persisted, &fold), ZeroMissLine::NotAllPersisted);
 }
 
