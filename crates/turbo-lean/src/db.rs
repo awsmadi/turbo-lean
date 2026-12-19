@@ -4183,10 +4183,10 @@ impl TurboStore {
         // own publication guard, and the torn-blob probes below re-check the disk
         // under this call's guard.
         self.check_cas_trace_companions(outputs).inspect_err(|_| self.rollback_cas_journal(false))?;
-        // Degraded-persist gate, ahead of the publication guard: a marked key takes no
-        // guard (a fresh store gets no `locks/gc_publish.lock`), gets no blob
-        // registration, no action/worktree/attestation rows and no `.done`, and answers
-        // `None`. The module-full callers skip staging for a marked key (and the
+        // Degraded-persist gate, ahead of the publication guard: a marked key does not
+        // take the guard in this call (the guard file itself already exists, since the
+        // store's open takes the guard once), gets no blob registration, no
+        // action/worktree/attestation rows and no `.done`, and answers `None`. The module-full callers skip staging for a marked key (and the
         // exe-link key is a bare hex digest), so no caller should arrive with staged
         // bytes for one; one that does has its journal rolled back like any refused
         // publish, so nothing it staged outlives the refusal. The torn-blob probes stay
@@ -8464,7 +8464,8 @@ pub fn prestage_theorem_shard_blobs_at(
     }
     // An all-marked batch stages nothing (the per-item gate below skips each item), so
     // it answers before the publication guard, like the batch entrance does: a no-op
-    // must not take the shared lock or create its file on a fresh store.
+    // must not take the shared lock. (The lock file already exists, since the store's
+    // open takes the guard once; what the early answer avoids is taking it here.)
     if items.iter().all(|(k, ..)| crate::lake_build::key_carries_degrade(k)) {
         return Ok(());
     }
