@@ -189,6 +189,34 @@ pub(super) fn zero_miss_line(
     }
 }
 
+/// Whether the directory's cross-file batch goes to the configured remote. Marked keys
+/// never go on the wire, and neither does the search-path resolver's failure answer (the
+/// sentinel), which the server would refuse after a round trip: both keep the batch local,
+/// as the file and `--decl` arms do, and each names its decline on stderr. A degrade
+/// decides first, as it does at the file arm's entrance.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DirectoryRemote<'a> {
+    NotConfigured,
+    Send(&'a str),
+    DeclinedForDegrade,
+    DeclinedForSearchPath,
+}
+
+pub(super) fn directory_remote<'a>(
+    remote_http: Option<&'a str>,
+    any_degraded_key: bool,
+    remote_lean_path: &str,
+) -> DirectoryRemote<'a> {
+    match remote_http {
+        None => DirectoryRemote::NotConfigured,
+        Some(_) if any_degraded_key => DirectoryRemote::DeclinedForDegrade,
+        Some(_) if remote_lean_path == crate::module_builder::INVALID_LEAN_PATH_SENTINEL => {
+            DirectoryRemote::DeclinedForSearchPath
+        }
+        Some(url) => DirectoryRemote::Send(url),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_directory(
     store: &mut TurboStore,
@@ -683,10 +711,17 @@ pub(super) fn check_directory(
             .map(|(i, (m, s, _))| (m.as_str(), *s, shard_ref_vecs[i].as_slice()))
             .collect();
         let cross_src = splitter::build_cross_file_coalesced_shard(&cross_inputs);
-        if remote_http.is_some() && any_degraded_key {
-            super::note_remote_declined_for_degrade(file, dir_degrade_reason);
+        let remote = directory_remote(remote_http, any_degraded_key, &lean_path_str);
+        match remote {
+            DirectoryRemote::DeclinedForDegrade => {
+                super::note_remote_declined_for_degrade(file, dir_degrade_reason)
+            }
+            DirectoryRemote::DeclinedForSearchPath => {
+                super::note_remote_declined_for_search_path(file)
+            }
+            DirectoryRemote::NotConfigured | DirectoryRemote::Send(_) => {}
         }
-        if let Some(remote_url) = remote_http.filter(|_| !any_degraded_key) {
+        if let DirectoryRemote::Send(remote_url) = remote {
             let mut req_items = Vec::with_capacity(total_misses);
             for (_, _, file_uncached, _) in &uncached_files {
                 for (k, sh) in file_uncached {

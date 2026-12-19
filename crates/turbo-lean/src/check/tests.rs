@@ -5622,3 +5622,35 @@ fn alien_emit_publishes_deferred_shards_only_on_an_accepted_verdict() -> Result<
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+/// The directory's cross-file batch goes remote only with a resolved search path and no
+/// marked key: the resolver's sentinel keeps it local (the server would refuse it after a
+/// round trip), a degrade decides first, and a healthy run sends to the configured remote.
+#[test]
+fn directory_remote_declines_the_search_path_sentinel() {
+    use super::directory::{directory_remote, DirectoryRemote};
+    let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+    let url = "http://127.0.0.1:1";
+    assert_eq!(
+        directory_remote(Some(url), false, sentinel),
+        DirectoryRemote::DeclinedForSearchPath
+    );
+    assert_eq!(
+        directory_remote(Some(url), true, sentinel),
+        DirectoryRemote::DeclinedForDegrade,
+        "a degrade decides first"
+    );
+    assert_eq!(
+        directory_remote(Some(url), true, "/proj/.lake/build/lib/lean"),
+        DirectoryRemote::DeclinedForDegrade
+    );
+    assert_eq!(
+        directory_remote(Some(url), false, "/proj/.lake/build/lib/lean"),
+        DirectoryRemote::Send(url),
+        "control: a healthy run with a resolved path sends"
+    );
+    assert_eq!(
+        directory_remote(None, false, sentinel),
+        DirectoryRemote::NotConfigured
+    );
+}
