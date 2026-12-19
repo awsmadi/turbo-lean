@@ -2193,8 +2193,25 @@ mod check_ownership {
         let [slice] = slices.as_slice() else {
             anyhow::bail!("control: the first batch writes exactly one v12 slice, found {slices:?}");
         };
+        let usable = |p: &Path| {
+            fs::read(p).ok().and_then(|b| serde_json::from_slice::<Vec<crate::splitter::SplitResult>>(&b).ok()).is_some_and(|v| v.len() == files.len())
+        };
+        // The production read, not this test's copy of its rule: a batch over a usable slice
+        // returns before the write, so the slice keeps its inode and mtime (the writer
+        // replaces by rename, which would give it a new inode).
+        let served_without_rewrite = |p: &Path| -> Result<bool> {
+            use std::os::unix::fs::MetadataExt;
+            let before = fs::symlink_metadata(p)?;
+            split_and_audit_with_hashes_cached(&store, &files)?;
+            let after = fs::symlink_metadata(p)?;
+            Ok(after.file_type().is_file() && after.ino() == before.ino() && after.modified()? == before.modified()?)
+        };
+        // The link's target holds the real slice's bytes, so a read that followed the link
+        // would accept it: only a read that refuses links replaces the name.
+        let real = fs::read(slice)?;
         let decoy = base.join("decoy.json");
-        fs::write(&decoy, b"[]")?;
+        fs::write(&decoy, &real)?;
+        assert!(usable(&decoy), "control: the file behind the link is a slice the read would accept");
         fs::remove_file(slice)?;
         std::os::unix::fs::symlink(&decoy, slice)?;
         assert!(slice.exists() && fs::symlink_metadata(slice)?.file_type().is_symlink(), "control: a symlink to a live file");
@@ -2203,16 +2220,15 @@ mod check_ownership {
             fs::symlink_metadata(slice)?.file_type().is_file(),
             "the symlinked slice name must be replaced by a regular slice"
         );
-        assert_eq!(fs::read(&decoy)?, b"[]", "the file behind the link is untouched");
-        let usable = |p: &Path| {
-            fs::read(p).ok().and_then(|b| serde_json::from_slice::<Vec<crate::splitter::SplitResult>>(&b).ok()).is_some_and(|v| v.len() == files.len())
-        };
-        assert!(usable(slice), "control: the replaced slice is one the read accepts");
+        assert_eq!(fs::read(&decoy)?, real, "the file behind the link is untouched");
+        assert!(usable(slice), "control: the replaced slice parses at the right length");
+        assert!(served_without_rewrite(slice)?, "the replaced slice must serve the next batch without a rewrite");
         for (case, bytes) in [("an unparsable slice", b"not json".as_slice()), ("a slice of the wrong length", b"[]".as_slice())] {
             fs::write(slice, bytes)?;
             assert!(!usable(slice), "control: {case} is unusable");
             split_and_audit_with_hashes_cached(&store, &files)?;
-            assert!(usable(slice), "{case} must be replaced by a usable slice");
+            assert!(usable(slice), "control: {case} was replaced by a slice that parses at the right length");
+            assert!(served_without_rewrite(slice)?, "{case} must be replaced by a slice that serves the next batch without a rewrite");
         }
         Ok(())
     }
