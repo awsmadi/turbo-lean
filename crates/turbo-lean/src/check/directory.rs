@@ -605,6 +605,10 @@ pub(super) fn check_directory(
                 );
             }
         }
+        // The one warm not gated on `went_remote`: this path verified nothing itself (any
+        // miss it had was a whole-file sub-run, whose own local arm decides its warm), so no
+        // local run happened here to warm for, and a configured remote stays the route the
+        // next run's misses take.
         if remote_http.is_none() && !crate::zygote::daemon_disabled() {
             let mut fast_ev = HashMap::new();
             fast_ev.insert(
@@ -719,8 +723,9 @@ pub(super) fn check_directory(
     let mut cross_zygote_err: Option<anyhow::Error> = None;
     let mut cross_verify_mode = "cross_file_coalesced_shards";
     // Whether this run's own batch went to the remote. Only then is the local daemon left
-    // cold afterwards: a declined or unconfigured remote verifies locally, and so does the
-    // next run.
+    // cold after this batch: a declined or unconfigured remote verifies locally, and so does
+    // the next run. (The zero-miss path above, which verifies nothing itself, keeps its
+    // configured-remote gate.)
     let mut went_remote = false;
     let lean_path_str = if proj_build_verified
         && remote_http.is_none()
