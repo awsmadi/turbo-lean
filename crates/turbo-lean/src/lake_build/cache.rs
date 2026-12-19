@@ -943,7 +943,7 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
         // An explicit value takes the env read's whole-value rule (`caller_lean_path_utf8`,
         // `anchor_lean_path_str`): no NUL. The NUL-delimited remote search-path sentinel is
         // that refused read in band, so it degrades rather than dropping under a healthy key.
-        Some(s) if s.contains('\0') => Err(anyhow::anyhow!(
+        Some(s) if crate::module_builder::is_invalid_lean_path(s) => Err(anyhow::anyhow!(
             "non-UTF8 LEAN_PATH is unsupported (the value carries a NUL byte, as the remote search-path sentinel does)"
         )),
         Some(s) => Ok(Some(s.to_string())),

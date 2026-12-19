@@ -235,7 +235,7 @@ pub(super) fn directory_remote<'a>(
     match super::remote_entrance(remote_http, any_degraded_key) {
         E::NotConfigured => DirectoryRemote::NotConfigured,
         E::DeclinedForDegrade => DirectoryRemote::DeclinedForDegrade,
-        E::Send(_) if remote_lean_path == crate::module_builder::INVALID_LEAN_PATH_SENTINEL => {
+        E::Send(_) if crate::module_builder::is_invalid_lean_path(remote_lean_path) => {
             DirectoryRemote::DeclinedForSearchPath
         }
         E::Send(url) => DirectoryRemote::Send(url),

@@ -181,7 +181,7 @@ fn prepare_stateless_remote_file(
     // The sentinel is the resolver's in-band failure answer, never a search path (the
     // store-backed sibling's hit test): declining keeps it out of the import hashes, the
     // replay lookups and every request built here, and the file goes to the full check.
-    if local_lean_path == crate::module_builder::INVALID_LEAN_PATH_SENTINEL {
+    if crate::module_builder::is_invalid_lean_path(&local_lean_path) {
         return Ok(None);
     }
     let dep_hashes = compute_imported_olean_interface_hashes(

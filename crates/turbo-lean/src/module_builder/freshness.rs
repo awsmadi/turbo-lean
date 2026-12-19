@@ -670,6 +670,15 @@ pub(crate) enum ImportSite {
 
 pub(crate) const INVALID_LEAN_PATH_SENTINEL: &str = "\0__TURBO_INVALID_NON_UTF8_LEAN_PATH__\0";
 
+/// True when `lean_path` is the remote search-path sentinel, or any value that carries it:
+/// the one test every site that receives a resolved search path applies. It tests for a NUL
+/// byte rather than for equality, since no real `LEAN_PATH` can hold one (the env read
+/// refuses it), so a value that concatenated the sentinel with real entries still reads
+/// invalid instead of slipping past an equality test.
+pub(crate) fn is_invalid_lean_path(lean_path: &str) -> bool {
+    lean_path.contains('\0')
+}
+
 /// The per-request caller environment a daemon serve answers under: the values the CLIENT
 /// process sent with its request, held on this thread for the request's duration so every
 /// per-process read inside the serve answers with the SERVED caller's values instead of the

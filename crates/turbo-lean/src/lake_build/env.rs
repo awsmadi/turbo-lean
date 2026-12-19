@@ -1606,8 +1606,7 @@ pub(crate) fn remote_lean_path_from_store(
         None
     };
     let path = resolve_remote_lean_path_from_cache_form(&canon_dir, cached_lean_path.as_deref());
-    let hit =
-        cached_lean_path.is_some() && path != crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+    let hit = cached_lean_path.is_some() && !crate::module_builder::is_invalid_lean_path(&path);
     Ok((hit, path))
 }
 

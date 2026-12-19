@@ -5971,6 +5971,27 @@ fn directory_remote_declines_the_search_path_sentinel() {
     );
 }
 
+/// A search path that carries the sentinel inside a longer value (concatenated with real
+/// entries) still declines: the decision reads the one invalid-path test, not equality with
+/// the bare sentinel. Control: a resolved path with no NUL still sends.
+#[test]
+fn directory_remote_declines_a_search_path_carrying_the_sentinel() {
+    use super::directory::{directory_remote, DirectoryRemote};
+    let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+    let url = "http://127.0.0.1:1";
+    let carried = format!("/proj/.lake/build/lib/lean:{sentinel}");
+    assert_eq!(
+        directory_remote(Some(url), false, &carried),
+        DirectoryRemote::DeclinedForSearchPath,
+        "a value that carries the sentinel must decline like the bare sentinel"
+    );
+    assert_eq!(
+        directory_remote(Some(url), false, "/proj/.lake/build/lib/lean"),
+        DirectoryRemote::Send(url),
+        "control: a resolved path sends"
+    );
+}
+
 /// A kernel provenance for the remote-entrance tests. `digests` sets or clears every rev
 /// and binary digest field, so a cell can stand for a non-standard engine that carries no
 /// digest material at all.

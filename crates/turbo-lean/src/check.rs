@@ -1898,7 +1898,7 @@ fn remote_request_lean_path(
     } else {
         crate::lake_build::remote_lean_path_from_store(store, canon_dir, db_warm_on_open)?
     };
-    Ok((path != crate::module_builder::INVALID_LEAN_PATH_SENTINEL).then_some((hit, path)))
+    Ok((!crate::module_builder::is_invalid_lean_path(&path)).then_some((hit, path)))
 }
 
 // Test-only probes of `remote_request_lean_path`, per thread: how many times it was entered,
