@@ -5241,6 +5241,7 @@ pub fn run_ci_verify_command(
             verify_con_leche_materialized(&mut kernel_prov, &mut action_key, &standard_action_key)?;
         store.record_attestation(
             &action_key,
+            &trust_domain,
             "turbo-lean-ci-gate",
             env!("CARGO_PKG_VERSION"),
             &ci_axioms,
@@ -5286,6 +5287,7 @@ pub fn run_ci_verify_command(
                     )?;
                     store.record_attestation(
                         &action_key,
+                        &trust_domain,
                         "turbo-lean-ci-gate",
                         env!("CARGO_PKG_VERSION"),
                         &ci_axioms,

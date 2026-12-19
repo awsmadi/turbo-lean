@@ -3677,9 +3677,20 @@ impl TurboStore {
         Ok((act_updated > 0).then_some(manifest_hash))
     }
 
+    /// Records `checker_name`'s claim about `action_key`'s outputs, for a run in
+    /// `trust_domain`. Only a trusted run attests a TRUSTED row: the native-peer borrow
+    /// check reads a `module_full` row's attestations by action key alone, so an untrusted
+    /// run that could attach a claim to a trusted key would vouch for outputs it never
+    /// built. The callers bind the trust domain into the action key, so an untrusted run
+    /// cannot name a trusted key today; this keeps the rule on every route that writes an
+    /// attestation, and refuses a violation loudly. The check and the write are one
+    /// statement, so no trusted publish can land between them. The other order, a trusted
+    /// publish over a row an untrusted run attested, is the publishers' rule
+    /// (`drop_stale_attestations_before_publish`).
     pub fn record_attestation(
         &self,
         action_key: &str,
+        trust_domain: &str,
         checker_name: &str,
         checker_version: &str,
         axioms: &[String],
@@ -3695,16 +3706,22 @@ impl TurboStore {
         }
         let axioms_json = serde_json::to_string(axioms)?;
         let now = now_unix();
-        self.upsert(
+        let written = self.upsert(
             "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+              WHERE ?7 = 'trusted'
+                 OR NOT EXISTS (SELECT 1 FROM actions WHERE action_key = ?1 AND trust_domain = 'trusted')
              ON CONFLICT(action_key, checker_name) DO UPDATE SET
                 checker_version = excluded.checker_version,
                 axioms_json = excluded.axioms_json,
                 signature = excluded.signature,
                 verified_at = excluded.verified_at",
-            params![action_key, checker_name, checker_version, axioms_json, signature, now],
+            params![action_key, checker_name, checker_version, axioms_json, signature, now, trust_domain],
         )?;
+        anyhow::ensure!(
+            written > 0,
+            "Refusing a {trust_domain} attestation for {action_key}: its action row is trusted, and only a trusted run attests a trusted row"
+        );
         Ok(())
     }
 
@@ -9533,7 +9550,7 @@ mod tests {
             1, "trusted", 0, None,
         )?;
         assert!(landed.is_some(), "control: the trusted worktree publish answers Some");
-        store.record_attestation("wt_seeded", "turbo-lean-ci-gate", "trusted-version", &["seeded".to_string()], None)?;
+        store.record_attestation("wt_seeded", "trusted", "turbo-lean-ci-gate", "trusted-version", &["seeded".to_string()], None)?;
         let read = |st: &TurboStore| -> Result<(String, String, i64)> {
             Ok(st.conn.query_row(
                 "SELECT checker_version, axioms_json, verified_at FROM attestations
@@ -9598,7 +9615,7 @@ mod tests {
             )?;
             assert!(kept.is_some(), "control: the trusted publish lands ({round})");
             if round == "first" {
-                store.record_attestation("wt_kept", "turbo-lean-ci-gate", "trusted-version", &[], None)?;
+                store.record_attestation("wt_kept", "trusted", "turbo-lean-ci-gate", "trusted-version", &[], None)?;
             }
         }
         assert_eq!(attestations(&store, "wt_kept")?, 1, "control: a trusted republish keeps the trusted row's attestation");
@@ -9631,7 +9648,7 @@ mod tests {
             Ok(st.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = ?1", [key], |r| r.get(0))?)
         };
         let attest = |st: &TurboStore, key: &str| -> Result<()> {
-            st.record_attestation(key, "turbo-lean-ci-gate", "test", &[], None)
+            st.record_attestation(key, "trusted", "turbo-lean-ci-gate", "test", &[], None)
         };
         let mut handles = 0usize;
         let mut lease = |key: &str, kind: &str| -> Result<SingleflightLease> {
@@ -9708,6 +9725,63 @@ mod tests {
         )?;
         assert_eq!(manifest, "pack-manifest-b", "precondition: the import replaced A with B");
         assert_eq!(attestations(&store, "pack_changed")?, 0, "pack import: the claim about A must not survive onto B");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Only a trusted run attests a trusted row: an untrusted run's attestation for a
+    /// trusted key is refused and writes nothing, and leaves the trusted run's claim as it
+    /// was. Controls: the trusted run attests its row, and an untrusted run still attests
+    /// its own untrusted row and a key with no row.
+    #[test]
+    fn an_untrusted_run_cannot_attest_a_trusted_row() -> Result<()> {
+        let (dir, mut store) = tmp_store("untrusted_attestation_on_trusted_row")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trusted_out = entry(b"attestation-guard-trusted", "trusted")?;
+        let untrusted_out = entry(b"attestation-guard-untrusted", "untrusted:ci")?;
+        let version = |st: &TurboStore, key: &str| -> Result<Option<String>> {
+            Ok(st
+                .conn
+                .query_row(
+                    "SELECT checker_version FROM attestations WHERE action_key = ?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        };
+        let publish = |st: &mut TurboStore, key: &str, out: &BlobEntry, domain: &str| {
+            st.publish_ingested_worktree_action(
+                None, key, "tc", "module_full", &root, "proj", &[], std::slice::from_ref(out),
+                1, domain, 0, None,
+            )
+        };
+        assert!(publish(&mut store, "guarded_trusted", &trusted_out, "trusted")?.is_some(), "precondition: the trusted row lands");
+        let refused = store
+            .record_attestation("guarded_trusted", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)
+            .expect_err("an untrusted run's claim about a trusted row");
+        assert!(format!("{refused:#}").contains("only a trusted run attests a trusted row"), "{refused:#}");
+        assert_eq!(version(&store, "guarded_trusted")?, None, "the refusal writes nothing");
+        store.record_attestation("guarded_trusted", "trusted", "turbo-lean-ci-gate", "trusted", &[], None)?;
+        assert_eq!(version(&store, "guarded_trusted")?.as_deref(), Some("trusted"), "control: the trusted run attests its row");
+        assert!(store
+            .record_attestation("guarded_trusted", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)
+            .is_err());
+        assert_eq!(version(&store, "guarded_trusted")?.as_deref(), Some("trusted"), "the refusal leaves the trusted claim as it was");
+
+        assert!(publish(&mut store, "guarded_untrusted", &untrusted_out, "untrusted:ci")?.is_some(), "precondition: the untrusted row lands");
+        store.record_attestation("guarded_untrusted", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)?;
+        assert_eq!(version(&store, "guarded_untrusted")?.as_deref(), Some("untrusted"), "control: an untrusted run attests its own row");
+        store.record_attestation("guarded_no_row", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)?;
+        assert_eq!(version(&store, "guarded_no_row")?.as_deref(), Some("untrusted"), "control: a key with no row");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -9925,7 +9999,7 @@ mod tests {
             "the stager refuses a marked lease with None, never an empty success"
         );
         store.write_singleflight_done(&marked, std::slice::from_ref(&out))?;
-        store.record_attestation(&marked, "turbo-lean-ci-gate", "test", &[], None)?;
+        store.record_attestation(&marked, "trusted", "turbo-lean-ci-gate", "test", &[], None)?;
         assert!(store.read_verified_blob(&bytes_hash).is_none() && !store.blob_path(&bytes_hash).exists(), "no blob");
         assert!(!store.root.join("locks").join(format!("{marked}.done")).exists(), "no `.done`");
         for table in ["actions", "action_outputs", "attestations", "blobs"] {
