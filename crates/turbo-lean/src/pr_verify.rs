@@ -29873,13 +29873,28 @@ end ParityNs
                 cfg.manifest_packages.iter_mut().find(|mp| mp.name == "plainlib").unwrap().rev = Some(plain_rev1.clone());
                 assert!(!crate::module_builder::pkg_root_is_clean_git_pinned_dep(&cfg, &path));
             }
-            for (key, value) in [("rev", "HEAD"), ("rev", ""), ("subDir", "sub"), ("subDir", "alias"), ("subDir", ".git")] {
+            // Each case must fail for its own reason, not an earlier unrelated gate.
+            // `alias` is a tracked symlink to `lean`: links are created only after
+            // the package config is read, so the package directory is missing then.
+            for (key, value, expected) in [
+                ("rev", "HEAD", "Base dependency plainlib requires a pinned Git commit"),
+                ("rev", "", "Base dependency plainlib requires a pinned Git commit"),
+                ("subDir", "sub", "Missing Git package"),
+                ("subDir", "alias", "Missing Git package"),
+                ("subDir", ".git", "Invalid package directory for plainlib"),
+            ] {
                 let bad = snapshot()?;
                 let file = bad.path.join("lake-manifest.json");
                 let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
                 data["packages"][1][key] = value.into();
                 fs::write(file, serde_json::to_vec(&data)?)?;
-                assert!(seed_base_statement_dependencies(&bad.path, &canon_proj, &drifted_cfg, false).is_err());
+                let err = seed_base_statement_dependencies(&bad.path, &canon_proj, &drifted_cfg, false)
+                    .unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(msg.contains(expected), "{key}={value:?}: expected `{expected}`, got: {msg}");
+                if key == "subDir" && value != ".git" {
+                    assert!(msg.contains(&format!("plainlib/{value}")), "{key}={value:?}: {msg}");
+                }
             }
             let drifted_cur_tag = crate::module_builder::lake_inputs_tag_from_digest(
                 &crate::module_builder::workspace_lake_inputs_digest(&drifted_cfg)?,
