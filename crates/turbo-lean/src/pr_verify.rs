@@ -5299,6 +5299,9 @@ pub fn run_ci_verify_command(
                     None
                 }
                 SingleflightOutcome::Leader(lease) => Some(lease),
+                // A degrade-marked key: no lease and no hit, so the build+verify branch
+                // below still runs; the staging gate there skips the persist.
+                SingleflightOutcome::VerifyOnly { .. } => None,
             }
         };
 
@@ -9427,6 +9430,10 @@ fn compile_standalone_statement_modules(
                         crate::db::SingleflightOutcome::Leader(lease) => {
                             pending_lease = Some(lease);
                         }
+                        // The standalone key is a bare hex digest, so it never carries the
+                        // degrade marker; were it to, compiling with no lease (nothing
+                        // persisted) is the designed answer.
+                        crate::db::SingleflightOutcome::VerifyOnly { .. } => {}
                     }
                 }
             }
@@ -11468,6 +11475,8 @@ fn write_cached_json_blob<T: serde::Serialize>(
     let Ok(mut st) = TurboStore::open(Some(store_root)) else {
         return;
     };
+    // The statement-report keys are bare hex digests; a `VerifyOnly` answer (a marked
+    // key) would skip this publish-only arm, which is the designed behavior.
     if let Ok(crate::db::SingleflightOutcome::Leader(lease)) =
         st.acquire_singleflight(action_key, toolchain, action_kind, "trusted")
     {
@@ -13805,6 +13814,8 @@ fn kernel_statement_changes_and_csimp_with_trust(
                                     continue;
                                 };
                                 let output = item.output;
+                                // Publish-only arm over a bare hex key: a `VerifyOnly` (marked
+                                // key) skips it like a hit does, by design.
                                 let Ok(crate::db::SingleflightOutcome::Leader(lease)) = pub_store
                                     .acquire_singleflight(
                                         &key,

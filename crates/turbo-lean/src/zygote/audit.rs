@@ -2670,6 +2670,11 @@ pub(crate) fn read_compiled_module_csimp_observation(
 
 /// Canonical CAS action key for a module's compiled `csimp` observation metadata, keyed strictly
 /// by its `.olean` artifact-set BLAKE3 digest.
+///
+/// The key is deliberately environment-independent: an observation describes the artifact's
+/// own bytes, so a degraded search environment never reaches this key family, and no
+/// degrade marker is re-prepended here (hashing drops any marker in the input). Persisting
+/// an observation on a degraded run is therefore sound; the observers need no degrade gate.
 pub(crate) fn csimp_observation_cache_action_key(olean_digest: &str) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"turbo-lean-csimp-obs-v1\n");
@@ -2727,22 +2732,17 @@ pub(crate) fn store_compiled_module_csimp_observation(
         "thm:csimp_posture".to_string(),
         sz,
     )];
+    // `VerifyOnly` cannot occur for a `csimp_obs:` key (the hex mint above never carries
+    // the degrade marker); if it ever does, skipping the persist is the designed answer.
     if let crate::db::SingleflightOutcome::Leader(mut lease) =
         store.acquire_singleflight(&action_key, toolchain, "csimp_obs", trust_domain)?
     {
-        // The observer's own degrade gate, EVERY trust domain: the stager's belt
-        // reads the lease only through `ingest`, which this arm builds for
-        // "trusted" alone, so outside "trusted" the stager never sees the key —
-        // the skip has to happen here, before anything stages or publishes.
-        if crate::lake_build::key_carries_degrade(&lease.action_key) {
-            return Ok(obs);
-        }
         let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
         let ingest = (trust_domain == "trusted")
             .then(|| store.native_ingest_guard())
             .transpose()?;
         // A `None` is the stager's own belt refusing a marked trusted lease
-        // (unreachable past the gate above): publish nothing, no CAS bytes behind.
+        // (unreachable: acquire never mints one): publish nothing, no CAS bytes behind.
         if let Some(entries) = store.stage_blob_batch(&items, trust_domain, 0, ingest.as_ref().map(|g| (g, &mut lease)))? {
             if let Err(e) = store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
                 store.remove_singleflight_done(&lease.action_key);
@@ -4316,6 +4316,21 @@ pub(crate) fn audit_compiled_shard_module_with_zygote(
         verify_attested_decl_types(&parsed_reply.decl_types.unwrap_or_default(), expected_types)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod csimp_observation_key_tests {
+    /// The csimp-observation key is a hex mint that never carries the degrade marker, even
+    /// when its input does: the observers rely on this (they carry no degrade gate), so a
+    /// future re-prepend here would need gates back at both observers.
+    #[test]
+    fn csimp_observation_key_never_carries_the_degrade_marker() {
+        let marked = format!("{}:test_reason:feed", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
+        assert!(crate::lake_build::key_carries_degrade(&marked), "control: the input is marked");
+        let key = super::csimp_observation_cache_action_key(&marked);
+        assert!(key.starts_with("csimp_obs:"), "{key}");
+        assert!(!crate::lake_build::key_carries_degrade(&key), "the mint must drop the marker: {key}");
+    }
 }
 
 #[cfg(test)]

@@ -400,7 +400,7 @@ pub struct SingleflightLease {
     pub toolchain: String,
     pub kind: String,
     pub fencing_token: i64,
-    pub lock_file: File,
+    lock_file: File,
 }
 
 impl Drop for SingleflightLease {
@@ -418,6 +418,11 @@ pub enum SingleflightOutcome {
         coalesced: bool,
     },
     Leader(SingleflightLease),
+    /// The degraded-persist outcome: `action_key` carries the degrade marker, so the
+    /// computation VERIFIES but persists nothing. No lock file, no `.done`, no row and
+    /// no lease, so a lease's key is never marked. The key is echoed back so a caller
+    /// can keep naming the cause (`degraded_search_reason_anywhere`).
+    VerifyOnly { action_key: String },
 }
 
 const WORKTREE_LEASES_DDL: &str = "
@@ -2257,21 +2262,15 @@ impl TurboStore {
         kind: &str,
         trust_domain: &str,
     ) -> Result<SingleflightOutcome> {
-        // The lease half of the degraded-persist gate: a marked key gets a leader over an
-        // anonymous handle (no `locks/<key>.lock`, no flock, no row), so verification
-        // proceeds. The stub enforces nothing: every writer a lease reaches carries its own
-        // `key_carries_degrade` early return (`publish_action`, `publish_action_with_blob`,
-        // `publish_ingested_worktree_action`, `write_singleflight_done`,
-        // `record_attestation`, `stage_blob_batch`), and a new writer must add the same.
+        // The lease half of the degraded-persist gate, in the type: a marked key answers
+        // `VerifyOnly` before anything touches the store (no `locks/<key>.lock`, no flock,
+        // no `.done` read, no row), so verification proceeds with no lease, in every trust
+        // domain, and a lease's key is never marked. The writer gates (`publish_action`,
+        // `publish_action_with_blob`, `publish_ingested_worktree_action`,
+        // `write_singleflight_done`, `record_attestation`, `stage_blob_batch`) stay as
+        // defense in depth: for the leaseless writers and for any lease built in this module.
         if crate::lake_build::key_carries_degrade(action_key) {
-            return Ok(SingleflightOutcome::Leader(SingleflightLease {
-                unit_stage: None,
-                action_key: action_key.to_string(),
-                toolchain: toolchain.to_string(),
-                kind: kind.to_string(),
-                fencing_token: 0,
-                lock_file: std::fs::File::open("/dev/null")?,
-            }));
+            return Ok(SingleflightOutcome::VerifyOnly { action_key: action_key.to_string() });
         }
         let done_name = format!("{action_key}.done");
         if trust_domain == "trusted" {
@@ -2694,8 +2693,9 @@ impl TurboStore {
         trust_domain: &str,
         pin_level: i64,
     ) -> Result<Vec<BlobEntry>> {
-        // `None` needs a lease to fire on; this path passes none, so the refusal
-        // arm is unreachable and the fold-away keeps the wrapper's shape.
+        // `None` needs a lease to fire on; this path passes none (and acquire never
+        // mints a marked lease), so the refusal arm is unreachable and the fold-away
+        // keeps the wrapper's shape.
         Ok(self
             .stage_blob_batch(items, trust_domain, pin_level, None)?
             .unwrap_or_default())
@@ -2704,8 +2704,9 @@ impl TurboStore {
     /// Stages the batch and answers `Some(entries)`. `None` is the degraded-persist
     /// refusal (a marked lease staged nothing), distinct from `Some(vec![])` for an empty
     /// input, and it outranks the empty-input fold. It fires only for a lease handed in
-    /// through `ingest` (the trusted native-ingest path), so every caller gates its own key
-    /// too.
+    /// through `ingest` (the trusted native-ingest path); `acquire_singleflight` answers
+    /// `VerifyOnly` for a marked key, so no caller holds such a lease and the refusal is a
+    /// backstop.
     pub(crate) fn stage_blob_batch(
         &mut self,
         items: &[(String, Vec<u8>, String, String, u64)],
@@ -2713,10 +2714,11 @@ impl TurboStore {
         pin_level: i64,
         ingest: Option<(&File, &mut SingleflightLease)>,
     ) -> Result<Option<Vec<BlobEntry>>> {
-        // The degraded-persist gate, this writer's own belt (every writer a stub lease
-        // reaches carries its own early return): a marked lease must not register and pin
-        // blobs no action points at. Before the pub guard and the empty-input fold, so
-        // nothing is written and a marked lease never reads as any kind of success.
+        // The degraded-persist gate, this writer's own belt: unreachable through acquire
+        // (no caller holds a marked lease) and kept fail-closed for a lease built in this
+        // module, since a marked lease must not register and pin blobs no action points at.
+        // Before the pub guard and the empty-input fold, so nothing is written and a marked
+        // lease never reads as any kind of success.
         if let Some((_, lease)) = &ingest {
             if crate::lake_build::key_carries_degrade(&lease.action_key) {
                 return Ok(None);
@@ -9298,6 +9300,81 @@ mod tests {
         Ok(())
     }
 
+    /// A degrade-marked key answers `VerifyOnly` and touches NOTHING: no lock file, no
+    /// `.done`, no row, on every acquire and in every trust domain. The clean control
+    /// takes a real lease, whose lock file appears.
+    #[test]
+    fn marked_acquire_answers_verify_only() -> Result<()> {
+        let (dir, mut store) = tmp_store("verify_only")?;
+        let marked = degrade_marked_key("acquire");
+        let locks = store.root.join("locks");
+        let entries = |d: &Path| fs::read_dir(d).map(|it| it.count()).unwrap_or(0);
+        let before = entries(&locks);
+        for (attempt, domain) in [("first", "trusted"), ("repeat", "trusted"), ("untrusted", "untrusted:pr")] {
+            match store.acquire_singleflight(&marked, "tc", "theorem_shard", domain)? {
+                SingleflightOutcome::VerifyOnly { action_key } => {
+                    assert_eq!(action_key, marked, "VerifyOnly echoes the key ({attempt})")
+                }
+                SingleflightOutcome::Leader(_) => panic!("a marked key must never mint a lease ({attempt})"),
+                SingleflightOutcome::CacheHit { .. } => panic!("a marked key must never hit ({attempt})"),
+            }
+            assert_eq!(entries(&locks), before, "a marked acquire creates nothing under locks/ ({attempt})");
+        }
+        assert!(!locks.join(format!("{marked}.lock")).exists() && !locks.join(format!("{marked}.done")).exists());
+        let rows: i64 = store.conn.query_row("SELECT count(*) FROM actions WHERE action_key = ?1", [&marked], |r| r.get(0))?;
+        assert_eq!(rows, 0, "a marked acquire writes no row");
+        let SingleflightOutcome::Leader(lease) = store.acquire_singleflight("clean_verify_only_ctl", "tc", "theorem_shard", "trusted")?
+        else {
+            panic!("control: a fresh clean key must lead");
+        };
+        assert!(locks.join("clean_verify_only_ctl.lock").exists(), "control: a clean acquire creates its lock file");
+        drop(lease);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The store's own degrade belts refuse a marked LEASE even though acquire never mints
+    /// one: a lease can still be built inside this module (as here), so every lease-taking
+    /// writer keeps its early return. Nothing is written by any of them.
+    #[test]
+    fn store_belts_refuse_a_hand_built_marked_lease() -> Result<()> {
+        let (dir, mut store) = tmp_store("hand_built_lease")?;
+        let marked = degrade_marked_key("belts");
+        let handle_path = dir.join("hand_built_lease_handle");
+        let mut lease = SingleflightLease {
+            unit_stage: None,
+            action_key: marked.clone(),
+            toolchain: "tc".into(),
+            kind: "zygote".into(),
+            fencing_token: 0,
+            lock_file: File::create(&handle_path)?,
+        };
+        let bytes = b"belt-bytes";
+        let bytes_hash = blake3::hash(bytes).to_hex().to_string();
+        let out = BlobEntry { blob_hash: bytes_hash.clone(), kind: "zygote".into(), size_bytes: bytes.len() as u64, rel_path: "out.json".into() };
+        assert_eq!(store.publish_action(&lease, std::slice::from_ref(&out), 1, 0, 0, "trusted")?, None);
+        assert_eq!(store.publish_action_with_blob(&lease, bytes, "zygote", "out.json", 1, "trusted")?, None);
+        // The stager sees the lease only through `ingest`; the guard handle is never used
+        // on a refusal, so any open file stands in for it.
+        let guard_stand_in = File::open(&handle_path)?;
+        let items = vec![(bytes_hash.clone(), bytes.to_vec(), "zygote".to_string(), "out.json".to_string(), bytes.len() as u64)];
+        assert!(
+            store.stage_blob_batch(&items, "trusted", 1, Some((&guard_stand_in, &mut lease)))?.is_none(),
+            "the stager refuses a marked lease with None, never an empty success"
+        );
+        store.write_singleflight_done(&marked, std::slice::from_ref(&out))?;
+        store.record_attestation(&marked, "turbo-lean-ci-gate", "test", &[], None)?;
+        assert!(store.read_verified_blob(&bytes_hash).is_none() && !store.blob_path(&bytes_hash).exists(), "no blob");
+        assert!(!store.root.join("locks").join(format!("{marked}.done")).exists(), "no `.done`");
+        for table in ["actions", "action_outputs", "attestations", "blobs"] {
+            let count: i64 = store.conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(count, 0, "{table}");
+        }
+        drop(lease);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn materialize_alias_parent_and_root_swap() -> Result<()> {
         use std::os::unix::fs::symlink;
@@ -9619,6 +9696,7 @@ mod tests {
                 assert_eq!(l.lock_file.metadata()?.ino(), lock_ino_before);
             }
             SingleflightOutcome::CacheHit { .. } => panic!("hit for action missing from DB"),
+            SingleflightOutcome::VerifyOnly { .. } => panic!("an unmarked key must not answer VerifyOnly"),
         }
         let hits: i64 = store
             .conn
@@ -9739,6 +9817,7 @@ mod tests {
                 assert_eq!(a, b, "leader holds the lock file currently on disk");
             }
             SingleflightOutcome::CacheHit { .. } => panic!("unexpected hit"),
+            SingleflightOutcome::VerifyOnly { .. } => panic!("an unmarked key must not answer VerifyOnly"),
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -10094,6 +10173,7 @@ mod tests {
             match store_leader.acquire_singleflight(action_key, tc, "theorem_shard", "trusted")? {
                 SingleflightOutcome::Leader(l) => l,
                 SingleflightOutcome::CacheHit { .. } => panic!("expected Leader for first caller"),
+                SingleflightOutcome::VerifyOnly { .. } => panic!("an unmarked key must not answer VerifyOnly"),
             };
 
         let mut handles = Vec::new();
@@ -11653,6 +11733,7 @@ mod tests {
             SingleflightOutcome::CacheHit { .. } => {
                 panic!("corrupt blob behind .done marker must not produce CacheHit")
             }
+            SingleflightOutcome::VerifyOnly { .. } => panic!("an unmarked key must not answer VerifyOnly"),
         }
 
         // 4. Same-uncompressed-length forged `TLZ1` cold blob (valid TLZ1 stream of different bytes

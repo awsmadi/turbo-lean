@@ -4569,7 +4569,7 @@ pub(super) fn store_module_artifacts_in_cas(
     trust_domain: &str,
     pin_level: i64,
     dur_ms: i64,
-) -> Result<Vec<BlobEntry>> {
+) -> Result<Option<Vec<BlobEntry>>> {
     let base_dir = if node.pkg_root.starts_with(canon_project_dir) {
         canon_project_dir
     } else {
@@ -5330,35 +5330,31 @@ pub(super) fn commit_staged_module_cas_entry(
     pin_level: i64,
     dur_ms: i64,
     blob_items: StagedCasBlobItems,
-) -> Result<Vec<BlobEntry>> {
+) -> Result<Option<Vec<BlobEntry>>> {
     match store.acquire_singleflight(mod_action_key, toolchain, "module_unit", trust_domain)? {
         SingleflightOutcome::Leader(mut lease) => {
-            // The degraded-persist gate at the CALLER, both trust domains: the
-            // untrusted arm passes `stage_blob_batch` no lease (its belt cannot
-            // fire), and staging ahead of a publish whose gate answers None would
-            // leave registered, pinned blobs with no action row. Empty entries are
-            // the convention's "nothing persisted" shape.
-            if crate::lake_build::key_carries_degrade(&lease.action_key) {
-                return Ok(Vec::new());
-            }
             let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
             let ingest = (trust_domain == "trusted")
                 .then(|| store.native_ingest_guard())
                 .transpose()?;
-            // The stager's None is its own refusal of a marked lease — unreachable
-            // past the caller gate above, kept as belt agreement: a refusal reads as
-            // the same nothing-persisted shape, never as an empty success.
+            // The stager's None is its own refusal of a marked lease. Acquire never
+            // mints one (it answers `VerifyOnly` below), so this is belt agreement: a
+            // refusal reads as nothing persisted, never as an empty success.
             let Some(entries) = store.stage_blob_batch(&blob_items, trust_domain, pin_level, ingest.as_ref().map(|g| (g, &mut lease)))? else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             if let Err(e) = store.publish_action(&lease, &entries, dur_ms, 0, 0, trust_domain) {
                 store.remove_singleflight_done(&lease.action_key);
                 drop(lease);
                 return Err(e);
             }
-            Ok(entries)
+            Ok(Some(entries))
         }
-        SingleflightOutcome::CacheHit { outputs, .. } => Ok(outputs),
+        // A degrade-marked key, in every trust domain: the unit was verified, and
+        // nothing is staged or published for it. Module-unit keys are bare hex digests
+        // today, so this arm is the type-level backstop rather than a live path.
+        SingleflightOutcome::VerifyOnly { .. } => Ok(None),
+        SingleflightOutcome::CacheHit { outputs, .. } => Ok(Some(outputs)),
     }
 }
 

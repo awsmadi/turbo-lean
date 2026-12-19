@@ -2312,11 +2312,11 @@ mod check_ownership {
     /// it outward (the theorem-shard key re-applies it on its hash output; the fission
     /// key concatenates the marked hash verbatim), and BOTH store surfaces refuse marked
     /// keys — the batch publish entrance (`begin_inflight_publish_theorem_shards`) and
-    /// the singleflight lease (`acquire_singleflight`, ahead of every action-blob
-    /// write). Every route (a direct put, a fission batch put, a mixed batch publish, an
-    /// explicit begin+commit pair, a lease-then-publish, a worktree-action publish)
-    /// leaves ZERO rows, blobs, lock files or `.done` for them, while a clean control
-    /// per route stores and reads back through the same calls.
+    /// the singleflight acquire (`acquire_singleflight` answers `VerifyOnly`, no lease,
+    /// ahead of every action-blob write). Every route (a direct put, a fission batch
+    /// put, a mixed batch publish, an explicit begin+commit pair, an acquire, a
+    /// worktree-action publish) leaves ZERO rows, blobs, lock files or `.done` for them,
+    /// while a clean control per route stores and reads back through the same calls.
     #[test]
     fn degraded_keys_never_reach_the_shard_store() -> Result<()> {
         let fixture_root = crate::pack::tests::session_fixture_root();
@@ -2444,43 +2444,40 @@ mod check_ownership {
             !store.has_theorem_shard(&marked_key),
             "an explicit begin+commit of a marked key must leave no row"
         );
-        // The LEASE surface, ahead of every action-blob write: a marked key gets a STUB
-        // leader — no `locks/<key>.lock` (lock files are never unlinked, so creating one
-        // would be a permanent trace), no row, and the publisher skips writes for its
-        // lease — while the clean control takes a real lease, really publishes, and hits
-        // its `.done` on the next acquire.
+        // The LEASE surface, ahead of every action-blob write: a marked key answers
+        // `VerifyOnly` — no lease, no `locks/<key>.lock` (lock files are never unlinked,
+        // so creating one would be a permanent trace), no row, no `.done` — on every
+        // acquire, while the clean control takes a real lease, really publishes, and hits
+        // its `.done` on the next acquire. A marked LEASE cannot be obtained outside the
+        // store at all, so the publishers' own refusals of one are pinned by the store's
+        // tests instead.
         let locks_dir = dir.join("store").join("locks");
         let lock_count =
             |d: &std::path::Path| fs::read_dir(d).map(|it| it.count()).unwrap_or(0);
         let locks_before = lock_count(&locks_dir);
-        let crate::db::SingleflightOutcome::Leader(marked_lease) =
-            store.acquire_singleflight(&marked_key, "tc", "zygote", "trusted")?
-        else {
-            panic!("a marked key must get a leader (verification proceeds), never a hit");
-        };
-        assert_eq!(
-            lock_count(&locks_dir),
-            locks_before,
-            "a marked acquire must create no lock file"
+        for attempt in ["first", "repeat"] {
+            match store.acquire_singleflight(&marked_key, "tc", "zygote", "trusted")? {
+                crate::db::SingleflightOutcome::VerifyOnly { action_key } => assert_eq!(
+                    action_key, marked_key,
+                    "VerifyOnly echoes the marked key ({attempt} acquire)"
+                ),
+                _ => panic!(
+                    "a marked key must answer VerifyOnly (verification proceeds), never a lease or a hit ({attempt} acquire)"
+                ),
+            }
+            assert_eq!(
+                lock_count(&locks_dir),
+                locks_before,
+                "a marked acquire must create no lock file ({attempt} acquire)"
+            );
+        }
+        assert!(
+            !locks_dir.join(format!("{marked_key}.done")).exists(),
+            "no `.done` may exist for a marked key"
         );
-        let marked_manifest = store.publish_action_with_blob(
-            &marked_lease,
-            b"degraded-bytes",
-            "zygote",
-            "out.json",
-            1,
-            "trusted",
-        )?;
-        // Persisted-ness is in the TYPE: a marked lease persists nothing and answers
-        // None (`publish_action` shares the convention), so no caller can read a
-        // degraded publish as published — and the blob probe below must use the BYTES'
-        // hash, the only name a stored blob can have. The clean control's Some carries
-        // the OUTPUT-MANIFEST hash (`rel_path:blob_hash\n` digested), recomputed here so
-        // the formula is pinned independently of the implementation's helper.
-        assert_eq!(
-            marked_manifest, None,
-            "a marked publish answers None: nothing was persisted"
-        );
+        // The clean control's Some carries the OUTPUT-MANIFEST hash
+        // (`rel_path:blob_hash\n` digested), recomputed here so the formula is pinned
+        // independently of the implementation's helper.
         let manifest_of = |rel: &str, blob: &str| {
             let mut h = blake3::Hasher::new();
             h.update(rel.as_bytes());
@@ -2489,23 +2486,12 @@ mod check_ownership {
             h.update(b"\n");
             h.finalize().to_hex().to_string()
         };
+        // The marked run's bytes were never handed to the store; the worktree segment
+        // below relies on this blob being PROVEN absent.
         let marked_bytes_hash = blake3::hash(b"degraded-bytes").to_hex().to_string();
         assert!(
             store.read_verified_blob(&marked_bytes_hash).is_none(),
-            "a marked lease's publish must store no blob"
-        );
-        drop(marked_lease);
-        assert!(
-            matches!(
-                store.acquire_singleflight(&marked_key, "tc", "zygote", "trusted")?,
-                crate::db::SingleflightOutcome::Leader(_)
-            ),
-            "no `.done` may exist for a marked key: the re-acquire must lead again"
-        );
-        assert_eq!(
-            lock_count(&locks_dir),
-            locks_before,
-            "the marked re-acquire must create no lock file either"
+            "no blob may exist for the marked run's bytes"
         );
         // Clean control through the SAME route: a real lease (a lock file appears), a
         // publish that stores its blob, and a `.done` the next acquire serves as a hit.
@@ -2579,12 +2565,18 @@ mod check_ownership {
             wt_published, None,
             "a marked worktree publish answers None: nothing persisted"
         );
+        // Read the `.done` file itself: an acquire of a marked key answers `VerifyOnly`
+        // before it ever looks for one, so it cannot witness this.
+        assert!(
+            !locks_dir.join(format!("{wt_marked_key}.done")).exists(),
+            "a marked worktree publish must write no `.done`"
+        );
         assert!(
             matches!(
                 store.acquire_singleflight(&wt_marked_key, "tc", "zygote", "trusted")?,
-                crate::db::SingleflightOutcome::Leader(_)
+                crate::db::SingleflightOutcome::VerifyOnly { .. }
             ),
-            "a marked worktree publish must write no `.done`"
+            "a marked worktree key answers VerifyOnly"
         );
         assert_eq!(
             lock_count(&locks_dir),

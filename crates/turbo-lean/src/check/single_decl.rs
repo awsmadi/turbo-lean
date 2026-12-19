@@ -4915,7 +4915,18 @@ pub(super) fn check_single_decl(
             }
             Ok(out_json)
         }
-        SingleflightOutcome::Leader(lease) => {
+        // A degrade-marked key answers `VerifyOnly`: it runs the SAME verification with
+        // no lease and persists nothing, so it shares this arm; only the lease-backed
+        // receipt publish below needs the lease.
+        leading @ (SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly { .. }) => {
+            let (lease_opt, lease_key) = match leading {
+                SingleflightOutcome::Leader(lease) => {
+                    let key = lease.action_key.clone();
+                    (Some(lease), key)
+                }
+                SingleflightOutcome::VerifyOnly { action_key } => (None, action_key),
+                SingleflightOutcome::CacheHit { .. } => unreachable!("hits are answered above"),
+            };
             let elab_started = Instant::now();
             let same_as_initial = active_file == resolved_file;
             let canon_file = if same_as_initial {
@@ -5885,13 +5896,13 @@ pub(super) fn check_single_decl(
                 file,
             );
             if inflight_tx_open {
-                store.commit_inflight_publish_for_lease(&lease.action_key)?;
+                store.commit_inflight_publish_for_lease(&lease_key)?;
             } else if degraded {
                 // Verified fail-closed above, but a receipt keyed on this computation's
                 // degraded `prefix_env_hash` (the split flag, or the marker on its key)
                 // can never match a later read: skip the persist, keep the verdict. The
                 // skip reads the same binding as the summary above.
-            } else {
+            } else if let Some(lease) = &lease_opt {
                 let receipt = make_attested_shard_receipt_bytes(
                     target_decl,
                     &shard.prefix_env_hash,
@@ -5901,7 +5912,7 @@ pub(super) fn check_single_decl(
                     Some(&attested.kernel_type_hash),
                 )?;
                 store.publish_action_with_blob(
-                    &lease,
+                    lease,
                     &receipt,
                     "expr_shard",
                     &format!("thm:{}", target_decl),
@@ -5909,7 +5920,7 @@ pub(super) fn check_single_decl(
                     "trusted",
                 )?;
             }
-            drop(lease);
+            drop(lease_opt);
 
             if db_warm_on_open
                 // Fission seeds persist under the same degraded-keyed hashes as the

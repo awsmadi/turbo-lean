@@ -1217,22 +1217,17 @@ pub(crate) fn store_csimp_observation_bytes(
         "thm:csimp_posture".to_string(),
         bytes.len() as u64,
     )];
+    // `VerifyOnly` cannot occur for a `csimp_obs:` key (a hex mint that never carries
+    // the degrade marker); if it ever does, skipping the persist is the designed answer.
     if let SingleflightOutcome::Leader(mut lease) =
         store.acquire_singleflight(&action_key, toolchain, "csimp_obs", trust_domain)?
     {
-        // The observer's own degrade gate, EVERY trust domain: the stager's belt
-        // reads the lease only through `ingest`, which this arm builds for
-        // "trusted" alone, so outside "trusted" the stager never sees the key —
-        // the skip has to happen here, before anything stages or publishes.
-        if crate::lake_build::key_carries_degrade(&lease.action_key) {
-            return Ok(());
-        }
         let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
         let ingest = (trust_domain == "trusted")
             .then(|| store.native_ingest_guard())
             .transpose()?;
         // A `None` is the stager's own belt refusing a marked trusted lease
-        // (unreachable past the gate above): publish nothing, no CAS bytes behind.
+        // (unreachable: acquire never mints one): publish nothing, no CAS bytes behind.
         if let Some(entries) = store.stage_blob_batch(
             &items,
             trust_domain,

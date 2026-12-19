@@ -1988,6 +1988,8 @@ pub(super) fn check_single_file(
                 }
             } else {
                 for (shard_key, shard) in uncached_shards {
+                    // Verification already ran above; this arm only builds and publishes
+                    // the receipt, so a degrade-marked key's `VerifyOnly` skips it by design.
                     if let SingleflightOutcome::Leader(lease) =
                         store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")?
                     {

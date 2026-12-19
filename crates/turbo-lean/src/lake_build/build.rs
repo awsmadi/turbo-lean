@@ -2386,16 +2386,8 @@ fn run_build(
     let unbound = scoped.is_none();
     let action_key = scoped.unwrap_or_else(|| base_key.clone());
     let has_external_dep_build = has_out_of_tree_dep_build_dir(&canon_dir);
-    // A degrade-marked action key joins the local-only set for ORPHAN PREVENTION:
-    // the publisher's own gate (`publish_ingested_worktree_action`) refuses such a
-    // key after blobs are staged, so staging first and publishing never would strand
-    // CAS bytes on disk with no row, skip the supersede/installation bookkeeping, and
-    // still report `artifacts_stored = N` to the caller. The local-only path stages
-    // nothing (`break 'stage` with empty outputs), so the publisher's early return
-    // stays a backstop instead of an orphan factory.
     let mut local_only = preserve || has_external_dep_build || coverage.unsupported || coverage.oleans.is_empty()
-        || unbound || (!is_untrusted && !crate::module_builder::try_trusted_lean_path_dirs(cfg)?.is_empty())
-        || crate::lake_build::key_carries_degrade(&action_key);
+        || unbound || (!is_untrusted && !crate::module_builder::try_trusted_lean_path_dirs(cfg)?.is_empty());
     let packages = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
     if !resolved_exe_targets.is_empty() {
         local_only |= packages().any(|p| !p.extern_libs.is_empty() || p.link_unsupported.is_some() || p.libs.iter().any(|l| l.link_unsupported.is_some()))
@@ -2419,6 +2411,15 @@ fn run_build(
         Ok(())
     };
     let outcome = if local_only { None } else { Some(store.acquire_singleflight(&action_key, &toolchain, "module_full", &effective_trust_domain)?) };
+    // A degrade-marked action key answers `VerifyOnly`: it builds and verifies with no
+    // lease, and joins the local-only set for ORPHAN PREVENTION — the local-only path
+    // stages nothing (`break 'stage` with empty outputs), where staging and then never
+    // publishing would strand CAS bytes with no row and still report
+    // `artifacts_stored = N`. The fold follows acquire's own answer, so the publisher's
+    // gate stays a backstop.
+    if matches!(outcome, Some(SingleflightOutcome::VerifyOnly { .. })) {
+        local_only = true;
+    }
     let link_resolved_executables = |exe_targets: &[crate::module_builder::ResolvedExeLinkTarget]| -> Result<()> {
         if exe_targets.is_empty() || is_untrusted || (targets.is_empty() && worktree_auto_link_disabled(&canon_dir)) { return Ok(()); }
         let specs: Vec<String> = exe_targets.iter().map(|t| t.lake_spec.clone()).collect();

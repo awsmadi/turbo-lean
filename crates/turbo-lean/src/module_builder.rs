@@ -6145,6 +6145,38 @@ lean_lib Smoke where
         assert!(facet_err.contains("Unsupported target facet `:unknown_facet`"));
         let _ = fs::remove_dir_all(&dir);
     }
+    /// The module-unit publisher answers `Ok(None)` for a degrade-marked key in every trust
+    /// domain: the acquire answers `VerifyOnly`, so nothing is staged or published (no lock
+    /// file, no blob, no `.done`, no row). The clean control stages and publishes the same
+    /// items.
+    #[test]
+    fn module_unit_publisher_verifyonly_persists_nothing() -> Result<()> {
+        let dir = make_temp_test_dir("verify_only_unit");
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let marked = format!("{}:test_reason:unit", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
+        let bytes = b"verify-only-unit-artifact".to_vec();
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let items = || {
+            vec![(hash.clone(), bytes.clone(), "olean".to_string(), "lib/lean/U.olean".to_string(), bytes.len() as u64)]
+        };
+        let locks = store.root.join("locks");
+        let entries = |d: &Path| fs::read_dir(d).map(|it| it.count()).unwrap_or(0);
+        let before = entries(&locks);
+        for domain in ["trusted", "untrusted:pr"] {
+            let answer = commit_staged_module_cas_entry(&mut store, &marked, "tc", domain, 1, 1, items())?;
+            assert!(answer.is_none(), "{domain}: a marked module unit persists nothing: {answer:?}");
+            assert_eq!(entries(&locks), before, "{domain}: no lock file and no `.done` for a marked key");
+        }
+        assert!(!store.blob_path(&hash).exists(), "a marked module unit stages no blob");
+        let rows: i64 = store.conn.query_row("SELECT count(*) FROM actions", [], |r| r.get(0))?;
+        assert_eq!(rows, 0, "a marked module unit writes no action row");
+        // Control (untrusted: the trusted arm also needs a native ingest guard and unit stage).
+        let clean = commit_staged_module_cas_entry(&mut store, "clean_unit_key", "tc", "untrusted:pr", 0, 1, items())?;
+        assert!(clean.is_some_and(|e| e.len() == 1), "control: a clean module unit publishes its entry");
+        assert!(store.blob_path(&hash).exists(), "control: the clean unit's blob is staged");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
     #[cfg(unix)]
     #[test]
     fn test_optout_module_cache_hits_preserve_existing_lake_tree() -> Result<()> {
