@@ -18,6 +18,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # Some lean.ci images put Nix cc first in PATH. Its ELF loader is not
+  # available on other workers or on standard Linux release targets.
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: /usr/bin/cc
   CARGO_TERM_COLOR: always
   # lean.ci guests boot at 4 vCPU and hot-plug more afterwards (`live_resize`); `cargo`
   # samples `available_parallelism()` once at t=0, so pin the compile fan-out on those
