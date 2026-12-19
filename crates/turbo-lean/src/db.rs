@@ -4194,21 +4194,27 @@ impl TurboStore {
         pin_level: i64,
         attestation: Option<(&str, &str, &[String], Option<&str>)>,
     ) -> Result<Option<(String, usize)>> {
-        let _pub_guard = acquire_cas_publication_guard(&self.root).inspect_err(|_| self.rollback_cas_journal(false))?;
         // Input validation runs BEFORE the degrade gate, so malformed outputs fail the
         // same way on a degraded run as on a healthy one (a refused call must not
-        // hide a staging bug that a healthy run would surface).
+        // hide a staging bug that a healthy run would surface). It only reads staged
+        // blobs and verifies each by its hash; a caller that staged them holds its
+        // own publication guard, and the torn-blob probes below re-check the disk
+        // under this call's guard.
         self.check_cas_trace_companions(outputs).inspect_err(|_| self.rollback_cas_journal(false))?;
-        // Degraded-persist gate: a marked key gets no blob registration, no
-        // action/worktree/attestation rows and no `.done`, and answers `None`. The
-        // module-full callers skip staging for a marked key (and the exe-link key is
-        // a bare hex digest), so no caller reaches here with staged bytes for one and
-        // there is no journal activity for the refusal to roll back. The torn-blob
-        // probes stay BELOW the gate: they check staged disk state that a refused
-        // call never created.
+        // Degraded-persist gate, ahead of the publication guard: a marked key takes no
+        // guard (a fresh store gets no `locks/gc_publish.lock`), gets no blob
+        // registration, no action/worktree/attestation rows and no `.done`, and answers
+        // `None`. The module-full callers skip staging for a marked key (and the
+        // exe-link key is a bare hex digest), so no caller should arrive with staged
+        // bytes for one; one that does has its journal rolled back like any refused
+        // publish, so nothing it staged outlives the refusal. The torn-blob probes stay
+        // BELOW the gate: they check staged disk state that a refused call never
+        // created.
         if crate::lake_build::key_carries_degrade(action_key) {
+            self.rollback_cas_journal(false);
             return Ok(None);
         }
+        let _pub_guard = acquire_cas_publication_guard(&self.root).inspect_err(|_| self.rollback_cas_journal(false))?;
         for (hash, _, size, _) in reg_blobs {
             if !matches!(probe_blob_digest(&self.blob_path(hash), hash, (*size).max(0) as u64), BlobDisk::Intact) {
                 self.rollback_cas_journal(false);
@@ -9352,6 +9358,41 @@ mod tests {
         Ok(())
     }
 
+    /// A marked worktree publish answers before the publication guard: on a FRESH store
+    /// it answers `None` and no `locks/gc_publish.lock` appears, though its one output
+    /// was never stored. The clean control with the same absent output takes the guard
+    /// and dies at the blob probe.
+    #[test]
+    fn marked_worktree_publish_takes_no_publication_guard() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_marked_guard")?;
+        let guard_lock = store.root.join("locks").join("gc_publish.lock");
+        assert!(!guard_lock.exists(), "precondition: a fresh store has no publication-guard file");
+        let absent = BlobEntry {
+            blob_hash: blake3::hash(b"never-stored-worktree-bytes").to_hex().to_string(),
+            kind: "file".into(),
+            size_bytes: b"never-stored-worktree-bytes".len() as u64,
+            rel_path: "out/wt.olean".into(),
+        };
+        let publish = |st: &mut TurboStore, key: &str| {
+            st.publish_ingested_worktree_action(
+                None, key, "tc", "worktree", &dir, "proj", &[], std::slice::from_ref(&absent),
+                1, "trusted", 0, None,
+            )
+        };
+        let refused = publish(&mut store, &degrade_marked_key("wt_guard"))?;
+        assert_eq!(refused, None, "a marked worktree publish answers None");
+        assert!(!guard_lock.exists(), "a marked worktree publish must take no publication guard");
+        let err = publish(&mut store, "wt_guard_clean")
+            .expect_err("control: a clean worktree publish must reach the blob probe");
+        assert!(
+            format!("{err:#}").contains("missing or torn"),
+            "control: the clean publish dies at the blob probe: {err:#}"
+        );
+        assert!(guard_lock.exists(), "control: a clean worktree publish takes the guard");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// A degrade-marked key answers `VerifyOnly` and touches NOTHING: no lock file, no
     /// `.done`, no row, on every acquire and in every trust domain. The clean control
     /// takes a real lease, whose lock file appears.
@@ -14375,6 +14416,28 @@ mod sealpolicy {
         // The rejected publication rolls the journal back now, not when the store drops.
         assert!(format!("{err:#}").contains("Refusing orphan") && s.conn.is_autocommit() && s.cas_rollback_journal.borrow().is_empty(), "{err:#}");
         assert!(specs.iter().all(|(e, _)| !s.blob_path(&e.blob_hash).exists()) && s.root.join("staging").read_dir()?.next().is_none());
+        assert_eq!(s.conn.query_row("SELECT (SELECT count(*) FROM blobs) + (SELECT count(*) FROM actions)", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }
+
+    /// A marked worktree publish that is handed staged bytes anyway (no caller does this
+    /// today) answers `None` and rolls the journal back like any refused publish: the
+    /// staged blob is gone from the CAS and no row lands.
+    #[test]
+    fn marked_worktree_refusal_rolls_back_cas_journal() -> Result<()> {
+        let (mut s, mut batch, mut rows, e) = (store("markedrefusal")?, PreparedNativeBatch::default(), Vec::new(), entry());
+        let (_gc, project) = (acquire_cas_publication_guard(&s.root)?, s.root.join("fixture"));
+        fs::create_dir_all(&project)?;
+        fs::write(project.join(&e.rel_path), DATA)?;
+        batch.prepare(&s, &e, DATA)?;
+        let guard = s.native_ingest_guard()?;
+        batch.publish(&s, &guard, &mut rows)?;
+        assert!(rows.len() == 1 && !s.cas_rollback_journal.borrow().is_empty() && s.blob_path(&e.blob_hash).exists());
+        let marked = format!("{}:test_reason:refusal", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
+        let answer = s.publish_ingested_worktree_action(None, &marked, "test", "module_full", &project, "fixture", &rows, std::slice::from_ref(&e), 0, "trusted", 1, None)?;
+        assert_eq!(answer, None, "a marked worktree publish answers None");
+        assert!(s.cas_rollback_journal.borrow().is_empty(), "the refusal rolls the journal back now, not when the store drops");
+        assert!(!s.blob_path(&e.blob_hash).exists() && s.root.join("staging").read_dir()?.next().is_none(), "the staged blob must not outlive the refusal");
         assert_eq!(s.conn.query_row("SELECT (SELECT count(*) FROM blobs) + (SELECT count(*) FROM actions)", [], |r| r.get::<_, i64>(0))?, 0);
         Ok(())
     }

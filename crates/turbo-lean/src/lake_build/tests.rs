@@ -2532,9 +2532,10 @@ mod check_ownership {
             "control: the clean key's `.done` must serve the next acquire as a hit"
         );
         // The WORKTREE-ACTION publisher (`publish_ingested_worktree_action`) is its own
-        // route into the store, so its gate must return BEFORE any blob probe or row
-        // write (only the input validation, the trace-companion check, runs ahead of
-        // it, so malformed outputs fail alike on both runs). Handing the marked call a
+        // route into the store, so its gate must return BEFORE the publication guard,
+        // any blob probe and any row write (only the input validation, the
+        // trace-companion check, runs ahead of it, so malformed outputs fail alike on
+        // both runs). Handing the marked call a
         // blob that is PROVEN absent (the marked bytes above never stored) pins the
         // ordering: past the gate, that very blob makes the publisher bail "missing or
         // torn", which is exactly what the clean control shows. `None` is the
@@ -2578,6 +2579,9 @@ mod check_ownership {
             ),
             "a marked worktree key answers VerifyOnly"
         );
+        // No `<key>.lock` either. The publication-guard file already exists here (the
+        // clean control above took the guard), so this count cannot see the guard; the
+        // store's fresh-store test pins that a marked worktree publish takes none.
         assert_eq!(
             lock_count(&locks_dir),
             locks_before_wt,
