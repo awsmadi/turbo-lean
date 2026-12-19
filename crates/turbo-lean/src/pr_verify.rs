@@ -6122,6 +6122,10 @@ fn materialize_statement_tree(
         }
         let mut dep_config = None;
         if let Some(spec) = dep_spec.filter(|spec| spec.dep.is_none()) {
+            let pkg = root.join(pkg_prefix);
+            ensure_statement_snapshot_path(root, &pkg)?;
+            anyhow::ensure!(pkg.is_dir(), "Missing Git package {}", pkg.display());
+            let root = pkg.as_path();
             let cfg_path = crate::module_builder::package_config_path(root, spec.config_file)?;
             dep_config = Some(
                 match cfg_path
@@ -6164,7 +6168,7 @@ fn materialize_statement_tree(
         // including link chains and `..` traversing another symlink.
         for (rel, target, link) in &links {
             if link.is_absolute() {
-                if dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
+                if !pkg_prefix.as_os_str().is_empty() || dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
                     anyhow::bail!(
                         "Absolute symlink in statement snapshot: {}",
                         target.display()
@@ -6187,7 +6191,7 @@ fn materialize_statement_tree(
                     res => {
                         let _ = fs::remove_file(target);
                         removed = true;
-                        if dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
+                        if !pkg_prefix.as_os_str().is_empty() || dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
                             match res {
                                 Ok(_) => anyhow::bail!(
                                     "Symlink escapes statement snapshot: {}",
@@ -6898,18 +6902,18 @@ fn seed_base_statement_dependencies(
                 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
             "Base dependency {} requires a pinned Git commit", mp.name
         );
-        anyhow::ensure!(
-            *target
-                == base_project.join(&packages_dir).join(
-                    crate::module_builder::module_name_to_rel_slash(&mp.name).replace('/', ".")
-                ),
-            "Unsupported base Git dependency subDir for {}", mp.name
+        let checkout = base_project.join(&packages_dir).join(
+            crate::module_builder::module_name_to_rel_slash(&mp.name).replace('/', ".")
         );
-        anyhow::ensure!(!target.exists(), "Pre-existing base Git dependency {}", mp.name);
-        let rel = target.strip_prefix(base_project)?;
+        let prefix = target.strip_prefix(&checkout)?;
+        anyhow::ensure!(!prefix.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")),
+            "Invalid package directory for {}", mp.name);
+        ensure_statement_snapshot_path(base_project, &checkout)?;
+        anyhow::ensure!(!checkout.try_exists()?, "Pre-existing base Git dependency {}", mp.name);
+        let rel = checkout.strip_prefix(base_project)?;
         // Defer only identical, clean pins. All other Git inputs must be
         // materialized from the base revision, including in untrusted mode.
-        if !is_untrusted {
+        if !is_untrusted && prefix.as_os_str().is_empty() {
             let mut expected = mp.clone();
             expected.dir = head_project.join(rel);
             if head_cfg.manifest_packages.contains(&expected) {
@@ -6922,10 +6926,32 @@ fn seed_base_statement_dependencies(
                 }
             }
         }
-        if let Some(parent) = target.parent() {
+        if let Some(parent) = checkout.parent() {
             fs::create_dir_all(parent)?;
         }
         let local_cand = head_project.join(rel);
+        // A manifest subDir names a Lake package, not the root of its Git tree.
+        // Clone the entire pin, including sibling inputs used by native recipes.
+        let clone_pin = |source: &Path| -> Result<()> {
+            let out = crate::trusted_tools::git_with(base_project, &[source])?
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .args(["clone", "--local", "--quiet", "--no-hardlinks", "--no-checkout", "--template=", "--"])
+                .arg(source)
+                .arg(&checkout)
+                .current_dir("/")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "Cannot seed base dependency {}: {}",
+                mp.name, String::from_utf8_lossy(&out.stderr));
+            materialize_statement_tree(
+                &checkout, rev, &checkout,
+                Some(StatementDependencySpec { dep: None, config_file: mp.config_file.as_deref() }),
+                prefix, None,
+            )?;
+            ensure_statement_snapshot_path(&checkout, target)?;
+            pin_and_index_materialized_git_tree(base_project, &checkout, rev)?;
+            crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, rev);
+            Ok(())
+        };
         if fs::symlink_metadata(&local_cand)
             .map(|m| m.is_dir() && !m.file_type().is_symlink())
             .unwrap_or(false)
@@ -6945,34 +6971,7 @@ fn seed_base_statement_dependencies(
                 .output()
                 .is_ok_and(|o| o.status.success());
             if has_rev_locally {
-                let out = crate::trusted_tools::git_with(base_project, &[&source])?
-                    .env("GIT_ALLOW_PROTOCOL", "file")
-                    .args(["clone", "--local"])
-                    .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
-                    .arg("--")
-                    .arg(&source)
-                    .arg(target)
-                    .current_dir("/")
-                    .output()?;
-                anyhow::ensure!(
-                    out.status.success(),
-                    "Cannot seed offline base statement dependency {}: {}",
-                    mp.name,
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                materialize_statement_tree(
-                    target,
-                    clone_rev,
-                    target,
-                    Some(StatementDependencySpec {
-                        dep: None,
-                        config_file: mp.config_file.as_deref(),
-                    }),
-                    Path::new(""),
-                    None,
-                )?;
-                pin_and_index_materialized_git_tree(base_project, target, clone_rev)?;
-                crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, clone_rev);
+                clone_pin(&source)?;
                 continue;
             }
         }
@@ -7071,34 +7070,7 @@ fn seed_base_statement_dependencies(
                 mp.name,
                 String::from_utf8_lossy(&update_head.stderr)
             );
-            let clone_out = crate::trusted_tools::git_with(base_project, &[&scratch.0])?
-                .env("GIT_ALLOW_PROTOCOL", "file")
-                .args(["clone", "--local"])
-                .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
-                .arg("--")
-                .arg(&scratch.0)
-                .arg(target)
-                .current_dir("/")
-                .output()?;
-            anyhow::ensure!(
-                clone_out.status.success(),
-                "Cannot clone offline base statement dependency {}: {}",
-                mp.name,
-                String::from_utf8_lossy(&clone_out.stderr)
-            );
-            materialize_statement_tree(
-                target,
-                fetched_rev,
-                target,
-                Some(StatementDependencySpec {
-                    dep: None,
-                    config_file: mp.config_file.as_deref(),
-                }),
-                Path::new(""),
-                None,
-            )?;
-            pin_and_index_materialized_git_tree(base_project, target, fetched_rev)?;
-            crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, fetched_rev);
+            clone_pin(&scratch.0)?;
         }
     }
     if !is_untrusted {
@@ -28877,6 +28849,11 @@ end ParityNs
                 "name = \"plainlib\"\ndefaultTargets = [\"PlainLib\"]\n[[lean_lib]]\nname = \"PlainLib\"\n",
             )?;
             fs::write(plain_origin.join("PlainLib.lean"), "import EvmYul\nimport Shared\ndef plainConst : Nat := evmConst + sharedVal\n")?;
+            fs::create_dir(plain_origin.join("lean"))?;
+            for file in ["lakefile.toml", "PlainLib.lean"] {
+                fs::copy(plain_origin.join(file), plain_origin.join("lean").join(file))?;
+            }
+            std::os::unix::fs::symlink("lean", plain_origin.join("alias"))?;
             git_init_and_commit(&plain_origin, "plain_base")?;
             let plain_rev1 = git_head_sha_for_test(&plain_origin)?;
 
@@ -29055,7 +29032,28 @@ end ParityNs
                 std::os::unix::fs::symlink(&pkgs_dir, link.path.join(".lake/packages"))?;
                 assert!(seed_base_statement_dependencies(&link.path, &canon_proj, &drifted_cfg, untrusted).is_err());
             }
-            for (key, value) in [("rev", "HEAD"), ("rev", ""), ("subDir", "sub")] {
+            for untrusted in [false, true] {
+                let snap = snapshot()?;
+                let file = snap.path.join("lake-manifest.json");
+                let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+                data["packages"][1]["subDir"] = "lean".into();
+                fs::write(file, serde_json::to_vec(&data)?)?;
+                seed_base_statement_dependencies(&snap.path, &canon_proj, &drifted_cfg, untrusted)?;
+                let repo = snap.path.join(".lake/packages/plainlib");
+                assert_eq!(git_head_sha_for_test(&repo)?, plain_rev1);
+                assert!(repo.join("lean/PlainLib.lean").is_file());
+                assert!(repo.join("PlainLib.lean").is_file());
+                let mut cfg = drifted_cfg.clone();
+                let mp = cfg.manifest_packages.iter_mut().find(|mp| mp.name == "plainlib").unwrap();
+                mp.dir = plain_in_pkgs.join("lean");
+                let pkg = cfg.dep_pkgs.iter_mut().find(|p| p.base_name == "plainlib").unwrap();
+                pkg.pkg_root = mp.dir.clone();
+                let path = pkg.pkg_root.clone();
+                assert!(crate::module_builder::pkg_root_is_clean_git_pinned_dep(&cfg, &path));
+                cfg.manifest_packages.iter_mut().find(|mp| mp.name == "plainlib").unwrap().rev = Some(plain_rev1.clone());
+                assert!(!crate::module_builder::pkg_root_is_clean_git_pinned_dep(&cfg, &path));
+            }
+            for (key, value) in [("rev", "HEAD"), ("rev", ""), ("subDir", "sub"), ("subDir", "alias"), ("subDir", ".git")] {
                 let bad = snapshot()?;
                 let file = bad.path.join("lake-manifest.json");
                 let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
