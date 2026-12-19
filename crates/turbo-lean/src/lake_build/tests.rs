@@ -1803,6 +1803,69 @@ mod check_ownership {
         );
     }
 
+    /// An empty project dir is the no-project state, legal at the hash resolver alone: no
+    /// project dir is collected, and a caller entry naming a real dir is served under a
+    /// HEALTHY key, so the split and shard hashing of a run with no project stays
+    /// cacheable. Control: a non-empty dir the derivation rule refuses (a `:` in it) still
+    /// takes the invalid-project-dirs degrade.
+    #[test]
+    fn hash_resolver_on_an_empty_project_dir_stays_healthy() -> Result<()> {
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let base = fixture_root.join(format!("empty-proj-hash-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(base.join("caller-lib"))?;
+        fs::create_dir_all(base.join("we:ird"))?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(base.clone());
+        let caller_dir = base.join("caller-lib").canonicalize()?;
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let entry = caller_dir.to_str().expect("fixture path is UTF-8");
+        let (dirs, key, tc) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(entry));
+        assert!(
+            degraded_search_reason(&key).is_none(),
+            "an empty project dir must not degrade the key: {key}"
+        );
+        assert_eq!(
+            dirs,
+            vec![caller_dir.clone()],
+            "the caller's real dir must be the whole search set: {dirs:?}"
+        );
+        assert_eq!(key, entry, "the key must be the caller entry alone");
+        assert!(tc.is_none(), "an empty project dir resolves no toolchain");
+        let (bad_dirs, bad_key, _) =
+            resolve_olean_search_dirs_and_tc(&base.join("we:ird"), Some(entry));
+        assert_eq!(
+            degraded_search_reason(&bad_key),
+            Some(DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS),
+            "control: a refused non-empty project dir must degrade: {bad_key}"
+        );
+        assert!(bad_dirs.is_empty(), "a degraded resolve serves no dirs: {bad_dirs:?}");
+        Ok(())
+    }
+
+    /// The degenerate explicit empty project dir keeps its named refusal on the
+    /// store-backed remote read: nothing is minted, so the read answers no-hit plus the
+    /// NUL sentinel (its cause printed once), never an error or a served path.
+    #[test]
+    fn remote_store_read_on_an_empty_dir_answers_the_named_sentinel() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("empty-remote-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let (hit, path) = remote_lean_path_from_store(&store, Path::new(""), true)?;
+        assert!(!hit, "an empty project dir must not count as a cache hit");
+        assert_eq!(
+            path,
+            crate::module_builder::INVALID_LEAN_PATH_SENTINEL,
+            "an empty project dir must answer the named sentinel"
+        );
+        Ok(())
+    }
+
     /// The degrade reason parse's contract: detection is the marker alone (an invented
     /// reason detects as the explicit unknown), the known tags round-trip off both the bare
     /// key and the belt-entry shape, and an unmarked string is the only None.
