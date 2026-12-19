@@ -501,6 +501,9 @@ pub(super) fn check_single_file(
                 }
 
                 if !shard_verified_modulo {
+                    // The diagnostic audit gives the status and the sorry report; only the
+                    // certifying audit that follows it (no `--allow-sorry`, same compiled
+                    // module) may back a receipt.
                     let (out, audit_rep) = crate::zygote::run_audited_lean_shard_with_sorry_report(
                         store,
                         Path::new(&lean_bin),
@@ -511,7 +514,7 @@ pub(super) fn check_single_file(
                         &expected_pair,
                         &file_lean_args,
                         Some(crate::zygote::remaining_timeout_ms(None, *t0)),
-                        true,
+                        crate::zygote::AuditSorryMode::DiagnosticThenCertify,
                     )?;
                     if !out.status.success() {
                         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -541,8 +544,17 @@ pub(super) fn check_single_file(
                             h_suffix
                         );
                     }
-                    if !shard_has_sorry && !audit_rep.used_sorry && audit_rep.sorry_decls.is_empty()
-                    {
+                    let audit_clean = !shard_has_sorry
+                        && !audit_rep.used_sorry
+                        && audit_rep.sorry_decls.is_empty();
+                    if audit_clean && !audit_rep.certifies() {
+                        // Verified with no sorry, but no certifying verdict: never stored. A
+                        // certifying audit that never finished is uncertified; one that
+                        // refused is the policy class (counted by subtraction below).
+                        if audit_rep.certification == crate::zygote::AuditCertification::Unfinished {
+                            uncertified_verified += 1;
+                        }
+                    } else if audit_clean {
                         clean_verified += 1;
                         if !degraded {
                             let shard_dur_ms = (shard_t0.elapsed().as_millis() as i64).max(1);
@@ -757,7 +769,7 @@ pub(super) fn check_single_file(
                 src,
                 &names,
                 false,
-                true,
+                crate::zygote::AuditSorryMode::Diagnostic,
                 &original_types,
                 &file_lean_args,
                 Some(crate::zygote::remaining_timeout_ms(None, *t0)),

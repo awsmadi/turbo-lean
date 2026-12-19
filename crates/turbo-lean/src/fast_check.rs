@@ -1392,7 +1392,7 @@ fn eval_refutation_snippet_via_lean_kernel(
             &[],
             &lean_args,
             Some(90_000),
-            false,
+            crate::zygote::AuditSorryMode::Certifying,
         )
         .is_ok_and(|(out, rep)| {
             out.status.success() && !rep.used_sorry && rep.sorry_decls.is_empty()

@@ -4096,7 +4096,7 @@ pub(super) fn check_single_decl(
             &cone_src,
             &HashSet::from([shard.rooted_name()]),
             false,
-            false,
+            crate::zygote::AuditSorryMode::Certifying,
             &expected_type_pair,
             &file_lean_args,
             Some(crate::zygote::remaining_timeout_ms(None, *t0)),
@@ -4386,6 +4386,11 @@ pub(super) fn check_single_decl(
             );
         }
 
+        // A strict verdict on either path certifies: the strict zygote check above, or the
+        // certifying audit of the fallback below. `verdict_unfinished` says whether the last
+        // strict check that ran reached a verdict at all.
+        let mut certified = strict_certified;
+        let mut verdict_unfinished = strict_unfinished;
         if !verified_via_zygote {
             let default_stack = env_vars
                 .get("LEAN_STACK_SIZE_KB")
@@ -4394,6 +4399,9 @@ pub(super) fn check_single_decl(
                 .unwrap_or_else(|| "262144".to_string());
             let mut fallback_env = env_vars.clone();
             fallback_env.insert("LEAN_STACK_SIZE_KB".to_string(), default_stack);
+            // The diagnostic audit gives the status and the sorry report; only the
+            // certifying audit that follows it (no `--allow-sorry`, same compiled module)
+            // may back a receipt.
             let (out, audit_rep) = crate::zygote::run_audited_lean_shard_with_sorry_report(
                 store,
                 Path::new(&lean_bin),
@@ -4404,7 +4412,7 @@ pub(super) fn check_single_decl(
                 &expected_type_pair,
                 &file_lean_args,
                 Some(crate::zygote::remaining_timeout_ms(None, *t0)),
-                true,
+                crate::zygote::AuditSorryMode::DiagnosticThenCertify,
             )
             .with_context(|| {
                 format!(
@@ -4444,6 +4452,13 @@ pub(super) fn check_single_decl(
                     h_suffix
                 );
             }
+            certified = audit_rep.certifies();
+            match audit_rep.certification {
+                crate::zygote::AuditCertification::Refused => verdict_unfinished = false,
+                crate::zygote::AuditCertification::Unfinished => verdict_unfinished = true,
+                crate::zygote::AuditCertification::Certified
+                | crate::zygote::AuditCertification::NotAttempted => {}
+            }
             used_sorry |= audit_rep.used_sorry || !audit_rep.sorry_decls.is_empty();
             sorry_decls = audit_rep.sorry_decls;
         }
@@ -4459,15 +4474,15 @@ pub(super) fn check_single_decl(
         // decl verified without a receipt (a hit returned above); a clean verify of a
         // certifiable file is the kind this arm stores (a sorry-bearing decl, or one in a
         // file that is not clean for certification, never is, on any env), but only on a
-        // strict verdict; a certifiable verify the strict check never finished is
+        // strict verdict; a certifiable verify whose strict check never finished is
         // uncertified; and the ONE degrade binding skips a storable one (a marked key would
         // be refused at the entrance).
         let certifiable = !used_sorry
             && !shard_has_sorry
             && sorry_decls.is_empty()
             && split.hygiene.is_clean_for_certification();
-        let storable = certifiable && strict_certified;
-        let uncertified = certifiable && !strict_certified && strict_unfinished;
+        let storable = certifiable && certified;
+        let uncertified = certifiable && !certified && verdict_unfinished;
         let degraded = super::split_keys_degraded(split.deps_degraded(), [shard_key.as_str()]);
         if uncertified {
             eprintln!(
