@@ -4655,8 +4655,12 @@ pub(super) fn check_single_decl(
                     target_decl,
                     &attested.kernel_type_hash,
                 ));
-            crate::phase_timing::record_active_span_since("cas_lookup", cas_lookup_started);
+            // The lookup span is recorded once per run, by the path that ends it: this hit,
+            // the request below, or the local CAS path when the search path declines the
+            // remote. The ledger sums a phase's spans, so a second record from the same
+            // start would count the probe twice.
             if remote_local_hit {
+                crate::phase_timing::record_active_span_since("cas_lookup", cas_lookup_started);
                 let elapsed_ms = t0.elapsed().as_millis();
                 let out_json = make_cache_hit_json(false, elapsed_ms);
                 if emit_stdout {
@@ -4686,6 +4690,7 @@ pub(super) fn check_single_decl(
             None => None,
         };
         if let (Some(remote_url), Some((_, local_lean_path))) = (remote_url, remote_lean) {
+            crate::phase_timing::record_active_span_since("cas_lookup", cas_lookup_started);
             let elab_started = Instant::now();
             if active_src.is_empty() {
                 active_src = fs::read_to_string(&active_file)
