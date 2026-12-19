@@ -793,6 +793,18 @@ const CUTS_PREFIX: &str = "namespace UntrustedCuts\ndef doubleNat (n : Nat) : Na
 /// the derived key and be refused by the store's gates — these tests prove the gates never
 /// key on the tag text. The reason parse names such a tag `unknown_degrade_reason`.
 const FOREIGN_DEGRADE_TAG: &str = "no-usable-search-dirs";
+
+/// The foreign tag must stay foreign, or the tests that use it stop testing that the
+/// refusal is structural: it is a plausible real tag name, so a future variant could take
+/// it. This fails the day the allowlist admits it.
+#[test]
+fn foreign_degrade_tag_stays_outside_the_allowlist() {
+    assert!(
+        !crate::lake_build::KNOWN_DEGRADE_REASONS.contains(&FOREIGN_DEGRADE_TAG),
+        "FOREIGN_DEGRADE_TAG must stay outside the allowlist or these tests stop testing foreignness"
+    );
+    assert!(crate::lake_build::DegradeReason::from_tag(FOREIGN_DEGRADE_TAG).is_none());
+}
 const CUTS_SIGNATURE: &str =
     "theorem pair_double (a b : Nat) : doubleNat a + doubleNat b = (a + b) + (a + b)";
 const EQ_A: &str = "doubleNat a = a + a";
@@ -1223,12 +1235,45 @@ fn test_untrusted_cut_replay_marked_key_stores_nothing() {
         !store_has_provenanced_subshard(&fx.store, &items[0].1),
         "the replay's hit probe finds nothing under the marked key"
     );
-    // Store-is-alive control through the same fixture: the healthy-key replay of the same
-    // cut re-verifies (nothing was stored above) and stores, so one more replay serves a
-    // HIT — the skip above was the key's marker, not a dead store.
-    let stored = fx.replay(CUTS_PREFIX, &shards[..1]).expect("control replay");
-    assert_eq!(stored, (0, 1), "nothing was stored, so the control re-verifies");
-    let hit = fx.replay(CUTS_PREFIX, &shards[..1]).expect("control re-replay");
+    // Store-is-alive control through the same fixture, isolating the marker as the only
+    // variable: the same cut keyed over the same import digest with the marker and tag
+    // stripped (`fixture-nonce`) verifies once and stores, so a repeat replay serves a HIT.
+    // The skip above was the key's marker, not a dead store and not the other imports.
+    let unmarked_import = "fixture-nonce".to_string();
+    let control_items: Vec<_> = shards[..1]
+        .iter()
+        .map(|(label, source)| {
+            let key = untrusted_cut_store_key(
+                CUTS_TOOLCHAIN,
+                std::slice::from_ref(&unmarked_import),
+                CUTS_PREFIX,
+                label,
+                source,
+            );
+            (label.clone(), key, source.clone())
+        })
+        .collect();
+    let replay_control = |fx: &mut CutsFixture| {
+        let sandbox = fx.sandbox();
+        replay_untrusted_cuts_audited(
+            &mut fx.store,
+            CUTS_TOOLCHAIN,
+            "",
+            &fx.env_vars,
+            &fx.lean_bin,
+            &sandbox,
+            CUTS_PREFIX,
+            &control_items,
+            None,
+        )
+    };
+    let stored = replay_control(&mut fx).expect("control replay");
+    assert_eq!(stored, (0, 1), "the unmarked key's first replay verifies");
+    assert!(
+        fx.store.has_theorem_shard(&control_items[0].1),
+        "control: the unmarked key stores the verified cut"
+    );
+    let hit = replay_control(&mut fx).expect("control re-replay");
     assert_eq!(hit, (1, 0), "control: the persisted row serves the re-replay as a hit");
     // The no-store verdict read straight from the tables: raw counts of the rows under the
     // marked key, with no lookup in between that could filter them, are zero, so the
