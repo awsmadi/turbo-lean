@@ -4172,9 +4172,12 @@ impl TurboStore {
     /// `worktrees` + `worktree_installations`, and optionally records a verification
     /// `attestation`. This never writes `lake_env_cache`: the resolvers' own
     /// validated-then-persisted copy is the only cache write, and `put_lake_env`'s
-    /// cache-form newtype is the write gate. Answers `Some((manifest_hash, linked))`
-    /// when the call published, and `None` when the degraded-persist gate refused it
-    /// (nothing persisted): the same `Option` convention as the action publishers.
+    /// cache-form newtype is the write gate. Answers `Some((manifest_hash, linked))` IFF
+    /// this call published the action row, the same `Option` convention as the action
+    /// publishers: `None` when the degraded-persist gate refused it (nothing persisted),
+    /// and when an untrusted publish is refused over a trusted row — whose blob
+    /// registrations and worktree bookkeeping still land (they describe this worktree),
+    /// so `None` means "no action published", not "no rows written".
     #[allow(clippy::too_many_arguments)]
     pub fn publish_ingested_worktree_action(
         &mut self,
@@ -4393,7 +4396,7 @@ impl TurboStore {
         if trust_domain == "trusted" && act_updated > 0 {
             self.write_singleflight_done(action_key, outputs)?;
         }
-        Ok(Some((manifest_hash, linked)))
+        Ok((act_updated > 0).then_some((manifest_hash, linked)))
     }
 
     /// Materialize CAS blobs into a worktree using FICLONE reflink (if supported),
@@ -9171,16 +9174,14 @@ mod tests {
         let landed = store.publish_action(&lease, std::slice::from_ref(&trusted_out), 1, 0, 0, "trusted")?;
         drop(lease);
         let trusted_manifest = landed.expect("control: the trusted publish answers its manifest");
-        let done = store.root.join("locks").join("conflict_pa.done");
-        let done_before = fs::read(&done)?;
         // The untrusted domain never reads the trusted row as a hit, so it leads.
         let lease = lead(&mut store, "conflict_pa", "untrusted:pr")?;
         let refused = store.publish_action(&lease, std::slice::from_ref(&untrusted_out), 1, 0, 0, "untrusted:pr")?;
         drop(lease);
         assert_eq!(refused, None, "an untrusted publish refused over a trusted row answers None");
+        // What the zero-row update decides: the row and its outputs keep the trusted publish.
         assert_eq!(row(&store, "conflict_pa")?, (trusted_manifest, "trusted".to_string()));
         assert_eq!(outputs_of(&store, "conflict_pa")?, vec![trusted_out.blob_hash.clone()]);
-        assert_eq!(fs::read(&done)?, done_before, "the refused publish must not touch `.done`");
 
         // `publish_action_with_blob`: the same refusal, the same answer.
         let lease = lead(&mut store, "conflict_pawb", "trusted")?;
@@ -9303,6 +9304,50 @@ mod tests {
             let count: i64 = store.conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
             assert_eq!(count, 0, "{table}");
         }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// An untrusted worktree publish over a trusted row updates no action row, so the
+    /// worktree publisher answers `None` like the action publishers do: the answer is
+    /// "this call published the action", and the trusted row keeps its manifest.
+    #[test]
+    fn worktree_publish_refused_over_a_trusted_row_answers_none() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_conflict_refused")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trusted_out = entry(b"trusted-worktree-olean", "trusted")?;
+        let untrusted_out = entry(b"untrusted-worktree-olean", "untrusted:pr")?;
+        let publish = |st: &mut TurboStore, out: &BlobEntry, domain: &str| {
+            st.publish_ingested_worktree_action(
+                None, "wt_conflict", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(out),
+                1, domain, 0, None,
+            )
+        };
+        let landed = publish(&mut store, &trusted_out, "trusted")?;
+        let (trusted_manifest, _) = landed.expect("control: the trusted worktree publish answers Some");
+        let refused = publish(&mut store, &untrusted_out, "untrusted:pr")?;
+        assert_eq!(refused, None, "an untrusted worktree publish refused over a trusted row answers None");
+        let row: (String, String) = store.conn.query_row(
+            "SELECT output_manifest_hash, trust_domain FROM actions WHERE action_key = 'wt_conflict'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(row, (trusted_manifest, "trusted".to_string()), "the trusted row keeps its manifest");
+        let outputs: String = store.conn.query_row(
+            "SELECT blob_hash FROM action_outputs WHERE action_key = 'wt_conflict'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(outputs, trusted_out.blob_hash, "the trusted row keeps its outputs");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

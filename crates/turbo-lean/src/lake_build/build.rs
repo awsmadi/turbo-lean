@@ -2602,8 +2602,9 @@ fn run_build(
                 }
                 // The resolver persists the raw env itself; publishing the SERVED map here
                 // would cache the caller's merged LEAN_PATH under the project's own key.
-                // `None` is the publisher's nothing-persisted answer; the report keeps its
-                // existing empty spelling for it, the same as the skip paths above.
+                // `None`: no action was published (a degrade-marked key, or an untrusted run
+                // refused over a trusted row), so the report says nothing was published, in
+                // the same empty spelling as the skip paths above.
                 let Some((manifest_hash, linked)) = store.publish_ingested_worktree_action(
                     lease_opt.as_ref(), &action_key, &toolchain, "module_full", &canon_dir, &project_name,
                     &reg_blobs, &outputs, dur_ms, &effective_trust_domain, pin_level, None,

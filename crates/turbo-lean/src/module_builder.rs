@@ -6177,6 +6177,38 @@ lean_lib Smoke where
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+    /// A module-unit key does not bind the trust domain, so an untrusted run can meet a
+    /// trusted row for the same key: its publish is refused (no row update), and the
+    /// publisher answers `Ok(None)`, never `Some(entries)` for an action it did not publish.
+    #[test]
+    fn module_unit_publish_refused_over_a_trusted_row_answers_none() -> Result<()> {
+        let dir = make_temp_test_dir("unit_conflict_refused");
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        store.conn.execute(
+            "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                                  output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
+             VALUES ('shared_unit_key', 'tc', 'module_unit', 'completed', 1, 'trusted-manifest', 1, 0, 0, 'trusted', 0, 0)",
+            [],
+        )?;
+        let bytes = b"untrusted-unit-artifact".to_vec();
+        let items = vec![(
+            blake3::hash(&bytes).to_hex().to_string(),
+            bytes.clone(),
+            "olean".to_string(),
+            "lib/lean/U.olean".to_string(),
+            bytes.len() as u64,
+        )];
+        let answer = commit_staged_module_cas_entry(&mut store, "shared_unit_key", "tc", "untrusted:pr", 0, 1, items)?;
+        assert!(answer.is_none(), "a refused module-unit publish answers None: {answer:?}");
+        let row: (String, String) = store.conn.query_row(
+            "SELECT output_manifest_hash, trust_domain FROM actions WHERE action_key = 'shared_unit_key'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(row, ("trusted-manifest".to_string(), "trusted".to_string()), "the trusted row is untouched");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
     #[cfg(unix)]
     #[test]
     fn test_optout_module_cache_hits_preserve_existing_lake_tree() -> Result<()> {

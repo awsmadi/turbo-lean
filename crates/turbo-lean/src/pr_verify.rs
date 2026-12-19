@@ -5377,8 +5377,9 @@ pub fn run_ci_verify_command(
                 if let Some(guard) = &ingest {
                     prepared.publish(store, guard, &mut reg_blobs)?;
                 }
-                // The key is unmarked here (gated above), so the answer is `Some`; the
-                // report reads its status from the build, not from this answer.
+                // `None` here is a refused publish (an untrusted run over a trusted row;
+                // the key is unmarked, gated above). The report reads its status from the
+                // build and verification, not from this answer.
                 let _persisted = store.publish_ingested_worktree_action(
                     lease_opt.as_ref(),
                     &action_key,

@@ -5343,12 +5343,18 @@ pub(super) fn commit_staged_module_cas_entry(
             let Some(entries) = store.stage_blob_batch(&blob_items, trust_domain, pin_level, ingest.as_ref().map(|g| (g, &mut lease)))? else {
                 return Ok(None);
             };
-            if let Err(e) = store.publish_action(&lease, &entries, dur_ms, 0, 0, trust_domain) {
-                store.remove_singleflight_done(&lease.action_key);
-                drop(lease);
-                return Err(e);
+            match store.publish_action(&lease, &entries, dur_ms, 0, 0, trust_domain) {
+                Ok(Some(_)) => Ok(Some(entries)),
+                // Refused over a trusted row (module-unit keys do not bind the trust
+                // domain): the staged blobs stay registered with no new action pointing at
+                // them (GC owns them), and nothing was published.
+                Ok(None) => Ok(None),
+                Err(e) => {
+                    store.remove_singleflight_done(&lease.action_key);
+                    drop(lease);
+                    Err(e)
+                }
             }
-            Ok(Some(entries))
         }
         // A degrade-marked key, in every trust domain: the unit was verified, and
         // nothing is staged or published for it. Module-unit keys are bare hex digests
