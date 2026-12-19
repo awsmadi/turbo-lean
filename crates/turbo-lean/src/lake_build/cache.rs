@@ -877,17 +877,24 @@ pub(crate) fn degrade_reason_in(s: &str) -> Option<&'static str> {
     )
 }
 
-/// The one persist-skip predicate for a split row: a degraded member in its dep list (the
-/// marker anywhere in an entry, through [`degrade_reason_in`]) or the split's own
-/// `deps_degraded` flag. A marked entry is unique to its call, so a row keyed or stamped
-/// with the list could never match a later computation. The split's recorded reason and a
-/// freshly derived dep list travel together but are produced at different stages, so every
-/// shm-split writer and the pr-verify HEAD-tree gate read both through this.
+/// The degrade reason a hash list carries: the first entry the one marker reader
+/// ([`degrade_reason_in`]) finds marked, `None` for a healthy list. This is THE list fold,
+/// so every side reads a list the same way: the splitter records it at split time, the
+/// fresh-read agreement gate re-derives it over a recomputed list, a hashed key derivation
+/// (`untrusted_cut_store_key`) re-prepends it, and the split-persist predicate
+/// ([`split_row_degraded`]) tests it.
+pub(crate) fn list_degrade_reason<S: AsRef<str>>(hashes: &[S]) -> Option<&'static str> {
+    hashes.iter().find_map(|h| degrade_reason_in(h.as_ref()))
+}
+
+/// The one persist-skip predicate for a split row: a degraded member in its dep list
+/// ([`list_degrade_reason`]) or the split's own `deps_degraded` flag. A marked entry is
+/// unique to its call, so a row keyed or stamped with the list could never match a later
+/// computation. The split's recorded reason and a freshly derived dep list travel together
+/// but are produced at different stages, so every shm-split writer and the pr-verify
+/// HEAD-tree gate read both through this.
 pub(crate) fn split_row_degraded<S: AsRef<str>>(dep_hashes: &[S], deps_degraded: bool) -> bool {
-    deps_degraded
-        || dep_hashes
-            .iter()
-            .any(|h| degrade_reason_in(h.as_ref()).is_some())
+    deps_degraded || list_degrade_reason(dep_hashes).is_some()
 }
 
 /// The belt's per-call nonce: start-time nanos and the live pid, so no two runs or forked

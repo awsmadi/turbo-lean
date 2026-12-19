@@ -1802,12 +1802,10 @@ pub(super) fn check_single_file(
             // like a small one whose cached hash matched.
             // ONE predicate on BOTH sides, by construction: the cached side's
             // `split.deps_degraded()` derives from the reason the splitter recorded through
-            // `degrade_reason_in` over its dep list, so the fresh side calls the SAME
-            // reader over its own: two separately spelled readers here could diverge and
+            // `list_degrade_reason` over its dep list, so the fresh side calls the SAME
+            // fold over its own: two separately spelled readers here could diverge and
             // bail on a clean, unchanged file. The reason rides along for the error text.
-            let degraded_reason = actual_deps
-                .iter()
-                .find_map(|h| crate::lake_build::degrade_reason_in(h));
+            let degraded_reason = crate::lake_build::list_degrade_reason(&actual_deps);
             // The agreement gate runs as soon as both degrade states are known: on a
             // mismatch nothing after it is usable, so the split, the hygiene scan and the
             // ambiguous-scope identity probe below would be wasted work.

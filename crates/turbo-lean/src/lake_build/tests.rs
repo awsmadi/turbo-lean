@@ -2167,6 +2167,33 @@ mod check_ownership {
         Ok(())
     }
 
+    /// The one list fold every side reads a hash list through: a healthy list carries no
+    /// reason, a list names its FIRST marked entry's reason, the split-persist predicate is
+    /// that fold's `is_some()` (or the split's own flag), and the reason the splitter
+    /// records equals the fold over the same list.
+    #[test]
+    fn list_degrade_reason_is_the_one_fold_both_sides_read() {
+        let first = format!("{INVALID_SEARCH_DIRS_PREFIX}:invalid_project_lib_dirs:feed-1:call0");
+        let second = format!("{INVALID_SEARCH_DIRS_PREFIX}:invalid_caller_lean_path:feed-2:call1");
+        let healthy = vec!["abc123".to_string(), "def456".to_string()];
+        let mixed = vec!["abc123".to_string(), first.clone(), second.clone()];
+        assert_eq!(list_degrade_reason(&healthy), None);
+        assert_eq!(list_degrade_reason::<String>(&[]), None);
+        assert_eq!(list_degrade_reason(&mixed), Some("invalid_project_lib_dirs"));
+        assert!(!split_row_degraded(&healthy, false));
+        assert!(split_row_degraded(&healthy, true), "the split's own flag still decides");
+        assert!(split_row_degraded(&mixed, false));
+        let src = "import App\ndef x : Nat := 1\n";
+        for deps in [&healthy, &mixed] {
+            let split = crate::splitter::split_lean_source(src, deps);
+            assert_eq!(
+                split.deps_degrade_reason.as_deref(),
+                list_degrade_reason(deps),
+                "the splitter records the fold over its own list: {deps:?}"
+            );
+        }
+    }
+
     /// The degrade reason spellings are wire and store format, so they are pinned here as
     /// hand-written literals, never read back from the enum or the array: adding or
     /// renaming a variant fails this test until a human extends the list on purpose. The

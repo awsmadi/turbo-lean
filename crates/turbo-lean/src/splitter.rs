@@ -9488,9 +9488,7 @@ fn split_lean_source_inner(
 
     // One read answers both questions: whether the dep list carries the degrade, and
     // WHICH known reason to ride on the mark (so no unreachable fallback arm exists).
-    let degrade_reason = dep_interface_hashes
-        .iter()
-        .find_map(|h| crate::lake_build::degrade_reason_in(h));
+    let degrade_reason = crate::lake_build::list_degrade_reason(dep_interface_hashes);
     if let Some(reason) = degrade_reason {
         // The degraded marker rides IN the shard identity (`key_carries_degrade`: THE KEY
         // IS THE CARRIER), so lookups under it can only miss and nothing marked is stored.

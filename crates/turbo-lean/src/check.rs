@@ -2034,11 +2034,9 @@ pub(crate) fn untrusted_cut_store_key(
     let key = fission(toolchain, &env, &step, &[]);
     let base = format!("untrusted-cuts-v5:{key}");
     // The import-digest hash above would destroy the degraded marker the digests carry;
-    // re-prepend it, with the list's own reason tag (`key_carries_degrade`'s doc).
-    if let Some(reason) = imports
-        .iter()
-        .find_map(|h| crate::lake_build::degrade_reason_in(h))
-    {
+    // re-prepend it, with the list's own reason tag (`key_carries_degrade`'s doc), read by
+    // the same list fold the splitter records its reason with.
+    if let Some(reason) = crate::lake_build::list_degrade_reason(imports) {
         return format!(
             "{}:{reason}:{base}",
             crate::lake_build::INVALID_SEARCH_DIRS_PREFIX
