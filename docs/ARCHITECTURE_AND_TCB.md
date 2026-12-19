@@ -83,8 +83,9 @@ When a PR changes a Git dependency, `pr-verify` compares the two revisions using
 manifest's exact commit. The baseline requires full Git pins and project-local path
 dependencies present in the base tree. Trusted builds may also use ignored local
 packages under the Lake packages directory with matching manifest entries.
-Git dependencies with a `subDir` are unsupported
-for this comparison.
+For Git dependencies with a `subDir`, the snapshot includes the entire pinned
+checkout so sibling native inputs remain available. The package directory must
+exist at that revision and cannot be reached through a symlink.
 
 Statement snapshots omit submodules only when the package configuration places
 them outside Lean and Lake inputs. For a HEAD overlay, the index must contain the
