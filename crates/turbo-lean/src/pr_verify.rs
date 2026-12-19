@@ -4845,6 +4845,16 @@ pub fn run_seed_shards_command(
     Ok(())
 }
 
+/// Whether a ci-verify build stages and publishes under `action_key`, the run's FINAL key
+/// (after any con-leche fallback): a degrade-marked key verifies but persists nothing.
+/// No current ci-verify key reaches the refusal. The action key is the bare hex digest
+/// of the run's hasher (`hasher.finalize().to_hex()`), and the con-leche fallback swaps
+/// in the bare hex standard digest, so neither can carry the marker. The gate is a belt
+/// for a later key derivation that keeps a marker inline.
+fn ci_verify_persists_under(action_key: &str) -> bool {
+    !crate::lake_build::key_carries_degrade(action_key)
+}
+
 /// Execute `turbo-lean ci-verify`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_ci_verify_command(
@@ -5346,8 +5356,9 @@ pub fn run_ci_verify_command(
             // and the publish alike (mirroring the build route's local-only fold):
             // staging first would put CAS bytes on disk that the publisher then refuses.
             // The test reads the FINAL key: the con-leche fallback above can rewrite it
-            // after the acquire, and the up-to-date entry never acquires at all.
-            if !crate::lake_build::key_carries_degrade(&action_key)
+            // after the acquire, and the up-to-date entry never acquires at all. It is a
+            // belt no current ci-verify key reaches: `ci_verify_persists_under` says why.
+            if ci_verify_persists_under(&action_key)
                 && !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir)
             {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
@@ -5356,6 +5367,11 @@ pub fn run_ci_verify_command(
                     store, &canon_dir, Some(&cfg), None, None, trusted_manifest,
                     native_sources.as_ref().map(|_| &mut prepared),
                 )?;
+                // A publish guard, not a verification step: it reads the outputs just staged
+                // for the publish below and refuses a native setup the plan did not expect.
+                // It sits inside the persist gate, so if a ci-verify key could ever be marked,
+                // a healthy run would fail on a foreign setup while a degraded run of the same
+                // tree would report `built_and_verified`. No current key reaches that.
                 if let Some(plan) = &native_sources {
                     plan.check_setups(&outputs)?;
                 }
@@ -18278,6 +18294,21 @@ allow = [
         assert!(format!("{err:#}").contains("Failed to resolve Lean options"));
         let _ = fs::remove_dir_all(dir);
         Ok(())
+    }
+
+    /// The ci-verify persist gate over the final key: a marked key persists nothing and a
+    /// clean one persists. This is coverage of the predicate alone. The end-to-end path
+    /// cannot be exercised without a seam, because every ci-verify key is a bare hex
+    /// digest and so is never marked (`ci_verify_persists_under`'s doc names the belt);
+    /// the cells are green by design and make no red-first claim.
+    #[test]
+    fn ci_verify_persist_gate_refuses_a_marked_key_and_admits_a_clean_one() {
+        let clean = blake3::hash(b"ci-verify-action").to_hex().to_string();
+        assert!(ci_verify_persists_under(&clean), "a bare hex action key persists");
+        let marked = format!("{}:test_reason:{clean}", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
+        assert!(!ci_verify_persists_under(&marked), "a marked key persists nothing");
+        let mid_marked = format!("{clean}{}", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
+        assert!(!ci_verify_persists_under(&mid_marked), "a marker anywhere in the key refuses");
     }
 
     /// Both HEAD-tree map writers build entries through one persist-skip point, and it
