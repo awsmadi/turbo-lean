@@ -2675,12 +2675,18 @@ pub(crate) fn read_compiled_module_csimp_observation(
 /// and no degrade marker is re-prepended here (hashing drops any marker in the input), so a
 /// key-based degrade gate never fires for this family.
 ///
-/// What the key does NOT guarantee: that the stored observation describes that digest's
-/// artifact. The observation is read by MODULE NAME through the caller's search path and
-/// stored under the digest the caller supplies, so a degraded search path that drops the
-/// module's own lib dir and finds a same-named module elsewhere would store the wrong
-/// `.olean`'s observation under the real artifact's digest, where healthy runs trust it.
-/// Nothing here gates that case.
+/// What the key does NOT guarantee by itself: that the stored observation describes that
+/// digest's artifact. The writer supplies both. Every writer that runs reads the
+/// observation from the artifact whose digest it stores under: the publish and audit
+/// observers key by the digest of the module artifact set they read through their audit
+/// closure, and the dependency-cone install by the digest of the `.olean` it installs. So a
+/// degraded search path cannot pair one module's observation with another's digest on those
+/// routes. The one reader that resolves the module by NAME through a caller's search path
+/// and stores under a digest the caller passes, `load_or_read_compiled_module_csimp_observation`,
+/// has no callers. A caller for it must pass the digest of the artifact that search path
+/// resolves: a degraded path that drops the module's own lib dir and finds a same-named
+/// module elsewhere would otherwise store the wrong `.olean`'s observation under the real
+/// artifact's digest, where healthy runs trust it.
 pub(crate) fn csimp_observation_cache_action_key(olean_digest: &str) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"turbo-lean-csimp-obs-v1\n");
