@@ -6268,14 +6268,17 @@ fn allow_sorry_decl_arm_runs_strict_only_when_storable_and_rebudgets_after_a_ref
     );
 }
 
-/// The `--allow-sorry` decl status: `theorem_verified` only when a strict check ran and no
-/// sorry was found; a decl whose only run was modulo reads `verified_modulo_sorry` with its
-/// sorry unaudited, never a claimed sorry; a found sorry reads `verified_modulo_sorry`.
+/// The `--allow-sorry` decl status: `theorem_verified` only after a certifying verdict (a
+/// strict or certifying-audit pass) with no sorry found. Without one (no strict check in the
+/// file, or a strict check that crashed, timed out or failed its import) the decl reads
+/// `verified_modulo_sorry` with its sorry unaudited, never a claimed sorry; a found sorry
+/// reads `verified_modulo_sorry`. A predicate cell: the call site passes the arm's
+/// `certified` (green-by-design at the integration level; a strict crash is not built here).
 #[test]
 fn allow_sorry_decl_status_claims_theorem_verified_only_after_a_strict_check() {
     use super::single_decl::allow_sorry_decl_status;
-    assert_eq!(allow_sorry_decl_status(false, true), ("theorem_verified", false), "control: strict ran, no sorry");
-    assert_eq!(allow_sorry_decl_status(false, false), ("verified_modulo_sorry", true), "modulo only: unaudited");
+    assert_eq!(allow_sorry_decl_status(false, true), ("theorem_verified", false), "control: certified, no sorry");
+    assert_eq!(allow_sorry_decl_status(false, false), ("verified_modulo_sorry", true), "no certifying verdict: unaudited");
     assert_eq!(allow_sorry_decl_status(true, true), ("verified_modulo_sorry", false), "a found sorry");
     assert_eq!(allow_sorry_decl_status(true, false), ("verified_modulo_sorry", false), "a found sorry is not unaudited");
 }
