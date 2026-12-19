@@ -587,6 +587,16 @@ pub(super) fn check_single_file(
             if !clean_batch_items.is_empty() {
                 store.batch_publish_theorem_shards(toolchain, "trusted", &clean_batch_items)?;
             }
+            // The note reads `partial` for an uncertified verify, which a strict check that
+            // fails the same way every time (an import it cannot load, say) repeats on every
+            // run; one line names it, so the shortfall is not silent.
+            if uncertified_verified > 0 {
+                eprintln!(
+                    "[turbo-lean] warning: `{}` has {} shard(s) the strict check did not finish (crashed, timed out or failed its import); they verified only modulo sorry, are not stored, and verify again on the next run",
+                    file.display(),
+                    uncertified_verified
+                );
+            }
             file_sorry_decls.sort();
             file_sorry_decls.dedup();
             let dur_ms = t0.elapsed().as_millis() as i64;
@@ -607,6 +617,7 @@ pub(super) fn check_single_file(
                 "shard_misses": misses,
                 "clean_shards_cached": clean_batch_items.len(),
                 "uncertified_verified": uncertified_verified,
+                "policy_verified": policy_verified,
                 "lake_env_cache_hit": env_cache_hit,
                 "interface_hash": split.interface_hash,
                 "elapsed_ms": dur_ms

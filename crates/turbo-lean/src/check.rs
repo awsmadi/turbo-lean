@@ -1148,6 +1148,11 @@ pub(crate) fn run_check_command_inner(
                 // verifier's persisted claim is withdrawn: verified, no row a repeat run
                 // reads, nothing to blame.
                 if !deferred_shards.is_empty() {
+                    eprintln!(
+                        "[turbo-lean] warning: `{}` left {} deferred shard receipt(s) unpublished after its kernel verdict; reporting its receipts as not persisted",
+                        file.display(),
+                        deferred_shards.len()
+                    );
                     note_receipts_persisted(
                         &mut out_json,
                         false,
