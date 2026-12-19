@@ -1596,6 +1596,10 @@ pub(crate) fn compute_shard_key(toolchain: &str, shard: &splitter::TheoremShard)
     compute_shard_key_with_args(toolchain, shard, &[], None)
 }
 
+/// The theorem-shard store key. Its domain is two shapes: a 64-hex blake3, or, for a shard
+/// whose `prefix_env_hash` carries the degrade marker, that marker and its reason tag
+/// re-prepended onto the hex (the hash would otherwise destroy the marker), which the
+/// store's publish entrance refuses through `key_carries_degrade`.
 pub(crate) fn compute_shard_key_with_args(
     toolchain: &str,
     shard: &splitter::TheoremShard,

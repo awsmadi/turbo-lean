@@ -21,7 +21,10 @@ pub struct TheoremShard {
     /// tags and reads any other reason segment as `unknown_degrade_reason`, so a foreign
     /// tag still fails closed). Never slice, truncate or
     /// hex-decode this field without checking the marker first: a truncating consumer
-    /// would collide every degraded shard on the shared prefix.
+    /// would collide every degraded shard on the shared prefix. The domain has exactly
+    /// these two shapes, read only through `lake_build`'s `degraded_search_reason` (this
+    /// field, a prefix read) and `degraded_search_reason_anywhere` (the keys derived from
+    /// it, which carry the marker mid-string); never parse it by hand or assume 64 hex.
     pub prefix_env_hash: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cone_env_hash: String,
