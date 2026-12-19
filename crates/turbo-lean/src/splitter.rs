@@ -1277,8 +1277,9 @@ pub struct SplitResult {
     /// the one marker reader (`lake_build::degrade_reason_in` over the dep list), `None`
     /// for a healthy fold. `is_some()` is exactly "the list carried a marked entry" (the
     /// reader never returns None for a marked string), so the degraded flag is DERIVED
-    /// ([`SplitResult::deps_degraded`]), never stored beside the reason, and the two
-    /// cannot disagree. The value is a known tag spelling or `unknown_degrade_reason`; it
+    /// ([`SplitResult::deps_degraded`]), and the wire flag written beside the reason for
+    /// older binaries is set from it at construction, so the two cannot disagree on a row
+    /// this binary writes. The value is a known tag spelling or `unknown_degrade_reason`; it
     /// is a record for reporting, while store enforcement stays on the KEY's marker (each
     /// shard's `prefix_env_hash`, which the split marks), the thing the store's gates read.
     ///
@@ -1292,13 +1293,16 @@ pub struct SplitResult {
     /// `prefix_env_hash` (that field's own doc) instead of trusting the fold to carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deps_degrade_reason: Option<String>,
-    /// The flag rows written by older binaries carried in place of the reason
-    /// (`"deps_degraded": true`; false was never written). Read-only: this binary never
-    /// writes it and no code sets it, so its only writer is the deserialization of an old
-    /// row, which [`SplitResult::deps_degraded`] folds in. Without it, an old degraded row
-    /// would deserialize healthy.
-    #[serde(default, rename = "deps_degraded", skip_serializing)]
-    legacy_deps_degraded: bool,
+    /// The flag older binaries wrote and read in place of the reason (`"deps_degraded":
+    /// true`; false was never written), kept on the wire in both directions. Reading: an
+    /// old degraded row sets it, and [`SplitResult::deps_degraded`] folds it in, so such a
+    /// row never deserializes healthy. Writing: the one constructor sets it exactly when it
+    /// records a reason, so a degraded row this binary writes still reads degraded to an
+    /// older binary, which knows only this flag; a healthy row omits it and stays
+    /// byte-identical to what older binaries wrote. It is never set apart from the reason
+    /// except by an old row.
+    #[serde(default, rename = "deps_degraded", skip_serializing_if = "std::ops::Not::not")]
+    wire_deps_degraded: bool,
     pub shards: Vec<TheoremShard>,
     pub hygiene: HygieneReport,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1310,7 +1314,7 @@ impl SplitResult {
     /// recorded reason (and an old row's flag), never stored beside it. Persist sites read
     /// it to skip storing rows no later run could use.
     pub fn deps_degraded(&self) -> bool {
-        self.deps_degrade_reason.is_some() || self.legacy_deps_degraded
+        self.deps_degrade_reason.is_some() || self.wire_deps_degraded
     }
 }
 
@@ -9510,7 +9514,7 @@ fn split_lean_source_inner(
         skeleton_source,
         interface_hash,
         deps_degrade_reason: degrade_reason.map(str::to_owned),
-        legacy_deps_degraded: false,
+        wire_deps_degraded: degrade_reason.is_some(),
         shards,
         hygiene,
         attribute_targets,

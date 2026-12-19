@@ -2123,10 +2123,12 @@ mod check_ownership {
         assert!(!split.deps_degraded());
     }
 
-    /// A split's serde form keeps old rows readable and adds nothing to healthy rows: a row
-    /// an older binary wrote with only the flag still reads degraded, a healthy split writes
-    /// neither the flag nor the reason, and a recorded reason round-trips while the old flag
-    /// is never written. It does not pin a healthy row's whole bytes.
+    /// A split's serde form keeps old rows readable, adds nothing to healthy rows, and keeps
+    /// degraded rows degraded to an older reader: a row an older binary wrote with only the
+    /// flag still reads degraded; a healthy split writes neither the flag nor the reason; and
+    /// a degraded split writes the old flag beside its recorded reason, so a reader that
+    /// knows only the flag (an older binary) reads it degraded, never healthy, and the reason
+    /// round-trips. It does not pin a healthy row's whole bytes.
     #[test]
     fn split_result_serde_reads_the_legacy_flag_and_writes_no_degrade_fields_when_healthy() -> Result<()> {
         let src = "import App\ndef x : Nat := 1\n";
@@ -2145,10 +2147,20 @@ mod check_ownership {
         let known = format!("{INVALID_SEARCH_DIRS_PREFIX}:invalid_project_lib_dirs:feed-1:call0");
         let degraded = crate::splitter::split_lean_source(src, std::slice::from_ref(&known));
         let degraded_json = serde_json::to_string(&degraded)?;
+        // What an older binary reads: only the flag, defaulting to healthy when absent.
+        #[derive(serde::Deserialize)]
+        struct FlagOnlyReader {
+            #[serde(default)]
+            deps_degraded: bool,
+        }
+        let old_view = |json: &str| -> Result<bool> {
+            Ok(serde_json::from_str::<FlagOnlyReader>(json)?.deps_degraded)
+        };
         assert!(
-            !degraded_json.contains("\"deps_degraded\""),
-            "the old flag is never written: {degraded_json}"
+            old_view(&degraded_json)?,
+            "a degraded row must read degraded to a flag-only reader: {degraded_json}"
         );
+        assert!(!old_view(&healthy_json)?, "a healthy row reads healthy to it");
         let back: crate::splitter::SplitResult = serde_json::from_str(&degraded_json)?;
         assert_eq!(back.deps_degrade_reason.as_deref(), Some("invalid_project_lib_dirs"));
         assert!(back.deps_degraded());
