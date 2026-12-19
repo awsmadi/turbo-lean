@@ -5326,9 +5326,9 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
         assert_receipts_fields(&warm_local_decl_hit, true, "not_due");
 
         // 5) A degraded split never goes remote, and its summary says why. Both calls go
-        //    straight to `check_single_file` with the SAME argument list (jobs 2,
-        //    parallel shards on, the mock remote), each on a fresh store with one ok
-        //    reply queued; only the split differs.
+        //    straight to `check_single_file` with the SAME argument list (jobs 2, the
+        //    mock remote), each on a fresh store with one ok reply queued; only the split
+        //    differs.
         let push_ok_batch_reply = || {
             let mut q = scripted.lock().unwrap_or_else(|e| e.into_inner());
             q.clear();
@@ -5356,6 +5356,13 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
             crate::kernel::resolve_kernel_selection_from_env(None)?,
             &detect_toolchain(&canon_proj),
         )?;
+        // `check_single_file` is called directly, past the run's one kernel decision
+        // (`remote_for_kernel`), so the remote below is real only under a kernel a remote
+        // verify stands for.
+        assert!(
+            remote_serves_kernel(&kernel_prov),
+            "fixture: the environment's kernel must be one a remote serves, or 5a tests nothing"
+        );
         let direct_check = |st: &mut TurboStore, the_split: &splitter::SplitResult| {
             let mut the_src = src.to_string();
             let the_t0 = Instant::now();
