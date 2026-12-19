@@ -1800,7 +1800,8 @@ fn note_wire_receipts_persisted(
 /// remote arms whose rows a single-file re-check serves both call it, and so does the
 /// directory's remote cross-file arm, whose lookup serves the same rows under the same
 /// test; each pairs every request item with the shard's own `decl_name()`, the name the
-/// lookup passes.
+/// lookup passes. The two remote `--decl` arms call it too (`remote_decl_receipts_outcome`),
+/// with the attested form not served, since the plain key is the only row they write.
 ///
 /// It applies the lookup's own test, not row presence, through the same store call the
 /// lookup makes (`try_has_attested_decl_receipt`, the error-keeping form of
