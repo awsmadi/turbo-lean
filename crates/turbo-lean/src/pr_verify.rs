@@ -5209,7 +5209,7 @@ pub fn run_ci_verify_command(
                 .map(|n| (n.module_name.clone(), n.src_path.clone()))
                 .collect();
             if let Some(downgraded) = verify_con_leche_roots(
-                &cfg, prov, &root_mods, &sources, &lp, None, "`.olean` module closure",
+                &cfg, prov, &root_mods, &sources, ConLecheClosure::Live(&lp), "`.olean` module closure",
             )? {
                 // A decline under Auto invalidates the ConLeche key for the whole action.
                 *prov = downgraded;
@@ -9848,6 +9848,16 @@ fn verify_root_partition<T>(
     Ok(downgrade)
 }
 
+/// Where a ConLeche verification reads its `.olean` closure from.
+#[derive(Clone, Copy)]
+enum ConLecheClosure<'a> {
+    /// The live search path. Several batches first seal one snapshot of the
+    /// whole root set and run every batch against that snapshot.
+    Live(&'a str),
+    /// A snapshot the caller already sealed; its own search path is used.
+    Bound(&'a crate::zygote::ClosureSnapshot),
+}
+
 /// Separate independent executables, never the imports within a root. Source
 /// analysis only chooses the grouping. Each run checks complete .olean closures
 /// against identical search paths, binary digest and original kernel policy.
@@ -9857,30 +9867,30 @@ fn verify_con_leche_roots(
     prov: &crate::kernel::KernelProvenance,
     roots: &[String],
     sources: &BTreeMap<String, PathBuf>,
-    live_path: &str,
-    bound: Option<&crate::zygote::ClosureSnapshot>,
+    closure: ConLecheClosure<'_>,
     context: &str,
 ) -> Result<Option<crate::kernel::KernelProvenance>> {
     let modules = roots.iter().cloned().map(|m| (m, ())).collect();
     let batches = partition_statement_dump_batches(&modules, sources);
     // Keep an existing head snapshot. CI's live search path needs one sealed
     // snapshot of the entire root set before the first of several invocations.
-    let owned = if bound.is_none() && batches.len() > 1 {
-        Some(crate::zygote::materialize_bound_audit_closure(cfg, roots, live_path)?)
-    } else {
-        None
-    };
-    let snapshot = bound.or(owned.as_ref());
-    let path = if let Some(snap) = snapshot {
-        crate::zygote::ensure_bound_audit_closure(snap, "con_leche_partition")?.0
-    } else {
-        live_path.to_owned()
-    };
-    let paths: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    let result = verify_root_partition(roots, &batches, |batch| {
-        if let Some(snap) = snapshot {
-            crate::zygote::ensure_bound_audit_closure(snap, "con_leche_before_batch")?;
+    let owned;
+    let closure = match closure {
+        ConLecheClosure::Live(live_path) if batches.len() > 1 => {
+            owned = crate::zygote::materialize_bound_audit_closure(cfg, roots, live_path)?;
+            ConLecheClosure::Bound(&owned)
         }
+        other => other,
+    };
+    let result = verify_root_partition(roots, &batches, |batch| {
+        // Each run reads the search path its own seal check just returned.
+        let path = match closure {
+            ConLecheClosure::Bound(snap) => {
+                crate::zygote::ensure_bound_audit_closure(snap, "con_leche_before_batch")?.0
+            }
+            ConLecheClosure::Live(live_path) => live_path.to_owned(),
+        };
+        let paths: Vec<PathBuf> = std::env::split_paths(&path).collect();
         let label = format!("{context} {batch:?}");
         match crate::kernel::verify_and_run_con_leche_olean(
             prov, &paths, batch, &[], None, None, &label,
@@ -9891,7 +9901,7 @@ fn verify_con_leche_roots(
             }
         }
     })?;
-    if let Some(snap) = snapshot {
+    if let ConLecheClosure::Bound(snap) = closure {
         crate::zygote::ensure_live_closure_matches_snapshot(snap, "con_leche_after_batches")?;
     }
     Ok(result)
@@ -10501,25 +10511,29 @@ fn certify_head_statement_modules_and_replay(
             {
                 return Ok(());
             }
-            let search_path_str = if let Some(ref snap) = snap_opt {
-                let (snap_lp, _) =
-                    crate::zygote::ensure_bound_audit_closure(snap, "con_leche_head_stmt")?;
-                snap_lp.to_string()
-            } else {
-                replay_lp.clone()
-            };
-            let search_paths: Vec<PathBuf> = std::env::split_paths(&search_path_str)
-                .collect();
-            let ctx_label = format!("head statement `.olean` closure {:?}", all_mods);
             if matches!(kernel_prov.kernel_engine, crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien) {
+                let search_path_str = if let Some(ref snap) = snap_opt {
+                    let (snap_lp, _) =
+                        crate::zygote::ensure_bound_audit_closure(snap, "con_leche_head_stmt")?;
+                    snap_lp
+                } else {
+                    replay_lp.clone()
+                };
+                let search_paths: Vec<PathBuf> = std::env::split_paths(&search_path_str)
+                    .collect();
+                let ctx_label = format!("head statement `.olean` closure {:?}", all_mods);
                 crate::kernel::verify_and_run_alien_olean(kernel_prov, Some(head_project), &search_paths, &all_mods, None, &ctx_label)?;
                 return Ok(());
             }
             let sources = statement_modules.iter()
                 .map(|(name, (source, _))| (name.clone(), source.clone()))
                 .collect();
+            let closure = match snap_opt {
+                Some(snap) => ConLecheClosure::Bound(snap),
+                None => ConLecheClosure::Live(&replay_lp),
+            };
             if let Some(downgraded) = verify_con_leche_roots(
-                cfg, kernel_prov, &all_mods, &sources, &search_path_str, snap_opt.as_ref(),
+                cfg, kernel_prov, &all_mods, &sources, closure,
                 "head statement `.olean` closure",
             )? {
                 // Preserve the standard-only receipt and cache domain on Auto decline.
