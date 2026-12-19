@@ -401,8 +401,9 @@ struct UnitStage {
 /// store grants it and are read-only outside the store. The lease-taking writers
 /// (`publish_action`, `publish_action_with_blob`, `commit_inflight_publish_for_lease`)
 /// take the key from the lease, so no caller can point a granted lease at another key; the
-/// worktree publisher, which also takes key, toolchain and kind as arguments, refuses a
-/// lease that does not match all three. (Each publisher draws its own fencing token from
+/// inflight commit, whose rows were staged earlier, also refuses a batch with no row under
+/// the lease's key; the worktree publisher, which also takes key, toolchain and kind as
+/// arguments, refuses a lease that does not match all three. (Each publisher draws its own fencing token from
 /// the store's counter; a lease carries none.)
 pub struct SingleflightLease {
     unit_stage: Option<UnitStage>,
@@ -3215,6 +3216,15 @@ impl TurboStore {
         let Some(staged) = self.inflight_staged_shards.borrow_mut().take() else {
             return Ok(());
         };
+        // A lease commits only a batch that holds its own key: the waiters sealed, the hit
+        // credit and the `.done` below all name the lease's key, so a batch staged for
+        // another key would seal the lease's singleflight with no row and land the other
+        // key without completing its own. Refused before anything is sealed; the staging
+        // is dropped, as the worktree publisher drops its journal on a mismatched lease.
+        if let Some(ak) = lease_action_key.filter(|ak| !staged.rows.iter().any(|r| r.action_key == *ak)) {
+            drop(staged);
+            anyhow::bail!("Refusing to commit the staged theorem-shard batch under the lease for {ak}: no staged row has that key");
+        }
         for row in &staged.rows {
             if !matches!(
                 probe_blob_digest(
@@ -3351,7 +3361,8 @@ impl TurboStore {
 
     /// Commits the staged theorem-shard batch for `lease`'s singleflight: the waiters it
     /// seals, the hit count it credits and the `.done` it writes all name the LEASE's key,
-    /// so the call cannot complete another key's singleflight.
+    /// so the call cannot complete another key's singleflight. A batch with no row under
+    /// the lease's key is refused before anything is sealed, and its staging is dropped.
     pub fn commit_inflight_publish_for_lease(&self, lease: &SingleflightLease) -> Result<()> {
         self.commit_inflight_publish_inner(Some(lease.action_key()))
     }
@@ -11407,6 +11418,59 @@ mod tests {
             .execute_batch("DROP TRIGGER temp.abort_inflight_test;")?;
 
         let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    /// A lease commits only a batch that holds the lease's own key. The waiters the commit
+    /// seals, the hit credit and the `.done` all name the lease's key, so a batch staged for
+    /// another key would seal the lease's singleflight with no row and land the other key
+    /// without completing its own. The commit refuses it, leaves the lease's waiters
+    /// unsealed and drops the staging. Control: the same batch commits under its own key's
+    /// lease, which seals that key's waiters.
+    #[test]
+    fn commit_for_lease_refuses_a_batch_without_the_lease_key() -> Result<()> {
+        let (dir, store) = tmp_store("inflight_lease_key")?;
+        let lease = |key: &str| -> Result<SingleflightLease> {
+            Ok(SingleflightLease {
+                unit_stage: None,
+                action_key: key.to_string(),
+                toolchain: "leanprover/lean4:v4.36.0".into(),
+                kind: "theorem_shard".into(),
+                lock_file: File::create(dir.join(format!("{key}.lease_handle")))?,
+            })
+        };
+        let locks = dir.join("locks");
+        fs::create_dir_all(&locks)?;
+        let items = vec![(
+            "staged_key_b".to_string(),
+            "thm_staged_b".to_string(),
+            b"{\"decl\":\"thm_staged_b\",\"ok\":true}".to_vec(),
+            3i64,
+        )];
+        let stage = || store.begin_inflight_publish_theorem_shards("leanprover/lean4:v4.36.0", "trusted", &items);
+
+        fs::write(locks.join("lease_key_a.waiters"), b"1")?;
+        assert_eq!(stage()?, InflightBegin::Staged);
+        let err = store
+            .commit_inflight_publish_for_lease(&lease("lease_key_a")?)
+            .expect_err("a batch without the lease's key must be refused");
+        assert!(format!("{err:#}").contains("lease_key_a"), "the refusal names the lease's key: {err:#}");
+        assert!(!store.has_cached_action_readonly("staged_key_b", "trusted")?, "the refused batch lands nothing");
+        assert_eq!(fs::read(locks.join("lease_key_a.waiters"))?, b"1", "the lease's waiters stay unsealed");
+        assert!(!locks.join("lease_key_a.done").exists(), "no `.done` for the lease's key");
+        store.commit_inflight_publish()?;
+        assert!(
+            !store.has_cached_action_readonly("staged_key_b", "trusted")?,
+            "the refusal dropped the staging, so a later commit has nothing to write"
+        );
+
+        fs::write(locks.join("staged_key_b.waiters"), b"1")?;
+        assert_eq!(stage()?, InflightBegin::Staged);
+        store.commit_inflight_publish_for_lease(&lease("staged_key_b")?)?;
+        assert!(store.has_cached_action_readonly("staged_key_b", "trusted")?, "control: its own lease commits it");
+        assert!(!locks.join("staged_key_b.waiters").exists(), "control: the commit seals its own key's waiters");
+        assert!(locks.join("staged_key_b.done").exists(), "control: and writes its `.done`");
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
