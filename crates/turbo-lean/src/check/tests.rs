@@ -347,10 +347,12 @@ fn receipts_outcome_is_owed_first_then_policy_then_degrade() {
     }
 }
 
-/// The two-class rule a run with both clean and policy verifies reports by (the sharded
-/// modulo-sorry arm), all eight cells: a degrade decides whenever a storable verify was
-/// skipped, even beside sorry verifies; a sorry verify otherwise reads (false, not_due),
-/// even beside stored clean ones, because the next run verifies it again.
+/// The two-class storable/policy core the outcome rules delegate to, all eight cells:
+/// `receipts_outcome` folds an arm's one class into it, and `receipts_outcome_by_classes`,
+/// the rule the sharded modulo-sorry arm reports by, falls back to it when it has no
+/// uncertified verify to report. A degrade decides whenever a storable verify was skipped,
+/// even beside policy verifies; a policy verify otherwise reads (false, not_due), even
+/// beside stored storable ones, because the next run verifies it again.
 #[test]
 fn receipts_outcome_by_class_lets_a_degrade_blame_only_the_storable_class() {
     use ReceiptsPersistence::{NotDue, SkippedDegraded, Stored};
@@ -6425,13 +6427,15 @@ fn sharded_lines_count_every_class_beside_clean_ones() {
     }
 }
 
-/// A no-sorry shard whose strict check crashed, timed out or failed its import, and which
-/// then passed only modulo sorry with no sorry used, counts as not certified, never as a
-/// policy verify: the reply predicate says the strict check never reached a verdict, the
-/// outcome reads `partial`, and directory mode folds that as a shortfall instead of
-/// counting the file policy-gated. A strict check that finished and rejected the shard is a
-/// verdict, so its modulo pass stays a policy verify (a clean-text shard that depends on a
-/// sorry upstream).
+/// The pure rules behind the crashed-strict class, without a toolchain. The reply predicate
+/// reads a strict check that crashed, timed out or failed its import as no verdict, and a
+/// finished rejection as a verdict (so its modulo pass stays a policy verify: a clean-text
+/// shard that depends on a sorry upstream). The three-class rule reads one uncertified
+/// verify as `partial`, where the two-class core reads it as the policy pairing, and the
+/// directory fold absorbs that summary as a shortfall, never as a policy-gated file. It
+/// does not run `check_single_file`, so it does not pin the sharded arm's wiring: setting
+/// the flag from the strict reply, counting a verify as uncertified only when it used no
+/// sorry, and deriving the policy count. No fixture here makes a strict check crash.
 #[test]
 fn a_crashed_strict_check_reads_not_certified_not_policy() {
     use super::directory::WholeRunsPersistence;
