@@ -5276,8 +5276,11 @@ pub fn run_ci_verify_command(
                     None
                 }
                 SingleflightOutcome::Leader(lease) => Some(lease),
-                // A degrade-marked key: no lease and no hit, so the build+verify branch
-                // below still runs; the staging gate there skips the persist.
+                // Exhaustiveness only: the acquire answers `VerifyOnly` for a degrade-marked
+                // key, and `action_key` is a bare hex digest (`hasher.finalize().to_hex()`, or
+                // the standard digest after the con-leche fallback), which never carries the
+                // marker. Were it to, the build+verify branch below would run with no lease
+                // and persist nothing.
                 SingleflightOutcome::VerifyOnly => None,
             }
         };
