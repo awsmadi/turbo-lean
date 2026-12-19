@@ -6468,3 +6468,101 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
         Err(p) => std::panic::resume_unwind(p),
     }
 }
+
+/// The whole-file arm reports its receipts by the lookup's own test, not by row presence.
+/// A file with `#eval` is clean for certification but not eligible for sharding, so it is
+/// checked whole, and the single-file lookup has no expected kernel type hash for its
+/// shards: it reads only `attested_kths`, which an ineligible file outside ambiguous scope
+/// leaves empty. The arm still writes a trusted row for the theorem, so a row-presence test
+/// reads `stored`. The next run's lookup can never serve that row, so the truth is
+/// `partial`, and the second run pins it with no shard hit. The row count is the control
+/// that the first run's write landed.
+#[test]
+fn whole_file_arm_reports_partial_for_a_row_its_lookup_cannot_serve() -> Result<()> {
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
+    let tmp_dir = fixture_root.join(format!(
+        "turbo_check_whole_lookup_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Mod"))?;
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"whole_lookup_pkg\"\ndefaultTargets = [\"Mod\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
+    )?;
+    let evals_file = proj.join("Mod/Evals.lean");
+    fs::write(&evals_file, "#eval (1 : Nat)\ntheorem evals_ok : 2 + 2 = 4 := rfl\n")?;
+
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
+    else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        let split = crate::splitter::split_lean_source(&fs::read_to_string(&evals_file)?, &[]);
+        assert!(
+            !split.eligible_for_sharding
+                && !split.has_ambiguous_scope
+                && split.hygiene.is_clean_for_certification()
+                && split.shards.len() == 1,
+            "fixture: one theorem in a certifiable file that is not eligible for sharding and not ambiguous"
+        );
+        let trusted_shard_rows = |store: &TurboStore| -> Result<i64> {
+            Ok(store.conn.query_row(
+                "SELECT COUNT(*) FROM actions WHERE kind = 'theorem_shard' AND status = 'completed' AND trust_domain = 'trusted'",
+                [],
+                |r| r.get(0),
+            )?)
+        };
+        let check_file = |store: &mut TurboStore| {
+            run_check_command_inner(
+                store,
+                true,
+                true,
+                false,
+                false,
+                evals_file.clone(),
+                None,
+                proj.clone(),
+                None,
+                false,
+                None,
+                false,
+            )
+        };
+        let before = trusted_shard_rows(&store)?;
+        let first = check_file(&mut store)?;
+        assert_eq!(first["status"], "file_verified", "{first}");
+        assert_eq!(first["shard_misses"], 1, "{first}");
+        assert!(
+            trusted_shard_rows(&store)? > before,
+            "control: the whole-file arm wrote a trusted row: {first}"
+        );
+        assert_receipts_fields(&first, false, "partial");
+        let second = check_file(&mut store)?;
+        assert_eq!(second["status"], "file_verified", "{second}");
+        assert_eq!(
+            second["shard_hits"], 0,
+            "the next run's lookup cannot serve the row the first run wrote: {second}"
+        );
+        assert_receipts_fields(&second, false, "partial");
+        Ok(())
+    }));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    match res {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}

@@ -1415,8 +1415,9 @@ fn publish_deferred_after_alien_verdict(
 ///   (`remote_unmirrored` names the count); a sharded modulo-sorry run with a verify the
 ///   strict check never finished (`uncertified_verified`); an `--emit-olean` deferral still
 ///   unpublished after the engine match (a belt no arm reaches today); a gate-expected
-///   store whose publish left no row (`receipts_outcome_after_publish`, another belt no
-///   arm reaches today); and one
+///   store whose publish left no row the lookup serves (`receipts_outcome_after_publish`;
+///   the whole-file arm reaches it for a file that is neither eligible for sharding nor in
+///   ambiguous scope, whose lookup has no expected kernel type hash); and one
 ///   release-only fallback for a sub-run that broke its contract (a directory sub-run
 ///   summary the fold could not read). Always reads false.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1543,12 +1544,14 @@ fn receipts_outcome(
 }
 
 /// [`receipts_outcome`] for an arm that reads its own publishes back. `left_unpublished`
-/// is set when a verify the gate expected to store left no row: no lease was granted for
-/// its key, or the lease-backed write wrote nothing. That turns a gate's `stored` into
-/// `partial`; every other state stands, since it already claims no store. Today no arm
-/// sets the flag: only a degrade-marked key goes without a lease and only a marked lease
-/// writes nothing, and both arms skip their publishes on a degrade. So this is a belt
-/// for a later cause of either.
+/// is set when a verify the gate expected to store left no row the next run's lookup
+/// serves: no lease was granted for its key, the lease-backed write wrote nothing, or the
+/// row it wrote fails the lookup's own test (`rows_lookup_would_not_serve`). That turns a
+/// gate's `stored` into `partial`; every other state stands, since it already claims no
+/// store. The first two causes are belts (only a degrade-marked key goes without a lease,
+/// only a marked lease writes nothing, and both arms skip their publishes on a degrade).
+/// The third is live in the whole-file arm: a file that is neither eligible for sharding
+/// nor in ambiguous scope gets a row its lookup has no kernel type hash to serve.
 fn receipts_outcome_after_publish(
     owed: bool,
     policy_stores: bool,
@@ -1772,17 +1775,36 @@ fn items_lookup_would_not_serve(
     attested_form_served: bool,
     subject: &Path,
 ) -> usize {
+    let rows: Vec<(&str, &str, Option<&str>)> = items
+        .iter()
+        .map(|(item, decl)| {
+            (item.shard_key.as_str(), *decl, item.expected_kernel_type_hash.as_deref())
+        })
+        .collect();
+    rows_lookup_would_not_serve(store, &rows, attested_form_served, subject)
+}
+
+/// [`items_lookup_would_not_serve`] over plain rows, for an arm that publishes under keys it
+/// derived itself: each row is a key, the decl the lookup passes, and the kernel type hash
+/// the lookup expects for it. `None` means the lookup has no hash to pass, so it can never
+/// serve the row, and the row counts as missing whatever landed under its key.
+fn rows_lookup_would_not_serve(
+    store: &TurboStore,
+    rows: &[(&str, &str, Option<&str>)],
+    attested_form_served: bool,
+    subject: &Path,
+) -> usize {
     let mut first_err: Option<anyhow::Error> = None;
     let mut missing = 0usize;
-    for (item, decl) in items {
-        let Some(kth) = item.expected_kernel_type_hash.as_deref() else {
+    for (shard_key, decl, kth) in rows {
+        let Some(kth) = kth else {
             missing += 1;
             continue;
         };
         let serves =
             |key: &str| store.try_has_attested_decl_receipt(key, "trusted", decl, kth);
-        let attested_key = crate::pack::client_attested_receipt_key(&item.shard_key);
-        let served = serves(&item.shard_key).and_then(|plain| {
+        let attested_key = crate::pack::client_attested_receipt_key(shard_key);
+        let served = serves(shard_key).and_then(|plain| {
             Ok(plain || (attested_form_served && serves(&attested_key)?))
         });
         match served {

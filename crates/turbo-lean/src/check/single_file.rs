@@ -2064,9 +2064,14 @@ pub(super) fn check_single_file(
         // fail-closed binding over these same keys.
         let owed = !uncached_shards.is_empty();
         let degraded = wire_degraded;
-        // Set when a shard the gate below publishes leaves no row: no lease for its key, or
-        // a lease-backed write that wrote nothing. The summary reads it, so it reports the
-        // publishes that happened, not the ones the gate expected.
+        // Set when a shard the gate below publishes leaves no row the next run's lookup
+        // serves: no lease for its key, a lease-backed write that wrote nothing, or a row
+        // that fails the lookup's own test. The summary reads it, so it reports the
+        // publishes that happened, not the ones the gate expected. The lookup above reads a
+        // shard's expected kernel type hash from `attested_kths` alone; the whole-verify
+        // fallback below fills a receipt's hash, never the lookup's. A file that is neither
+        // eligible for sharding nor in ambiguous scope (one with `#eval`, say) leaves
+        // `attested_kths` empty, so no row this arm writes for it can be served.
         let mut left_unpublished = false;
         // A degraded split pre-skips the shard publishes (economy): its marked keys
         // would be refused at the store's lease and batch gates anyway.
@@ -2074,6 +2079,10 @@ pub(super) fn check_single_file(
             let now = db::now_unix();
             if let Some(ref mut deferred) = defer_shard_publish {
                 for (shard_key, shard) in uncached_shards {
+                    // The caller publishes the deferral after its kernel verdict, so there is
+                    // no row to read back yet; a shard the lookup has no hash for can never
+                    // be served, whatever the caller writes.
+                    left_unpublished |= !attested_kths.contains_key(&shard_key);
                     let kth_opt = attested_kths
                         .get(&shard_key)
                         .or_else(|| whole_verified_types.get(shard.decl_name()))
@@ -2097,6 +2106,9 @@ pub(super) fn check_single_file(
                     });
                 }
             } else {
+                // The rows that landed, each with the hash the lookup expects for it, read
+                // back after the loop by the lookup's own test.
+                let mut landed: Vec<(String, &str, Option<&str>)> = Vec::new();
                 for (shard_key, shard) in uncached_shards {
                     // Verification already ran above; this loop only builds and publishes
                     // receipts, so only a lease publishes one.
@@ -2136,8 +2148,19 @@ pub(super) fn check_single_file(
                             "trusted",
                         )?
                         .is_some();
-                    left_unpublished |= !wrote;
+                    if wrote {
+                        let lookup_kth = attested_kths.get(&shard_key).map(String::as_str);
+                        landed.push((shard_key, shard.decl_name(), lookup_kth));
+                    } else {
+                        left_unpublished = true;
+                    }
                 }
+                let rows: Vec<(&str, &str, Option<&str>)> = landed
+                    .iter()
+                    .map(|(key, decl, kth)| (key.as_str(), *decl, *kth))
+                    .collect();
+                // The plain key only: this arm writes no client-attested row.
+                left_unpublished |= super::rows_lookup_would_not_serve(store, &rows, false, file) > 0;
             }
         }
         let mut out_json = serde_json::json!({
