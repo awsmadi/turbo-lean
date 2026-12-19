@@ -397,7 +397,8 @@ struct UnitStage {
 /// A leader's lease on one action key. Its key, toolchain and kind are fixed when the
 /// store grants it and are read-only outside the store: the publishers trust a lease's
 /// key as the one `acquire_singleflight` checked, so no caller can point a granted lease
-/// at another key.
+/// at another key. The worktree publisher, which also takes the key as an argument,
+/// refuses a lease that leads a different key.
 pub struct SingleflightLease {
     unit_stage: Option<UnitStage>,
     action_key: String,
@@ -4167,6 +4168,14 @@ impl TurboStore {
         pin_level: i64,
         attestation: Option<(&str, &str, &[String], Option<&str>)>,
     ) -> Result<Option<(String, usize)>> {
+        // A lease, when given, must lead this very key: the waiters sealed and the `.done`
+        // written below both name `action_key`, so a lease for another key would seal and
+        // complete the wrong singleflight. Refused like any other bad input, with the
+        // journal rolled back.
+        if let Some(lease) = lease_opt.filter(|l| l.action_key() != action_key) {
+            self.rollback_cas_journal(false);
+            anyhow::bail!("Refusing to publish ingested action {action_key}: its lease leads {}", lease.action_key());
+        }
         // Input validation runs BEFORE the degrade gate, so malformed outputs fail the
         // same way on a degraded run as on a healthy one (a refused call must not
         // hide a staging bug that a healthy run would surface). It only reads staged
@@ -9487,6 +9496,47 @@ mod tests {
             }
         }
         assert_eq!(attestations(&store, "wt_kept")?, 1, "control: a trusted republish keeps the trusted row's attestation");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The worktree publisher refuses a lease that leads another key: the waiters it seals
+    /// and the `.done` it writes name the key argument, so a mismatched lease would
+    /// complete the wrong singleflight. Nothing lands for the argument's key; the control
+    /// publishes the lease's own key with the same lease.
+    #[test]
+    fn worktree_publish_refuses_a_lease_for_another_key() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_lease_mismatch")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let bytes = b"lease-mismatch-olean";
+        let out = BlobEntry {
+            rel_path: ".lake/build/lib/lean/A.olean".into(),
+            blob_hash: store.store_immutable_blob(bytes, "olean", "trusted", 0)?,
+            kind: "olean".into(),
+            size_bytes: bytes.len() as u64,
+        };
+        let SingleflightOutcome::Leader(lease) =
+            store.acquire_singleflight("wt_lease_a", "tc", "module_full", "trusted")?
+        else {
+            panic!("precondition: a fresh key must lead");
+        };
+        let err = store
+            .publish_ingested_worktree_action(
+                Some(&lease), "wt_lease_b", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
+                1, "trusted", 0, None,
+            )
+            .expect_err("a lease for another key must be refused");
+        assert!(format!("{err:#}").contains("its lease leads wt_lease_a"), "{err:#}");
+        let rows: i64 = store.conn.query_row("SELECT count(*) FROM actions WHERE action_key = 'wt_lease_b'", [], |r| r.get(0))?;
+        assert_eq!(rows, 0, "no row lands for the argument's key");
+        assert!(!store.root.join("locks").join("wt_lease_b.done").exists(), "no `.done` for the argument's key");
+        let landed = store.publish_ingested_worktree_action(
+            Some(&lease), "wt_lease_a", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
+            1, "trusted", 0, None,
+        )?;
+        assert!(landed.is_some(), "control: the lease's own key publishes");
+        drop(lease);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
