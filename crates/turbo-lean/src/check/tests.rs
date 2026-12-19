@@ -5415,9 +5415,9 @@ fn spawn_one_reply_server(
 /// an ok reply that type-attests every item mints a client-attested row for the healthy
 /// item and NONE for the marked one (the batch entrance refuses the marker riding inside
 /// the attested key). The healthy item is the positive control that the publish path is
-/// live. It also pins what the directory's remote claim rests on: the helper mints no row
-/// under a PLAIN key, the only form the directory lookup reads. No Lean toolchain is
-/// involved.
+/// live. It also pins that the helper mints no row under a PLAIN key, so every lookup,
+/// the directory's included, serves its rows only through the attested form and its
+/// kernel type test. No Lean toolchain is involved.
 ///
 /// The read-back half calls `items_lookup_would_not_serve` directly, with names drawn from
 /// real namespaced shards the way the keyed arms draw them (the item carries the rooted
@@ -5616,6 +5616,202 @@ fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
         &dir
     ));
     assert_receipts_fields(&out, false, "partial");
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The directory lookup's test on a shard's client-attested row
+/// (`directory::attested_row_serves`), over rows planted the way the offload helper leaves
+/// them: a row whose receipt names the shard's decl and the kernel type hash the run
+/// confirmed serves; the same row read with another hash, or for another decl, does not; a
+/// key with no row never does, and a plain row under the same shard key does not stand in
+/// for the attested one. No Lean toolchain is involved.
+#[test]
+fn directory_attested_row_serves_only_its_decl_and_kernel_type() -> Result<()> {
+    // The fixture root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_dir_attested_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let split = split_lean_source(
+        "namespace DirAtt\ntheorem one : True := True.intro\ntheorem two : True := True.intro\nend DirAtt\n",
+        &[],
+    );
+    let shard = |n: &str| {
+        split
+            .shards
+            .iter()
+            .find(|s| s.decl_name() == n)
+            .expect("fixture: the split names its shards by namespace")
+    };
+    let one = shard("DirAtt.one");
+    let two = shard("DirAtt.two");
+    let kth = "5".repeat(64);
+    let receipt = |decl: &str| {
+        make_attested_shard_receipt_bytes(decl, "", "", "", db::now_unix(), Some(&kth))
+    };
+    let attested_key = pack::client_attested_receipt_key("dir-attested-shard-key");
+    store.put_theorem_shard(
+        toolchain,
+        &attested_key,
+        one.decl_name(),
+        &receipt(one.decl_name())?,
+        1,
+    )?;
+    assert!(store.has_theorem_shard(&attested_key), "fixture: the planted row is there");
+    assert!(
+        super::directory::attested_row_serves(&store, &attested_key, one.decl_name(), &kth),
+        "a row naming the shard's decl and its confirmed kernel type hash serves"
+    );
+    assert!(
+        !super::directory::attested_row_serves(
+            &store,
+            &attested_key,
+            one.decl_name(),
+            &"6".repeat(64)
+        ),
+        "a row recording another kernel type hash does not serve"
+    );
+    assert!(
+        !super::directory::attested_row_serves(&store, &attested_key, two.decl_name(), &kth),
+        "a row naming another decl does not serve"
+    );
+    let absent = pack::client_attested_receipt_key("dir-absent-shard-key");
+    assert!(!super::directory::attested_row_serves(&store, &absent, one.decl_name(), &kth));
+    // A plain row with the right receipt, and no attested row beside it: the attested
+    // key's test reads the attested row only.
+    let plain_key = "dir-plain-only-shard-key";
+    store.put_theorem_shard(
+        toolchain,
+        plain_key,
+        one.decl_name(),
+        &receipt(one.decl_name())?,
+        1,
+    )?;
+    assert!(store.has_theorem_shard(plain_key), "fixture: the planted plain row is there");
+    assert!(!super::directory::attested_row_serves(
+        &store,
+        &pack::client_attested_receipt_key(plain_key),
+        one.decl_name(),
+        &kth
+    ));
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The healthy remote directory case through the read-back and the note, as the
+/// directory's remote arm calls them (the arm itself needs a remote and a toolchain): once a
+/// remote verify has left an attested row for every item under the kernel type hash the
+/// item carried, the read-back with the attested form served (a run without
+/// `--allow-sorry`) finds every item served, so the note reads (true, stored) with no
+/// `remote_unmirrored` and the miss line says "cached". The same rows under the
+/// `--allow-sorry` read-back serve nothing, so every item is unmirrored and the note reads
+/// partial; and an item sent with no expected type (its file's identity confirmation
+/// failed) is unmirrored even beside its row.
+#[test]
+fn directory_remote_read_back_serves_attested_rows_as_stored() -> Result<()> {
+    use super::directory::{note_directory_receipts, ShardBatchFacts, WholeRunsPersistence};
+    // The fixture root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_dir_remote_read_back_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let split = split_lean_source(
+        "namespace DirRemote\ntheorem a : True := True.intro\ntheorem b : True := True.intro\nend DirRemote\n",
+        &[],
+    );
+    assert_eq!(split.shards.len(), 2, "fixture: two shards");
+    // The items as the arm builds them (the rooted name on the wire, the confirmed kernel
+    // type hash as the expected type), and the rows the offload helper leaves for them.
+    let items: Vec<pack::CheckShardBatchItem> = split
+        .shards
+        .iter()
+        .enumerate()
+        .map(|(i, s)| pack::CheckShardBatchItem {
+            shard_key: format!("dir-remote-shard-{i}"),
+            decl_name: s.rooted_name(),
+            prefix_env_hash: String::new(),
+            stmt_hash: String::new(),
+            proof_hash: String::new(),
+            expected_kernel_type_hash: Some(format!("{}", i + 7).repeat(64)),
+        })
+        .collect();
+    for (item, s) in items.iter().zip(&split.shards) {
+        let receipt = make_attested_shard_receipt_bytes(
+            s.decl_name(),
+            "",
+            "",
+            "",
+            db::now_unix(),
+            item.expected_kernel_type_hash.as_deref(),
+        )?;
+        store.put_theorem_shard(
+            "leanprover/lean4:v4.36.0",
+            &pack::client_attested_receipt_key(&item.shard_key),
+            s.decl_name(),
+            &receipt,
+            1,
+        )?;
+    }
+    let lookups: Vec<(&pack::CheckShardBatchItem, &str)> = items
+        .iter()
+        .zip(split.shards.iter().map(|s| s.decl_name()))
+        .collect();
+    let note = |unmirrored: usize, served: usize| {
+        let mut out = serde_json::json!({});
+        let receipts = note_directory_receipts(
+            &mut out,
+            &WholeRunsPersistence::default(),
+            0,
+            ShardBatchFacts {
+                unmirrored,
+                stored: served > 0,
+                ..ShardBatchFacts::default()
+            },
+            &dir,
+        );
+        (out, receipts)
+    };
+
+    let unmirrored = items_lookup_would_not_serve(&store, &lookups, true, &dir);
+    assert_eq!(unmirrored, 0, "every attested row serves its item");
+    let (out, receipts) = note(unmirrored, lookups.len() - unmirrored);
+    assert_receipts_fields(&out, true, "stored");
+    assert!(out.get("remote_unmirrored").is_none());
+    assert_eq!(receipts.misses_word(), "cached");
+
+    let unmirrored = items_lookup_would_not_serve(&store, &lookups, false, &dir);
+    assert_eq!(unmirrored, lookups.len(), "an --allow-sorry lookup serves no attested row");
+    let (out, receipts) = note(unmirrored, lookups.len() - unmirrored);
+    assert_receipts_fields(&out, false, "partial");
+    assert_eq!(out["remote_unmirrored"], lookups.len());
+    assert_eq!(receipts.misses_word(), "NOT all persisted");
+
+    let mut unconfirmed = items[0].clone();
+    unconfirmed.expected_kernel_type_hash = None;
+    let mixed = [(&unconfirmed, lookups[0].1), lookups[1]];
+    let unmirrored = items_lookup_would_not_serve(&store, &mixed, true, &dir);
+    assert_eq!(unmirrored, 1, "an item with no expected type is not served beside its row");
+    let (out, _) = note(unmirrored, mixed.len() - unmirrored);
+    assert_receipts_fields(&out, false, "partial");
+    assert_eq!(out["remote_unmirrored"], 1);
     drop(store);
     let _ = fs::remove_dir_all(&dir);
     Ok(())

@@ -1422,10 +1422,14 @@ fn publish_deferred_after_alien_verdict(
 /// - `Partial`: some verified shards were left with no row under a key the next run's own
 ///   lookup reads, with no degrade to blame. The shapes: a keyed remote file arm whose
 ///   reply did not attest every item (the offload helper mints a row only for an attested
-///   item; the arm reads its rows back to know); a directory's remote cross-file verify,
-///   whose rows are all client-attested while the directory's lookup reads plain keys
-///   (`remote_unmirrored` names the count); a sharded modulo-sorry run with a verify the
-///   strict check never finished (`uncertified_verified`); an `--emit-olean` run whose
+///   item; the arm reads its rows back to know); a directory's remote cross-file verify
+///   whose read-back of its client-attested rows finds shards the directory's lookup
+///   would not serve (an item sent with no expected kernel type, because its file's
+///   identity confirmation failed or the file is not eligible for sharding; a read that
+///   failed; or any item of an `--allow-sorry` run, whose lookup does not serve the
+///   attested form, so such a run always reads `partial`; `remote_unmirrored` names the
+///   count); a sharded modulo-sorry run with a verify the strict check never finished
+///   (`uncertified_verified`); an `--emit-olean` run whose
 ///   con-leche verifier declined the module, so its deferred shards were stored under the
 ///   standard kernel's keys, which a repeat `--emit-olean` run under con-leche does not
 ///   read (they still serve a standard-kernel check); an `--emit-olean` deferral still
@@ -1793,8 +1797,10 @@ fn note_wire_receipts_persisted(
 /// How many of the wire `items` a repeat single-file check would NOT serve as a hit, read
 /// back from the store after a publish: the truth a summary reports, rather than a
 /// prediction of what the store's entrance filter or its upsert rule admitted. The keyed
-/// remote arms whose rows a single-file re-check serves both call it, pairing each request
-/// item with the shard's own `decl_name()`, the name the lookup passes.
+/// remote arms whose rows a single-file re-check serves both call it, and so does the
+/// directory's remote cross-file arm, whose lookup serves the same rows under the same
+/// test; each pairs every request item with the shard's own `decl_name()`, the name the
+/// lookup passes.
 ///
 /// It applies the lookup's own test, not row presence, through the same store call the
 /// lookup makes (`try_has_attested_decl_receipt`, the error-keeping form of

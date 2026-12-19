@@ -14,7 +14,7 @@ use crate::pack;
 use crate::splitter::{self, split_lean_source};
 
 use super::diagnostics::insert_allow_sorry_fields;
-use super::identity::prewarm_local_check_zygote;
+use super::identity::{confirm_file_decl_identities_with_budget, prewarm_local_check_zygote};
 use super::single_file::check_single_file;
 use super::{default_parallel_jobs, make_shard_receipt_bytes};
 
@@ -127,10 +127,11 @@ impl WholeRunsPersistence {
 
 /// The cross-file shard batch's half of the directory note, as the batch reports it:
 /// `degraded`, whether the keys its mint skips gate on carry the degrade marker, with the
-/// first `reason` they carry; `unmirrored`, the shards a remote verify left with no row
-/// under a key this lookup reads; `stored`, whether the batch's own mints ran for any
-/// shard. The zero-miss path has no batch and passes the default: nothing degraded,
-/// unmirrored or stored.
+/// first `reason` they carry; `unmirrored`, the shards a remote verify covered that the
+/// read-back of its rows found the directory's lookup would not serve; `stored`, whether
+/// the batch left any shard a row the lookup serves: its own mints, or a remote verify's
+/// rows the read-back found served. The zero-miss path has no batch and passes the
+/// default: nothing degraded, unmirrored or stored.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ShardBatchFacts<'a> {
     pub(super) degraded: bool,
@@ -291,6 +292,53 @@ pub(super) fn directory_remote<'a>(
         }
         E::Send(url) => DirectoryRemote::Send(url),
     }
+}
+
+/// Whether the directory's lookup serves a shard from its `client-attested-v1:` row, the
+/// row a remote verify leaves: the row must hold a trusted, completed, intact receipt that
+/// names the shard's `decl` and the kernel type hash this run's own identity confirmation
+/// gave it, under current verifier versions. It is the single-file lookup's test on the same
+/// row (`has_attested_decl_receipt`), and the caller asks it only where that lookup reads the
+/// attested form: a strictly clean file that is eligible for sharding, checked without
+/// `--allow-sorry`. A row that fails it is a miss. The directory lookup writes nothing, so
+/// the row stays where it is.
+pub(super) fn attested_row_serves(
+    store: &TurboStore,
+    attested_key: &str,
+    decl: &str,
+    kernel_type_hash: &str,
+) -> bool {
+    store.has_attested_decl_receipt(attested_key, "trusted", decl, kernel_type_hash)
+}
+
+/// The kernel type hash of each of `shards` (all the shards of `file`, in split order), from
+/// one identity confirmation over all of them. It is the call the single-file lookup makes
+/// for the same file, so every hash comes from the probe that lookup would run.
+fn confirm_file_kernel_type_hashes(
+    src: &str,
+    file: &Path,
+    shards: &[splitter::TheoremShard],
+    project_dir: &Path,
+    started: Instant,
+) -> Result<Vec<String>> {
+    anyhow::ensure!(!src.is_empty(), "no source text for `{}`", file.display());
+    let refs: Vec<&splitter::TheoremShard> = shards.iter().collect();
+    let ids = confirm_file_decl_identities_with_budget(
+        src,
+        &refs,
+        project_dir,
+        file,
+        false,
+        Some(started),
+    )?;
+    anyhow::ensure!(
+        ids.len() == shards.len(),
+        "the identity confirmation of `{}` answered {} of {} declarations",
+        file.display(),
+        ids.len(),
+        shards.len()
+    );
+    Ok(ids.into_iter().map(|id| id.kernel_type_hash).collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -492,24 +540,106 @@ pub(super) fn check_directory(
     }
 
     let cas_lookup_started = Instant::now();
-    let cached_map = store.batch_get_theorem_shards_readonly(&all_shard_keys, "trusted")?;
+    // The plain keys and, unless the run is `--allow-sorry`, each key's
+    // `client-attested-v1:` form, the row a remote verify leaves. The single-file lookup
+    // reads both forms, and serves the attested one only without `--allow-sorry`.
+    let mut lookup_keys = all_shard_keys;
+    if !allow_sorry {
+        let attested: Vec<String> = lookup_keys
+            .iter()
+            .map(|k| pack::client_attested_receipt_key(k))
+            .collect();
+        lookup_keys.extend(attested);
+    }
+    let cached_map = store.batch_get_theorem_shards_readonly(&lookup_keys, "trusted")?;
 
     let mut total_hits = 0usize;
     let mut uncached_files = Vec::new();
     let mut deferred_kernel_gate_files = Vec::new();
-    for (lf, src_blake3, src, split, file_keys, file_lean_args) in parsed_files {
+    // Per shard key, the kernel type hash this run's identity confirmation gave the shard,
+    // which a remote request carries as the item's expected type. Beside it, the files whose
+    // shards the attested form may serve but whose confirmation has not run (no attested row
+    // was there to serve), with all their shards and keys: the remote branch below confirms
+    // them only when the batch goes to the remote.
+    let mut confirmed_kths: HashMap<String, String> = HashMap::new();
+    #[allow(clippy::type_complexity)]
+    let mut unconfirmed_attestable: HashMap<
+        PathBuf,
+        (Vec<splitter::TheoremShard>, Vec<String>),
+    > = HashMap::new();
+    for (lf, src_blake3, mut src, split, file_keys, file_lean_args) in parsed_files {
         let file_hygiene_clean = split.hygiene.is_clean_for_certification();
         if !file_hygiene_clean {
             let names: HashSet<String> = split.shards.iter().map(|s| s.rooted_name()).collect();
             deferred_kernel_gate_files.push((lf, src, names, file_lean_args));
             continue;
         }
+        // Every file here is strictly clean. One that is also eligible for sharding, in a run
+        // without `--allow-sorry`, is exactly a file the single-file lookup serves attested
+        // rows for (each row that passes its test); for any other, a plain row is the only
+        // hit.
+        let attestable = !allow_sorry && split.eligible_for_sharding;
+        let attested_present =
+            |k: &str| cached_map.contains_key(&pack::client_attested_receipt_key(k));
+        let has_candidate = attestable
+            && file_keys
+                .iter()
+                .any(|k| !cached_map.contains_key(k) && attested_present(k));
+        // A shard with no plain row but an attested one is a candidate. The file's kernel
+        // type hashes come from the single-file lookup's own confirmation call, over all its
+        // shards. A failed confirmation makes the candidates misses (the shards verify
+        // below, as any miss does) and never fails the run.
+        let mut file_kths: Option<Vec<String>> = None;
+        let mut confirm_failed = false;
+        if has_candidate {
+            let confirmed = if src.is_empty() {
+                fs::read_to_string(&lf)
+                    .with_context(|| format!("Failed to read {}", lf.display()))
+                    .map(|s| src = s)
+            } else {
+                Ok(())
+            }
+            .and_then(|()| {
+                confirm_file_kernel_type_hashes(&src, &lf, &split.shards, canon_dir, *t0)
+            });
+            match confirmed {
+                Ok(kths) => file_kths = Some(kths),
+                Err(e) => {
+                    confirm_failed = true;
+                    eprintln!(
+                        "[turbo-lean] warning: could not confirm the declaration identities of `{}` ({e:#}); its client-attested receipts are not served this run",
+                        lf.display()
+                    );
+                }
+            }
+        }
+        if attestable
+            && file_kths.is_none()
+            && !confirm_failed
+            && file_keys.iter().any(|k| !cached_map.contains_key(k))
+        {
+            unconfirmed_attestable.insert(lf.clone(), (split.shards.clone(), file_keys.clone()));
+        }
         let mut file_uncached = Vec::new();
         for (idx, shard) in split.shards.into_iter().enumerate() {
             let k = file_keys[idx].clone();
-            if cached_map.contains_key(&k) {
+            let kth = file_kths.as_ref().map(|kths| kths[idx].as_str());
+            let served = cached_map.contains_key(&k)
+                || kth.is_some_and(|kth| {
+                    attested_present(&k)
+                        && attested_row_serves(
+                            store,
+                            &pack::client_attested_receipt_key(&k),
+                            shard.decl_name(),
+                            kth,
+                        )
+                });
+            if served {
                 total_hits += 1;
             } else {
+                if let Some(kth) = kth {
+                    confirmed_kths.insert(k.clone(), kth.to_string());
+                }
                 file_uncached.push((k, shard));
             }
         }
@@ -755,10 +885,11 @@ pub(super) fn check_directory(
         .flat_map(|(_, _, file_uncached, _)| file_uncached.iter())
         .find_map(|(k, _)| crate::lake_build::degrade_reason_in(k));
     let any_degraded_key = dir_degrade_reason.is_some();
-    // Shards a remote cross-file verify covered that have NO row under a key this arm's
-    // lookup reads (plain keys; the offload helper mints only the client-attested form):
-    // all of them on the remote path, 0 on every local path.
+    // What a remote cross-file verify left for this arm's next lookup, read back from the
+    // store after an `ok` reply: the shards that lookup would not serve, and those it would.
+    // Both stay 0 on every local path.
     let mut remote_unmirrored = 0usize;
+    let mut remote_served = 0usize;
 
     #[allow(clippy::type_complexity)]
     let mut cross_verified_items: Option<Vec<(String, String, Vec<u8>, i64)>> = None;
@@ -800,19 +931,46 @@ pub(super) fn check_directory(
             DirectoryRemote::NotConfigured | DirectoryRemote::Send(_) => {}
         }
         if let DirectoryRemote::Send(remote_url) = remote {
-            let mut req_items = Vec::with_capacity(total_misses);
-            for (_, _, file_uncached, _) in &uncached_files {
-                for (k, sh) in file_uncached {
-                    req_items.push(pack::CheckShardBatchItem {
-                        shard_key: k.clone(),
-                        decl_name: sh.rooted_name(),
-                        prefix_env_hash: sh.prefix_env_hash.clone(),
-                        stmt_hash: sh.stmt_hash.clone(),
-                        proof_hash: sh.proof_hash.clone(),
-                        expected_kernel_type_hash: None,
-                    });
+            // Each item carries its shard's confirmed kernel type hash as its expected type,
+            // as the single-file keyed arm's items do, so the offload helper publishes an
+            // item's attested row only when the reply attests that type, and under it (an
+            // `ok` reply that misses an expected type is an error from the helper, and the
+            // batch then verifies on the local arms below). The lookup above confirmed the files it found attested rows for; every other file
+            // the attested form may serve is confirmed here, once, over all its shards (the
+            // same call). A file whose confirmation fails, and any file the attested form is
+            // not served for (one not eligible for sharding, or any file of an
+            // `--allow-sorry` run), sends its items with no expected type, so they read back
+            // below as not served.
+            for (lf, src, _, _) in &uncached_files {
+                let Some((shards, keys)) = unconfirmed_attestable.remove(lf) else {
+                    continue;
+                };
+                match confirm_file_kernel_type_hashes(src, lf, &shards, canon_dir, *t0) {
+                    Ok(kths) => confirmed_kths.extend(keys.into_iter().zip(kths)),
+                    Err(e) => eprintln!(
+                        "[turbo-lean] warning: could not confirm the declaration identities of `{}` ({e:#}); its items go to the remote with no expected kernel types, so this run reports their receipts as not persisted",
+                        lf.display()
+                    ),
                 }
             }
+            // Each request item and its shard's own decl name, the name the lookup passes,
+            // come out of one map, so the read-back below pairs them one to one.
+            let (req_items, req_decls): (Vec<pack::CheckShardBatchItem>, Vec<&str>) =
+                uncached_files
+                    .iter()
+                    .flat_map(|(_, _, file_uncached, _)| file_uncached.iter())
+                    .map(|(k, sh)| {
+                        let item = pack::CheckShardBatchItem {
+                            shard_key: k.clone(),
+                            decl_name: sh.rooted_name(),
+                            prefix_env_hash: sh.prefix_env_hash.clone(),
+                            stmt_hash: sh.stmt_hash.clone(),
+                            proof_hash: sh.proof_hash.clone(),
+                            expected_kernel_type_hash: confirmed_kths.get(k).cloned(),
+                        };
+                        (item, sh.decl_name())
+                    })
+                    .unzip();
             if let Ok(resp) = pack::offload_check_shards_batch_http(
                 store,
                 remote_url,
@@ -824,18 +982,25 @@ pub(super) fn check_directory(
                 &cross_args,
             ) {
                 if resp.ok {
-                    // Nothing is minted under a key this arm reads: on `ok` the offload
-                    // helper publishes LOCAL `client-attested-v1:<shard_key>` rows (and
-                    // only for items whose decl the response attested with one kernel type
-                    // hash), which serve the single-file and single-decl re-checks, while
-                    // this arm's own lookup reads plain keys only. So every remotely
-                    // verified shard counts as unmirrored and the summary reads `partial`:
-                    // a repeat directory check takes these shards to the server again,
-                    // whose store keeps its own.
+                    // On `ok` the offload helper publishes LOCAL
+                    // `client-attested-v1:<shard_key>` rows through the gated batch entrance,
+                    // only for items the reply attested, and this arm's lookup serves those
+                    // rows on a repeat run under the single-file lookup's own test. So the
+                    // stored half reads the rows BACK through that test
+                    // (`items_lookup_would_not_serve`, with the attested form served where
+                    // the lookup reads it: no `--allow-sorry`). An item with no expected type,
+                    // a row the reply did not leave, or a read that failed counts as
+                    // unmirrored and makes the summary `partial`; the items it serves count
+                    // as stored. `req_items` and `req_decls` are the two halves of one unzip,
+                    // so this pairs every item with its own shard's name and drops none.
                     cross_verify_mode = "remote_cross_file_coalesced_shards";
                     went_remote = true;
                     cross_verified_items = Some(Vec::new());
-                    remote_unmirrored = req_items.len();
+                    let lookups: Vec<(&pack::CheckShardBatchItem, &str)> =
+                        req_items.iter().zip(req_decls.iter().copied()).collect();
+                    remote_unmirrored =
+                        super::items_lookup_would_not_serve(store, &lookups, !allow_sorry, file);
+                    remote_served = lookups.len().saturating_sub(remote_unmirrored);
                 }
             }
         }
@@ -1176,11 +1341,12 @@ pub(super) fn check_directory(
     kernel_prov.insert_json_fields(&mut out_json);
     // The persist-gate truth, from the facts both halves report: a marked key (read above,
     // off the keys the mint skips gate on) or a whole-file sub-run's own degrade skip reads
-    // skipped, naming the first reason either carried; a remote verify that left its shards
-    // with no row this lookup reads reads `partial`; a policy-gated file reads the per-file
-    // (false, not_due) signature. Every other shard miss on this path was verified into the
-    // batch the publish above took (the zero-miss case returned earlier), so the batch
-    // stored whenever it held any shard. The human line below says "NOT all persisted"
+    // skipped, naming the first reason either carried; a remote verify whose read-back found
+    // shards this lookup would not serve reads `partial`; a policy-gated file reads the
+    // per-file (false, not_due) signature. Every other shard miss on this path was verified
+    // into the batch the publish above took, or verified remotely and found served by the
+    // read-back (the zero-miss case returned earlier), so the batch stored whenever it held
+    // any shard or the read-back served any. The human line below says "NOT all persisted"
     // rather than "cached" on the note's shortfall; a policy-gated file alone keeps
     // "cached" (the shard batch stored all it owed) and is named on the re-verify line.
     let receipts = note_directory_receipts(
@@ -1191,7 +1357,7 @@ pub(super) fn check_directory(
             degraded: any_degraded_key,
             reason: dir_degrade_reason,
             unmirrored: remote_unmirrored,
-            stored: !all_batch_items.is_empty(),
+            stored: !all_batch_items.is_empty() || remote_served > 0,
         },
         file,
     );
