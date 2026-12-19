@@ -9731,6 +9731,16 @@ fn source_declares_top_level_main(src: &str) -> bool {
     false
 }
 
+/// Group `modules` so that no batch loads two different top-level `main`
+/// declarations. Distinct executables may each define `main`, and loading two
+/// of them into one environment is a duplicate-declaration conflict. Modules
+/// that reach the same single `main`-declaring module (an executable root and
+/// the test modules that import it) share that one declaration, so they run
+/// together, and modules that reach no `main` join the first such group. Only
+/// modules reaching different `main`s are split apart, so the batch count is
+/// the number of distinct executables, not the number of their importers. A
+/// module whose own closure reaches two `main`s runs alone. Imports are read
+/// from the local sources in `source_paths` only.
 fn partition_statement_dump_batches<V>(
     modules: &BTreeMap<String, V>,
     source_paths: &BTreeMap<String, PathBuf>,
@@ -9752,59 +9762,57 @@ fn partition_statement_dump_batches<V>(
             );
         }
     }
-    fn has_trans_main(
+    // The `main`-declaring modules in the local closure of `m`, itself included.
+    // A `main` module's own imports are followed too: one that imports another
+    // executable reaches two declarations.
+    fn reached_mains(
         m: &str,
         direct_main: &std::collections::HashSet<String>,
         local_imports: &BTreeMap<String, Vec<String>>,
-        memo: &mut BTreeMap<String, bool>,
+        memo: &mut BTreeMap<String, BTreeSet<String>>,
         visiting: &mut std::collections::HashSet<String>,
-    ) -> bool {
-        if let Some(&v) = memo.get(m) {
-            return v;
-        }
-        if direct_main.contains(m) {
-            memo.insert(m.to_string(), true);
-            return true;
+    ) -> BTreeSet<String> {
+        if let Some(found) = memo.get(m) {
+            return found.clone();
         }
         if !visiting.insert(m.to_string()) {
-            return false;
+            return BTreeSet::new();
         }
-        let found = local_imports.get(m).is_some_and(|imps| {
-            imps.iter()
-                .any(|imp| has_trans_main(imp, direct_main, local_imports, memo, visiting))
-        });
+        let mut found = BTreeSet::new();
+        if direct_main.contains(m) {
+            found.insert(m.to_string());
+        }
+        for imp in local_imports.get(m).into_iter().flatten() {
+            found.extend(reached_mains(imp, direct_main, local_imports, memo, visiting));
+        }
         visiting.remove(m);
-        memo.insert(m.to_string(), found);
+        memo.insert(m.to_string(), found.clone());
         found
     }
     let mut memo = BTreeMap::new();
     let mut visiting = std::collections::HashSet::new();
     let mut clean_batch = Vec::new();
-    let mut main_modules = Vec::new();
+    let mut by_main = BTreeMap::<String, Vec<String>>::new();
+    let mut isolated = Vec::new();
     for m in modules.keys() {
-        if has_trans_main(m, &direct_main, &local_imports, &mut memo, &mut visiting) {
-            main_modules.push(m.clone());
-        } else {
-            clean_batch.push(m.clone());
+        let mut mains =
+            reached_mains(m, &direct_main, &local_imports, &mut memo, &mut visiting).into_iter();
+        match (mains.next(), mains.next()) {
+            (None, _) => clean_batch.push(m.clone()),
+            (Some(main), None) => by_main.entry(main).or_default().push(m.clone()),
+            (Some(_), Some(_)) => isolated.push(vec![m.clone()]),
         }
     }
-    if main_modules.len() == 1 {
-        clean_batch.push(main_modules.pop().unwrap());
-    } else if let Some(first_direct_idx) = main_modules.iter().position(|m| {
-        direct_main.contains(m)
-            && local_imports
-                .get(m)
-                .is_none_or(|imps| imps.iter().all(|imp| !memo.get(imp).copied().unwrap_or(false)))
-    }) {
-        clean_batch.push(main_modules.remove(first_direct_idx));
+    let mut main_groups = by_main.into_values();
+    if let Some(first_group) = main_groups.next() {
+        clean_batch.extend(first_group);
     }
     let mut batches = Vec::new();
     if !clean_batch.is_empty() {
         batches.push(clean_batch);
     }
-    for m in main_modules {
-        batches.push(vec![m]);
-    }
+    batches.extend(main_groups);
+    batches.extend(isolated);
     batches
 }
 
@@ -10001,9 +10009,9 @@ fn built_kernel_statement_report_bound(
         None
     };
     let _guard = HelperGuard(helper_opt.clone());
-    // Distinct executables may define the same constant (`main`). Pre-partition
-    // `main`-declaring modules into isolated batches and execute batches across
-    // bounded worker threads, falling back to binary splitting on any conflict.
+    // Distinct executables may define the same constant (`main`). Group modules by
+    // the `main` they reach so no batch loads two of them, and execute batches
+    // across bounded worker threads, falling back to binary splitting on any conflict.
     let initial_batches = partition_statement_dump_batches(&modules, &source_paths);
     let helper_ref = helper_opt.as_deref();
     let zygote_ref = zygote_cfg.as_ref();
@@ -27066,26 +27074,96 @@ end ParityNs
         let batches = partition_statement_dump_batches(&modules, &paths);
         assert_eq!(
             batches.len(),
-            3,
-            "expected primary batch (LibA + NamespacedMain + 1 direct main) plus 2 isolated main batches, got {batches:?}"
+            2,
+            "expected the primary batch (LibA + NamespacedMain + CliOne and its importer) plus CliTwo alone, got {batches:?}"
         );
-        assert!(batches[0].contains(&"LibA".to_string()));
-        assert!(batches[0].contains(&"NamespacedMain".to_string()));
+        for m in ["LibA", "NamespacedMain", "CliOne", "UsesCliOne"] {
+            assert!(batches[0].contains(&m.to_string()), "{m} not in {batches:?}");
+        }
+        assert_eq!(batches[1], vec!["CliTwo".to_string()]);
         let all: std::collections::BTreeSet<String> =
             batches.iter().flatten().cloned().collect();
         assert_eq!(all.len(), 5);
         for batch in &batches {
             let main_cnt = batch
                 .iter()
-                .filter(|m| matches!(m.as_str(), "CliOne" | "CliTwo" | "UsesCliOne"))
+                .filter(|m| matches!(m.as_str(), "CliOne" | "CliTwo"))
                 .count();
             assert!(
                 main_cnt <= 1,
-                "no batch may combine multiple conflicting top-level `main` closures: {batch:?}"
+                "no batch may combine two different top-level `main` declarations: {batch:?}"
             );
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn test_partition_statement_dump_batches_keeps_importers_of_one_main_together() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_stmt_one_main_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let run = || -> Result<()> {
+            // One executable root and K test modules importing it reach a single
+            // `main`, so they share one run however large K is.
+            let mut files = vec![
+                ("Lib", "theorem t_lib : 1 = 1 := rfl\n".to_string()),
+                ("Main", "import Lib\ndef main : IO Unit := pure ()\n".to_string()),
+            ];
+            for i in 0..4 {
+                files.push((
+                    ["TestA", "TestB", "TestC", "TestD"][i],
+                    format!("import Main\ntheorem t_{i} : {i} = {i} := rfl\n"),
+                ));
+            }
+            let mut modules = BTreeMap::new();
+            let mut paths = BTreeMap::new();
+            for (m, text) in &files {
+                let path = dir.join(format!("{m}.lean"));
+                fs::write(&path, text)?;
+                modules.insert(m.to_string(), ());
+                paths.insert(m.to_string(), path);
+            }
+            let batches = partition_statement_dump_batches(&modules, &paths);
+            assert_eq!(batches.len(), 1, "one `main` must not split its importers: {batches:?}");
+            assert_eq!(batches[0].len(), files.len());
+
+            // Control: two different executables still split, each importer stays
+            // with the `main` it reaches, and a module reaching both runs alone.
+            let mut modules = BTreeMap::new();
+            let mut paths = BTreeMap::new();
+            for (m, text) in [
+                ("CliOne", "def main : IO Unit := pure ()\n"),
+                ("CliTwo", "@[main] def run : IO Unit := pure ()\n"),
+                ("UsesOne", "import CliOne\ntheorem u_1 : 1 = 1 := rfl\n"),
+                ("UsesTwo", "import CliTwo\ntheorem u_2 : 2 = 2 := rfl\n"),
+                ("UsesBoth", "import UsesOne\nimport CliTwo\ntheorem u_3 : 3 = 3 := rfl\n"),
+                ("Plain", "theorem p : 4 = 4 := rfl\n"),
+            ] {
+                let path = dir.join(format!("{m}.lean"));
+                fs::write(&path, text)?;
+                modules.insert(m.to_string(), ());
+                paths.insert(m.to_string(), path);
+            }
+            let batches = partition_statement_dump_batches(&modules, &paths);
+            let names = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            assert_eq!(
+                batches,
+                vec![
+                    names(&["Plain", "CliOne", "UsesOne"]),
+                    names(&["CliTwo", "UsesTwo"]),
+                    names(&["UsesBoth"]),
+                ],
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 
     #[test]
