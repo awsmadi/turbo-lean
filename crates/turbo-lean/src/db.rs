@@ -9213,14 +9213,28 @@ mod tests {
         format!("{}:test_reason:{tail}", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX)
     }
 
+    /// Removes the publication-guard file so a test can see whether the CALL under test
+    /// takes the guard: taking it recreates the file. A fresh store already has the file,
+    /// because its cold open takes the guard once (the orphan-sidecar purge), so the file's
+    /// presence alone says nothing about the call. Safe here: the test's own fresh store
+    /// holds no guard by now, and the next taker simply recreates the file.
+    fn clear_publication_guard_file(store: &TurboStore) -> Result<PathBuf> {
+        let guard_lock = store.root.join("locks").join("gc_publish.lock");
+        match fs::remove_file(&guard_lock) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        assert!(!guard_lock.exists(), "precondition: the guard file is gone before the call under test");
+        Ok(guard_lock)
+    }
+
     /// The prestage writer skips every marked item, so an all-marked batch is a no-op —
-    /// and a no-op takes no publication guard: on a fresh store `locks/gc_publish.lock`
-    /// must not appear. The clean control takes the guard and stages its blob.
+    /// and a no-op takes no publication guard, so the cleared guard file stays absent.
+    /// The clean control takes the guard (the file comes back) and stages its blob.
     #[test]
     fn all_marked_prestage_takes_no_publication_guard() -> Result<()> {
         let (dir, store) = tmp_store("prestage_all_marked")?;
-        let guard_lock = store.root.join("locks").join("gc_publish.lock");
-        assert!(!guard_lock.exists(), "precondition: a fresh store has no publication-guard file");
+        let guard_lock = clear_publication_guard_file(&store)?;
         let marked_receipt = b"marked-prestage-receipt".to_vec();
         let marked_blob = store.blob_path(&blake3::hash(&marked_receipt).to_hex().to_string());
         let marked_item = (degrade_marked_key("prestage"), "d".to_string(), marked_receipt, 1i64);
@@ -9240,13 +9254,13 @@ mod tests {
     }
 
     /// The batch entrance filters marked keys IN PLACE and answers before the
-    /// publication guard: an all-marked begin stages nothing and creates no guard file
-    /// on a fresh store; a mixed batch stages exactly its clean member.
+    /// publication guard: an all-marked begin stages nothing and leaves the cleared guard
+    /// file absent; a mixed batch takes the guard (the file comes back) and stages exactly
+    /// its clean member.
     #[test]
     fn batch_entrance_filters_marked_keys_before_the_guard() -> Result<()> {
         let (dir, store) = tmp_store("entrance_marked")?;
-        let guard_lock = store.root.join("locks").join("gc_publish.lock");
-        assert!(!guard_lock.exists(), "precondition: a fresh store has no publication-guard file");
+        let guard_lock = clear_publication_guard_file(&store)?;
         let marked = degrade_marked_key("entrance");
         let item = |key: &str, receipt: &[u8]| (key.to_string(), "same".to_string(), receipt.to_vec(), 1i64);
         let begin = store.begin_inflight_publish_theorem_shards(
@@ -9257,12 +9271,14 @@ mod tests {
         assert_eq!(begin, InflightBegin::NothingStaged, "an all-marked begin stages nothing");
         assert!(!guard_lock.exists(), "an all-marked begin must answer before the publication guard");
         store.commit_inflight_publish()?;
+        assert!(!guard_lock.exists(), "an empty commit takes no guard, so the control below is the mixed begin's");
         let begin = store.begin_inflight_publish_theorem_shards(
             "tc",
             "trusted",
             &[item(&marked, b"marked-receipt"), item("clean_entrance_key", b"clean-receipt")],
         )?;
         assert_eq!(begin, InflightBegin::Staged, "control: a mixed batch stages its clean member");
+        assert!(guard_lock.exists(), "control: a mixed begin takes the guard");
         store.commit_inflight_publish()?;
         assert!(store.has_theorem_shard("clean_entrance_key") && !store.has_theorem_shard(&marked));
         let rows: i64 = store.conn.query_row("SELECT count(*) FROM actions", [], |r| r.get(0))?;
@@ -9541,15 +9557,14 @@ mod tests {
         Ok(())
     }
 
-    /// A marked worktree publish answers before the publication guard: on a FRESH store
-    /// it answers `None` and no `locks/gc_publish.lock` appears, though its one output
-    /// was never stored. The clean control with the same absent output takes the guard
+    /// A marked worktree publish answers before the publication guard: it answers `None`
+    /// and leaves the cleared guard file absent, though its one output was never stored.
+    /// The clean control with the same absent output takes the guard (the file comes back)
     /// and dies at the blob probe.
     #[test]
     fn marked_worktree_publish_takes_no_publication_guard() -> Result<()> {
         let (dir, mut store) = tmp_store("wt_marked_guard")?;
-        let guard_lock = store.root.join("locks").join("gc_publish.lock");
-        assert!(!guard_lock.exists(), "precondition: a fresh store has no publication-guard file");
+        let guard_lock = clear_publication_guard_file(&store)?;
         let absent = BlobEntry {
             blob_hash: blake3::hash(b"never-stored-worktree-bytes").to_hex().to_string(),
             kind: "file".into(),
