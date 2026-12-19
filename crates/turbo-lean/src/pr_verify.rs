@@ -7102,6 +7102,9 @@ fn seed_base_statement_dependencies(
         let local_cand = head_project.join(rel);
         // A manifest subDir names a Lake package, not the root of its Git tree.
         // Clone the entire pin, including sibling inputs used by native recipes.
+        // With a subDir the whole tree is held to the snapshot rules, so an
+        // absolute, escaping or dangling symlink anywhere in the repository, or
+        // a submodule outside the package, still fails the seed.
         let clone_pin = |source: &Path| -> Result<()> {
             let out = crate::trusted_tools::git_with(base_project, &[source])?
                 .env("GIT_ALLOW_PROTOCOL", "file")
