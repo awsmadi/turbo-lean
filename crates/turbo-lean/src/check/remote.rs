@@ -69,9 +69,11 @@ pub(super) fn emit_remote_decl_result(
     // Every remote-decl caller routes through here, so the persistence field rides every
     // such summary from one site. The caller passes the outcome its gate computed, typed, so
     // a false that is not a degrade cannot read as one; the reason rides only the skipped
-    // state. A remote cache hit still reads stored: the caller's local mirror publish runs
-    // on both remote statuses.
+    // state. A remote cache hit can still read stored: the caller's local mirror publish
+    // runs on both remote statuses, and the caller reads its row back
+    // ([`remote_decl_receipts_outcome`]).
     let persisted = super::note_receipts_state(&mut out_json, persistence, degrade_reason, subject);
+    super::debug_assert_receipts_fields(&out_json);
     if emit_stdout {
         if json_output {
             println!("{}", serde_json::to_string_pretty(&out_json)?);
@@ -89,6 +91,43 @@ pub(super) fn emit_remote_decl_result(
         }
     }
     Ok((server_elapsed_ms, out_json))
+}
+
+/// A remote decl arm's persistence outcome, read back rather than predicted: the gate's
+/// rule ([`super::receipts_outcome`]) over the arm's ONE degrade binding, with the stored
+/// half decided by whether a repeat lookup would serve the row the arm published under
+/// `shard_key` ([`super::items_lookup_would_not_serve`], on the shard's own `decl_name()`,
+/// the name both arms write into the receipt, and the attested kernel type hash). Both
+/// remote decl arms publish the plain key only, so the read-back reads that form alone: a
+/// lookup that also reads the client-attested form can only find more, so the report may
+/// under-claim but never claims a row that is not there. Any outcome other than stored
+/// comes back as the gate computed it, with no store read.
+pub(super) fn remote_decl_receipts_outcome(
+    store: &TurboStore,
+    shard: &splitter::TheoremShard,
+    shard_key: &str,
+    kernel_type_hash: &str,
+    degraded: bool,
+    subject: &Path,
+) -> (bool, super::ReceiptsPersistence) {
+    let outcome = super::receipts_outcome(true, true, degraded);
+    if outcome != (true, super::ReceiptsPersistence::Stored) {
+        return outcome;
+    }
+    let published = pack::CheckShardBatchItem {
+        shard_key: shard_key.to_string(),
+        decl_name: shard.rooted_name(),
+        prefix_env_hash: shard.prefix_env_hash.clone(),
+        stmt_hash: shard.stmt_hash.clone(),
+        proof_hash: shard.proof_hash.clone(),
+        expected_kernel_type_hash: Some(kernel_type_hash.to_string()),
+    };
+    let lookups = [(&published, shard.decl_name())];
+    if super::items_lookup_would_not_serve(store, &lookups, false, subject) > 0 {
+        (false, super::ReceiptsPersistence::Partial)
+    } else {
+        outcome
+    }
 }
 
 type StatelessRemoteInit = (
@@ -649,6 +688,16 @@ fn try_stateless_remote_single_decl_check(
             )],
         )?;
     }
+    // The summary reports what landed, as the file arm's does: a publish the store's
+    // entrance or its upsert did not admit reads partial, never stored.
+    let persistence = remote_decl_receipts_outcome(
+        &store,
+        shard,
+        &shard_key,
+        &attested.kernel_type_hash,
+        degraded,
+        file,
+    );
 
     cache_shm_stat_split(&store, &canon_file, &active_src, &split, dep_hashes);
     crate::lake_build::recheck_dependents_if_nonlocal(&store, &canon_dir, &canon_file)?;
@@ -667,7 +716,7 @@ fn try_stateless_remote_single_decl_check(
         &shard.prefix_env_hash,
         split.shards.len(),
         dur_ms,
-        super::receipts_outcome(true, true, degraded),
+        persistence,
         super::split_degrade_reason(&split),
         file,
     )?;

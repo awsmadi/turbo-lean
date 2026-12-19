@@ -18,7 +18,7 @@ use super::diagnostics::{
 };
 use super::identity::{confirm_decl_identity_with_budget, prewarm_local_check_zygote};
 use super::make_attested_shard_receipt_bytes;
-use super::remote::emit_remote_decl_result;
+use super::remote::{emit_remote_decl_result, remote_decl_receipts_outcome};
 
 #[cfg(test)]
 mod regression_tests {
@@ -5043,6 +5043,16 @@ pub(super) fn check_single_decl(
                     )],
                 )?;
             }
+            // The summary reports what landed, read back from the store, not the publish
+            // call's success.
+            let persistence = remote_decl_receipts_outcome(
+                store,
+                shard,
+                &shard_key,
+                &attested.kernel_type_hash,
+                degraded,
+                file,
+            );
 
             let (_, out_json) = emit_remote_decl_result(
                 json_output,
@@ -5058,7 +5068,7 @@ pub(super) fn check_single_decl(
                 &shard.prefix_env_hash,
                 split.shards.len(),
                 dur_ms,
-                super::receipts_outcome(true, true, degraded),
+                persistence,
                 super::split_degrade_reason(split),
                 file,
             )?;

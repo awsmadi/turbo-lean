@@ -191,6 +191,109 @@ fn remote_decl_result_reports_the_typed_outcome() -> Result<()> {
     Ok(())
 }
 
+/// A remote decl arm reports what its publish left in the store, read back, never the
+/// gate's prediction: stored only when the plain key holds a row whose receipt names the
+/// shard's `decl_name()` and the attested kernel type hash. A key with no row, a row that
+/// records another type hash, a row only under the client-attested form (the arms write
+/// the plain key alone) and a marked key the store refused all read partial, the last one
+/// even when the caller's binding missed the marker. A degrade decides first, with a row
+/// present. No toolchain is involved.
+#[test]
+fn remote_decl_read_back_reports_what_landed() -> Result<()> {
+    use super::remote::remote_decl_receipts_outcome;
+    use ReceiptsPersistence::{Partial, SkippedDegraded, Stored};
+    // The session root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_remote_decl_read_back_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let split = split_lean_source(
+        "namespace RB\ntheorem landed : True := True.intro\nend RB\n",
+        &[],
+    );
+    let shard = split
+        .shards
+        .iter()
+        .find(|s| s.decl_name() == "RB.landed")
+        .expect("fixture: the split names its shard by namespace");
+    let kth = "5".repeat(64);
+    let other_kth = "6".repeat(64);
+    let tc = "leanprover/lean4:v4.36.0";
+    let subject = dir.join("ReadBack.lean");
+    // The publish both arms make: the plain key, a receipt naming the shard's decl.
+    let publish = |store: &mut TurboStore, key: &str| -> Result<()> {
+        let receipt = make_attested_shard_receipt_bytes(
+            shard.decl_name(),
+            &shard.prefix_env_hash,
+            &shard.stmt_hash,
+            &shard.proof_hash,
+            db::now_unix(),
+            Some(&kth),
+        )?;
+        store.batch_publish_theorem_shards(
+            tc,
+            "trusted",
+            &[(key.to_string(), shard.decl_name().to_string(), receipt, 1)],
+        )
+    };
+    let outcome = |store: &TurboStore, key: &str, kth: &str, degraded: bool| {
+        remote_decl_receipts_outcome(store, shard, key, kth, degraded, &subject)
+    };
+    assert_eq!(
+        outcome(&store, "unpublished-key", &kth, false),
+        (false, Partial),
+        "a key with no row is not a stored receipt"
+    );
+    publish(&mut store, "landed-key")?;
+    assert_eq!(
+        outcome(&store, "landed-key", &kth, false),
+        (true, Stored),
+        "control: the row the publish left reads back as stored"
+    );
+    assert_eq!(
+        outcome(&store, "landed-key", &other_kth, false),
+        (false, Partial),
+        "a row whose receipt records another type hash is one the lookup re-verifies"
+    );
+    assert_eq!(
+        outcome(&store, "landed-key", &kth, true),
+        (false, SkippedDegraded),
+        "a degrade decides before the read-back"
+    );
+    publish(&mut store, &pack::client_attested_receipt_key("attested-only-key"))?;
+    assert!(
+        store.has_theorem_shard(&pack::client_attested_receipt_key("attested-only-key")),
+        "fixture: the attested-form row landed"
+    );
+    assert_eq!(
+        outcome(&store, "attested-only-key", &kth, false),
+        (false, Partial),
+        "the arms write the plain key, so only that form counts"
+    );
+    let marked_key =
+        marked_test_key(crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str());
+    publish(&mut store, &marked_key)?;
+    assert!(
+        !store.has_theorem_shard(&marked_key),
+        "fixture: the entrance refused the marked key"
+    );
+    assert_eq!(
+        outcome(&store, &marked_key, &kth, false),
+        (false, Partial),
+        "a binding that missed the marker still reads what landed, which is nothing"
+    );
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// A row an older binary wrote carries only the degraded flag and no recorded reason; the
 /// summary still names the cause, off the shards' marked keys (the store-enforced carrier).
 /// A split this binary builds records its reason, and the field and the keys agree.
