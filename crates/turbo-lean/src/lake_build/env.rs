@@ -1101,14 +1101,22 @@ fn check_cache_form(map: &HashMap<String, String>) -> Result<()> {
 }
 
 /// A map proven to be in the cache form, the only thing `put_lake_env` accepts: the one
-/// real constructor runs `check_cache_form` and is private, so no caller can persist a
-/// served or hand-built map (the write side of `CachedLakeEnvRow`'s contract).
+/// real constructor is private to this module, whose two persisting tiers call it only on
+/// a map `check_cache_form` has just passed, so no caller can persist a served or
+/// hand-built map (the write side of `CachedLakeEnvRow`'s contract).
 pub(crate) struct CacheFormLakeEnv(HashMap<String, String>);
 
 impl CacheFormLakeEnv {
-    fn checked(map: &HashMap<String, String>) -> Result<Self> {
-        check_cache_form(map)?;
-        Ok(Self(map.clone()))
+    /// Wraps a copy of `map`, which the calling tier has just run through
+    /// `check_cache_form`: the shm tier through `validated_lake_env`, the spawn tier
+    /// directly. The check is a pure function of the map, so running it again here could
+    /// never fail; debug builds still re-check, to catch a caller that skipped it.
+    fn already_checked(map: &HashMap<String, String>) -> Self {
+        debug_assert!(
+            check_cache_form(map).is_ok(),
+            "CacheFormLakeEnv minted from a map that skipped check_cache_form"
+        );
+        Self(map.clone())
     }
     /// Test-only: wrap an arbitrary map, for planting deliberately bad rows.
     #[cfg(test)]
@@ -1190,10 +1198,11 @@ fn resolve_env_tiers(
             if !env_map.is_empty() {
                 // Validated before the SQLite copy, so a bad shm file never becomes a row.
                 // The nofollow staging read never follows a symlink planted at the shm name.
-                // The copy is inherent here: it persists while the map serves.
-                let promoted = validated_lake_env(env_map).and_then(|venv| {
-                    let cache_copy = CacheFormLakeEnv::checked(&venv.map)?;
-                    Ok((venv, cache_copy))
+                // The copy is inherent here: it persists while the map serves. The cache-form
+                // check ran once, inside `validated_lake_env`.
+                let promoted = validated_lake_env(env_map).map(|venv| {
+                    let cache_copy = CacheFormLakeEnv::already_checked(&venv.map);
+                    (venv, cache_copy)
                 });
                 match promoted {
                     Ok((mut venv, cache_copy)) => {
@@ -1223,9 +1232,9 @@ fn resolve_env_tiers(
     let spawned = spawn_lake_env_with_pairs(canon_dir)?;
     check_cache_form(&spawned.map)?;
     // Served but never persisted when uncacheable (`SpawnedLakeEnv::cacheable`), so only a
-    // cacheable spawn pays for the copy it persists.
+    // cacheable spawn pays for the copy it persists. The check above is this tier's one.
     if spawned.cacheable {
-        let cache_copy = CacheFormLakeEnv::checked(&spawned.map)?;
+        let cache_copy = CacheFormLakeEnv::already_checked(&spawned.map);
         if let Ok(bytes) = serde_json::to_vec(cache_copy.as_map()) {
             let _ = crate::shm_cache::atomic_write_shm(&shm_env_path, &bytes);
         }
