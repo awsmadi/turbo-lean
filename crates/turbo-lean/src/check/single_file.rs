@@ -932,14 +932,20 @@ pub(super) fn check_single_file(
     );
     let remote_shape =
         hygiene_strictly_clean && split.eligible_for_sharding && !uncached_shards.is_empty();
-    if remote_shape && wire_degraded && remote_http.is_some() {
-        super::note_remote_declined_for_degrade(file, super::split_degrade_reason(split));
-    }
+    // The shared entrance: a degrade declines first, then a kernel a remote verify cannot
+    // stand for (`remote_serves_kernel`; this arm's keys carry the run's kernel digest), each
+    // with its stderr line, and only then is a request possible.
+    let remote_url = if remote_shape {
+        super::remote_entrance(remote_http, wire_degraded, kernel_prov)
+            .announce(file, super::split_degrade_reason(split))
+    } else {
+        None
+    };
     // The request's search path, from the one shared derivation. Its sentinel answer
     // (None) means no request is sent: the file verifies on the local arms below, and one
     // stderr line says the configured remote was skipped.
-    let remote_lean = match remote_http {
-        Some(_) if remote_shape && !wire_degraded => {
+    let remote_lean = match remote_url {
+        Some(_) => {
             let lean = super::remote_request_lean_path(store, canon_dir, db_warm_on_open)?;
             if lean.is_none() {
                 super::note_remote_declined_for_search_path(file);
@@ -949,7 +955,7 @@ pub(super) fn check_single_file(
         _ => None,
     };
     if remote_shape && !wire_degraded {
-        if let (Some(remote_url), Some((env_cache_hit, lean_path_str))) = (remote_http, remote_lean)
+        if let (Some(remote_url), Some((env_cache_hit, lean_path_str))) = (remote_url, remote_lean)
         {
             let elab_started = Instant::now();
             if src.is_empty() {
@@ -1675,9 +1681,10 @@ pub(super) fn check_single_file(
             }
         }
         // This arm verified locally: a run that sent its request returned from the remote
-        // arm above, so none reaches here. A configured remote that was declined (a degrade
-        // or an unresolved search path) or never applied is a local run, and the next run
-        // of the same file declines the same way, so the local daemon is warmed for it.
+        // arm above, so none reaches here. A configured remote that was declined (a degrade,
+        // a kernel it does not serve, or an unresolved search path) or never applied is a
+        // local run, and the next run of the same file declines the same way, so the local
+        // daemon is warmed for it.
         if !fast_verified_batch && !crate::zygote::daemon_disabled() {
             let ev = if env_vars.is_empty() {
                 resolve_lake_env(store, canon_dir)

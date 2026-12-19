@@ -213,28 +213,34 @@ pub(super) fn zero_miss_line(
 /// Whether the directory's cross-file batch goes to the configured remote. Marked keys
 /// never go on the wire, and neither does the search-path resolver's failure answer (the
 /// sentinel), which the server would refuse after a round trip: both keep the batch local,
-/// as the file and `--decl` arms do, and each names its decline on stderr. A degrade
-/// decides first, as it does at the file arm's entrance.
+/// as the file and `--decl` arms do, and each names its decline on stderr. The batch's
+/// keys carry the run's kernel digest, so a kernel a remote verify cannot stand for keeps it
+/// local too. The degrade and kernel checks are the shared entrance the file and `--decl`
+/// arms use (`remote_entrance`), in its order; the search path decides last.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum DirectoryRemote<'a> {
     NotConfigured,
     Send(&'a str),
     DeclinedForDegrade,
+    DeclinedForKernel(crate::kernel::ResolvedKernelEngine),
     DeclinedForSearchPath,
 }
 
 pub(super) fn directory_remote<'a>(
     remote_http: Option<&'a str>,
     any_degraded_key: bool,
+    kernel_prov: &crate::kernel::KernelProvenance,
     remote_lean_path: &str,
 ) -> DirectoryRemote<'a> {
-    match remote_http {
-        None => DirectoryRemote::NotConfigured,
-        Some(_) if any_degraded_key => DirectoryRemote::DeclinedForDegrade,
-        Some(_) if remote_lean_path == crate::module_builder::INVALID_LEAN_PATH_SENTINEL => {
+    use super::RemoteEntrance as E;
+    match super::remote_entrance(remote_http, any_degraded_key, kernel_prov) {
+        E::NotConfigured => DirectoryRemote::NotConfigured,
+        E::DeclinedForDegrade => DirectoryRemote::DeclinedForDegrade,
+        E::DeclinedForKernel(engine) => DirectoryRemote::DeclinedForKernel(engine),
+        E::Send(_) if remote_lean_path == crate::module_builder::INVALID_LEAN_PATH_SENTINEL => {
             DirectoryRemote::DeclinedForSearchPath
         }
-        Some(url) => DirectoryRemote::Send(url),
+        E::Send(url) => DirectoryRemote::Send(url),
     }
 }
 
@@ -736,10 +742,13 @@ pub(super) fn check_directory(
             .map(|(i, (m, s, _))| (m.as_str(), *s, shard_ref_vecs[i].as_slice()))
             .collect();
         let cross_src = splitter::build_cross_file_coalesced_shard(&cross_inputs);
-        let remote = directory_remote(remote_http, any_degraded_key, &lean_path_str);
+        let remote = directory_remote(remote_http, any_degraded_key, kernel_prov, &lean_path_str);
         match remote {
             DirectoryRemote::DeclinedForDegrade => {
                 super::note_remote_declined_for_degrade(file, dir_degrade_reason)
+            }
+            DirectoryRemote::DeclinedForKernel(engine) => {
+                super::note_remote_declined_for_kernel(file, engine)
             }
             DirectoryRemote::DeclinedForSearchPath => {
                 super::note_remote_declined_for_search_path(file)

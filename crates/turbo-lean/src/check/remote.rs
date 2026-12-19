@@ -252,16 +252,6 @@ fn stateless_imports_replayed_in_store(
     true
 }
 
-/// Whether the stateless remote arm may answer for this kernel configuration: only when it
-/// carries no shard cache digest, which is the standard kernel. The arm's request names no
-/// engine, so the remote verifies under its own configuration, and the arm builds and
-/// publishes keys with no digest. Under any other kernel the requested engine would never
-/// run here, and the rows would land under keys the full check under that kernel never
-/// reads, so the arm declines and the full check runs instead.
-pub(super) fn stateless_remote_serves(kernel_prov: &crate::kernel::KernelProvenance) -> bool {
-    kernel_prov.shard_cache_digest().is_none()
-}
-
 pub fn try_stateless_remote_check(
     cache_root: &Path,
     json_output: bool,
@@ -276,7 +266,11 @@ pub fn try_stateless_remote_check(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &detect_toolchain(&inferred_canon_dir),
     )?;
-    if !stateless_remote_serves(&kernel_prov) {
+    // The shared kernel rule every remote arm reads (`remote_serves_kernel`). This arm also
+    // builds its keys with no digest at all, so under another kernel its rows would land
+    // under keys the full check under that kernel never reads; it declines silently and
+    // the full check runs, whose own entrance names the decline.
+    if !super::remote_serves_kernel(&kernel_prov) {
         return Ok(false);
     }
     if let Some(target_decl) = decl {

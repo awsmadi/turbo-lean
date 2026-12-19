@@ -4550,13 +4550,14 @@ pub(super) fn check_single_decl(
         // gate, its publish gate and its summary read it.
         let remote_degraded =
             super::split_keys_degraded(split.deps_degraded, [shard_key.as_str()]);
-        if remote_degraded && remote_http.is_some() {
-            super::note_remote_declined_for_degrade(file, super::split_degrade_reason(split));
-        }
+        // The shared entrance: the degrade declines first, then a kernel a remote verify
+        // cannot stand for (`remote_serves_kernel`; this key carries the run's kernel
+        // digest), each with its stderr line.
         // A warm local hit answers before any remote work: the probe needs no search path,
         // so the resolve below, and the store read inside it, runs only when a request
         // will be sent.
-        let remote_url = remote_http.filter(|_| !remote_degraded);
+        let remote_url = super::remote_entrance(remote_http, remote_degraded, kernel_prov)
+            .announce(file, super::split_degrade_reason(split));
         if remote_url.is_some() {
             let remote_local_hit = db_warm_on_open
                 && (store.has_attested_decl_receipt(

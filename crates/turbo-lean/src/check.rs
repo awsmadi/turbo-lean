@@ -1093,7 +1093,11 @@ pub(crate) fn run_check_command_inner(
                                 // Standard Lean kernel already built and verified the emitted
                                 // `.olean`. Publish deferred shards ONLY under their `Standard`
                                 // keys (`digest = None`), never under the declined `con-leche`
-                                // key (kills M7).
+                                // key (kills M7). No other row exists under that key to undo:
+                                // the deferral holds every local mint, and a remote verify,
+                                // whose helper publishes on its reply, is declined at every
+                                // remote arm's entrance under this kernel
+                                // (`remote_serves_kernel`).
                                 kernel_prov = downgraded;
                                 kernel_prov.insert_json_fields(&mut out_json);
                                 publish_deferred(
@@ -1590,6 +1594,77 @@ fn note_receipts_outcome(
         degrade_reason,
         subject,
     )
+}
+
+/// Whether a remote verify may stand for this run's kernel: only the standard kernel. A
+/// remote request names no kernel, so the remote verifies under its own configuration,
+/// while every arm keys its receipts with the run's kernel digest
+/// (`KernelProvenance::shard_cache_digest`), and the offload helper publishes its local
+/// rows under those keys on the reply, before any engine verdict. Under another kernel a
+/// remote verify would therefore seed rows for a kernel that never ran, which no fallback
+/// verdict can take back, so every remote arm declines at its entrance and the run
+/// verifies locally, as with no remote configured. The match names every engine, so an
+/// engine added later fails to compile here until it says whether a remote serves it.
+fn remote_serves_kernel(kernel_prov: &crate::kernel::KernelProvenance) -> bool {
+    use crate::kernel::ResolvedKernelEngine as E;
+    match kernel_prov.kernel_engine {
+        E::Standard => true,
+        E::ConLeche | E::Both | E::Alien | E::BothAlien => false,
+    }
+}
+
+/// What a remote-configured arm does with its request, decided once at its entrance from
+/// the arm's one degrade binding and the run's kernel. A degrade decides first, then the
+/// kernel; the directory arm adds its search-path check on top.
+#[derive(Debug, PartialEq, Eq)]
+enum RemoteEntrance<'a> {
+    NotConfigured,
+    Send(&'a str),
+    DeclinedForDegrade,
+    DeclinedForKernel(crate::kernel::ResolvedKernelEngine),
+}
+
+fn remote_entrance<'a>(
+    remote_http: Option<&'a str>,
+    degraded: bool,
+    kernel_prov: &crate::kernel::KernelProvenance,
+) -> RemoteEntrance<'a> {
+    match remote_http {
+        None => RemoteEntrance::NotConfigured,
+        Some(_) if degraded => RemoteEntrance::DeclinedForDegrade,
+        Some(_) if !remote_serves_kernel(kernel_prov) => {
+            RemoteEntrance::DeclinedForKernel(kernel_prov.kernel_engine)
+        }
+        Some(url) => RemoteEntrance::Send(url),
+    }
+}
+
+impl<'a> RemoteEntrance<'a> {
+    /// Print the decline line, if any, and give the remote to send to, if any.
+    fn announce(self, subject: &Path, degrade_reason: Option<&str>) -> Option<&'a str> {
+        match self {
+            RemoteEntrance::NotConfigured => None,
+            RemoteEntrance::Send(url) => Some(url),
+            RemoteEntrance::DeclinedForDegrade => {
+                note_remote_declined_for_degrade(subject, degrade_reason);
+                None
+            }
+            RemoteEntrance::DeclinedForKernel(engine) => {
+                note_remote_declined_for_kernel(subject, engine);
+                None
+            }
+        }
+    }
+}
+
+/// The one stderr line a remote-configured arm prints when the run's kernel is one a
+/// remote verify cannot stand for ([`remote_serves_kernel`]).
+fn note_remote_declined_for_kernel(subject: &Path, engine: crate::kernel::ResolvedKernelEngine) {
+    eprintln!(
+        "[turbo-lean] warning: remote check declined for `{}`: a remote request names no kernel, so it cannot verify for this run's `{}` kernel; it verifies locally",
+        subject.display(),
+        engine
+    );
 }
 
 /// The one stderr line a remote-configured arm prints when a degraded split keeps it
