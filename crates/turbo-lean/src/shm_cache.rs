@@ -706,8 +706,15 @@ pub fn parse_relaxed_bool(s: &str) -> Option<bool> {
 /// it, and each element is read as TOML reads a single-line string, or as a bare word
 /// (`relaxed_toml_array_element`). An element it cannot read that way (a multi-line
 /// string, a quote left open, text after a closing quote, a nested array or table) is
-/// dropped, so no entry is ever cut out of a string.
-pub fn parse_relaxed_toml_string_array(s: &str) -> Vec<String> {
+/// dropped, so no entry is ever cut out of a string, and so is a bare word TOML reads as a
+/// value of another type (`true`, `1`, `2.5`, a date), as the parse path drops any value
+/// that is not a string (`parsed_toml_string_list`).
+///
+/// Only the walker's raw text of a list may be fed to it, never the text `toml_value`
+/// serves: a served string is unescaped, so a value `a", "b` would read here as two
+/// entries. Lists are read with `toml_string_array`, and this reader stays private to
+/// the module so that no other caller can mix the two.
+fn parse_relaxed_toml_string_array(s: &str) -> Vec<String> {
     let t = s.trim();
     if let Ok(v) = serde_json::from_str::<Vec<String>>(t) {
         return v;
@@ -758,8 +765,9 @@ fn split_relaxed_toml_array(inner: &str) -> Vec<&str> {
 /// One element of a relaxed array, read as TOML reads a single-line string: a basic string
 /// (`"..."`, escapes decoded) or a literal string (`'...'`) whose closing quote ends the
 /// element. Text with no quote, bracket or brace in it is read as a bare word, the relaxed
-/// spelling some configs use. `None` for anything else, a multi-line string among them:
-/// the walker joins its lines, so its text is not the string TOML reads.
+/// spelling some configs use, unless TOML reads it as a value that is not a string
+/// (`toml_reads_as_non_string`). `None` for anything else, a multi-line string among
+/// them: the walker joins its lines, so its text is not the string TOML reads.
 fn relaxed_toml_array_element(piece: &str) -> Option<String> {
     let e = piece.trim();
     if e.starts_with("\"\"\"") || e.starts_with("'''") {
@@ -774,7 +782,17 @@ fn relaxed_toml_array_element(piece: &str) -> Option<String> {
         return (end + 1 == body.len() && !content.chars().any(is_toml_control_char))
             .then(|| content.to_string());
     }
-    (!e.contains(|c| matches!(c, '"' | '\'' | '[' | ']' | '{' | '}'))).then(|| e.to_string())
+    let bare = !e.contains(|c| matches!(c, '"' | '\'' | '[' | ']' | '{' | '}'));
+    (bare && !toml_reads_as_non_string(e)).then(|| e.to_string())
+}
+
+/// Whether TOML reads `text` as one value that is not a string: a boolean, a number, a
+/// date or time, an array or a table. The full parser decides, so this holds exactly for
+/// what the parse path would hand the list reader as a non-string value.
+fn toml_reads_as_non_string(text: &str) -> bool {
+    format!("v = {text}")
+        .parse::<toml::Table>()
+        .is_ok_and(|t| t.len() == 1 && t.get("v").is_some_and(|v| !v.is_str()))
 }
 
 /// A single-line TOML basic string's text, given what follows its opening quote: escapes
@@ -1087,17 +1105,71 @@ where
     unclosed
 }
 
-/// Upsert `[section_name]` in a TOML document with `kv_lines`, preserving all unrelated
-/// sections and comments. A section starts where the line walker reads a header
-/// (`walk_toml_entries`, which reads `[ name ]` as `[name]`), so a header-shaped line inside
-/// a multi-line string or array is content and stays with it. In the replaced section, the
-/// lines of a join the walker could not close are kept as written: the readers ignore them
-/// either way (the doctor names them), and the upsert deletes no text it cannot read.
+/// Upsert `[section_name]` in a TOML document with `kv_lines` (each value written as TOML
+/// text), preserving all unrelated sections and comments (`upsert_toml_section_lines`).
+///
+/// A file the full parser accepts must still parse afterwards and read back every value
+/// written; when it would not, nothing is written and the reason comes back as `Err`. That
+/// happens where the table is set without a plain `[section_name]` header (an inline
+/// table, dotted keys, a quoted header): the line walker sees no header to replace, so a
+/// new one would define the table twice. The upsert refuses there rather than rewriting
+/// the user's spelling: the rewrite would have to delete lines that can sit anywhere in
+/// the root table, and a refusal deletes nothing. A file the parser rejects is read by
+/// the line walker (`toml_value`), which reads the section written here, so its upsert is
+/// not checked; its callers warn that the file does not parse (`toml_parse_failure`).
 pub fn upsert_toml_section(
     existing: &str,
     section_name: &str,
     kv_lines: &[(&str, String)],
-) -> String {
+) -> Result<String, String> {
+    let (out, had_header) = upsert_toml_section_lines(existing, section_name, kv_lines);
+    let Ok(before) = existing.parse::<toml::Table>() else {
+        return Ok(out);
+    };
+    let after = match out.parse::<toml::Table>() {
+        Ok(after) => after,
+        Err(error) => {
+            let why = toml_error_message(&error);
+            return Err(if before.contains_key(section_name) && !had_header {
+                format!(
+                    "`{section_name}` is set without a plain `[{section_name}]` header (an \
+                     inline table, dotted keys, a quoted header or only \
+                     `[{section_name}.<name>]` tables), and adding that header would make the \
+                     file stop parsing as TOML ({why}); move those settings under a \
+                     `[{section_name}]` header, or remove them, and run it again"
+                )
+            } else {
+                format!("the updated file would not parse as TOML ({why})")
+            });
+        }
+    };
+    for (key, value) in kv_lines {
+        let written = format!("v = {value}")
+            .parse::<toml::Table>()
+            .ok()
+            .and_then(|mut t| t.remove("v"));
+        if written.is_none() || parsed_toml_entry(&after, section_name, key) != written.as_ref() {
+            return Err(format!(
+                "the updated file would not read back `[{section_name}] {key} = {value}`"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The line rewrite behind `upsert_toml_section`, and whether the line walker read a
+/// `[section_name]` header to replace. A section starts where the walker reads a header
+/// (`walk_toml_entries`, which reads `[ name ]` as `[name]`), so a header-shaped line inside
+/// a multi-line string or array is content and stays with it. Every TOML table header is
+/// a walker header too, so the lines dropped are the replaced section's own, and every
+/// other table is copied as written. In the replaced section, the lines of a join the
+/// walker could not close are kept as written: the readers ignore them either way (the
+/// doctor names them), and the upsert deletes no text it cannot read.
+fn upsert_toml_section_lines(
+    existing: &str,
+    section_name: &str,
+    kv_lines: &[(&str, String)],
+) -> (String, bool) {
     let header = format!("[{}]", section_name);
     // The line of every header the walker reads, and whether it is this section's.
     let mut headers = std::collections::BTreeMap::new();
@@ -1134,6 +1206,7 @@ pub fn upsert_toml_section(
             out.push(raw_line.to_string());
         }
     }
+    let had_header = replaced;
     if !replaced {
         if out.last().map(|s| !s.is_empty()).unwrap_or(false) {
             out.push(String::new());
@@ -1144,7 +1217,32 @@ pub fn upsert_toml_section(
     if !res.ends_with('\n') {
         res.push('\n');
     }
-    res
+    (res, had_header)
+}
+
+/// Why the full parser rejects `text`, as `line N: <the parser's message>`, or `None`
+/// when it accepts it. A rejected `turbo-lean.toml` is read line by line by the readers
+/// (`toml_value`), so every place that reports on such a file names this.
+pub(crate) fn toml_parse_failure(text: &str) -> Option<String> {
+    let error = text.parse::<toml::Table>().err()?;
+    let message = toml_error_message(&error);
+    Some(match error.span() {
+        Some(span) => {
+            let before = &text.as_bytes()[..span.start.min(text.len())];
+            let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+            format!("line {line}: {message}")
+        }
+        None => message,
+    })
+}
+
+/// The parser's message for a TOML error on one line (its own text can span several).
+fn toml_error_message(error: &toml::de::Error) -> String {
+    error
+        .message()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Resolve the user-level `turbo-lean` TOML config path (`TURBO_LEAN_USER_CONFIG`, `XDG_CONFIG_HOME`, or `~/.config/turbo-lean/config.toml`).
@@ -1274,7 +1372,16 @@ pub fn default_max_shm_bytes() -> u64 {
 /// the table counts (a `[section]` header however spaced or quoted, an inline table, dotted
 /// keys), and a key the parsed table lacks is absent, whatever the line walker would read.
 /// A file the parser rejects is read by the line walker (`walker_toml_value`). No file is
-/// read both ways.
+/// read both ways, and none is read line by line in silence: the doctor names the parse
+/// error and what line-by-line reading misses (`unknown_project_toml_warning`), and so
+/// does `turbo-lean telemetry` for the files it reads. The steps that take trust settings
+/// from a target project's file refuse a rejected one outright instead (the MCP agent step
+/// and its isolation check in `mcp.rs`, the pool's policy merge), as the cache and
+/// audit-spec configs' own parsers do, so the readers never walk it there.
+///
+/// The text served is for the scalar readers (`unquote_toml_scalar`, a number parse,
+/// `parse_relaxed_bool`). Lists are read with `toml_string_array`; this text is never fed
+/// to the relaxed list reader, where a served string's unescaped quotes would split it.
 pub(crate) fn toml_value(text: &str, section: &str, key: &str) -> Option<String> {
     match text.parse::<toml::Table>() {
         Ok(doc) => parsed_toml_entry(&doc, section, key).map(serve_toml_value),
@@ -1284,10 +1391,12 @@ pub(crate) fn toml_value(text: &str, section: &str, key: &str) -> Option<String>
 
 /// The list in `key` of the `[section]` table, read like `toml_value`: from the parsed
 /// value when the file is valid TOML (`parsed_toml_string_list`, which splits no text),
-/// else from the line walker's raw value (`parse_relaxed_toml_string_array`). An entry
-/// holding a comma is dropped: the policy channels these lists feed carry them
-/// comma-separated (the environment variables set from them, the request policy), where
-/// such an entry would split into several (`'a,sorryAx'` would allow `sorryAx`).
+/// else from the line walker's raw value (`parse_relaxed_toml_string_array`). Only strings
+/// are entries, on both paths. An entry holding a comma is dropped: the policy channels
+/// these lists feed carry them comma-separated (the environment variables set from them,
+/// the request policy), where such an entry would split into several (`'a,sorryAx'` would
+/// allow `sorryAx`). The doctor names both kinds of drop for the settings read here
+/// (`PROJECT_TOML_LIST_SETTINGS`).
 pub(crate) fn toml_string_array(text: &str, section: &str, key: &str) -> Option<Vec<String>> {
     let list = match text.parse::<toml::Table>() {
         Ok(doc) => parsed_toml_entry(&doc, section, key).map(parsed_toml_string_list),
@@ -1308,11 +1417,13 @@ fn parsed_toml_entry<'a>(
     doc.get(section)?.as_table()?.get(key)
 }
 
-/// The text `toml_value` serves for a parsed value, chosen so each reader gets the value
-/// back exactly: a string as `"<s>"` with nothing escaped, which `unquote_toml_scalar` (it
-/// strips one character from each end and decodes nothing) returns byte for byte; an array
-/// of strings as JSON, which `parse_relaxed_toml_string_array` reads first; anything else
-/// as its TOML spelling (an integer or a bool is bare canonical text).
+/// The text `toml_value` serves for a parsed value, chosen so each scalar reader gets the
+/// value back exactly: a string as `"<s>"` with nothing escaped, which
+/// `unquote_toml_scalar` (it strips one character from each end and decodes nothing)
+/// returns byte for byte; an array of strings as JSON; anything else as its TOML spelling
+/// (an integer or a bool is bare canonical text). Because a string is not escaped, this
+/// text is never input for `parse_relaxed_toml_string_array`: `a", "b` would read there as
+/// two entries. No list is read from it (`toml_string_array` reads the parsed value).
 fn serve_toml_value(value: &toml::Value) -> String {
     match value {
         toml::Value::String(s) => format!("\"{s}\""),
@@ -1324,19 +1435,49 @@ fn serve_toml_value(value: &toml::Value) -> String {
     }
 }
 
-/// The list `toml_string_array` reads from a parsed value: an array's elements (a string
-/// as itself, anything else as its TOML spelling), or a lone value as a one-entry list,
-/// empty entries dropped. No text is split, so no entry comes from inside a string.
+/// The list `toml_string_array` reads from a parsed value: an array's strings, or a lone
+/// string as a one-entry list, empty entries dropped. A value that is not a string (`true`,
+/// `1`, a nested array or table) is no entry, lone or in an array, so its TOML spelling
+/// never reaches a policy list (the doctor names it). No text is split, so no entry comes
+/// from inside a string.
 fn parsed_toml_string_list(value: &toml::Value) -> Vec<String> {
-    let entry = |v: &toml::Value| match v {
-        toml::Value::String(s) => s.clone(),
-        other => other.to_string(),
+    let entries: Vec<&str> = match value {
+        toml::Value::Array(items) => items.iter().filter_map(toml::Value::as_str).collect(),
+        other => other.as_str().into_iter().collect(),
     };
-    let entries: Vec<String> = match value {
-        toml::Value::Array(items) => items.iter().map(entry).collect(),
-        other => vec![entry(other)],
-    };
-    entries.into_iter().filter(|e| !e.is_empty()).collect()
+    entries
+        .into_iter()
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Every `(key, text)` of the `[section]` table, read like `toml_value`: from the parse when
+/// the file is valid TOML (each key once, in key order), else from the line walker in file
+/// order (a repeated key comes once per line). For a reader that takes a whole table.
+pub(crate) fn toml_section_entries(text: &str, section: &str) -> Vec<(String, String)> {
+    match text.parse::<toml::Table>() {
+        Ok(doc) => doc
+            .get(section)
+            .and_then(toml::Value::as_table)
+            .map(|table| {
+                table
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serve_toml_value(v)))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Err(_) => {
+            let header = format!("[{section}]");
+            let mut entries = Vec::new();
+            for_each_toml_entry(text, |sec, k, v| {
+                if sec == header && !k.is_empty() {
+                    entries.push((k.to_string(), v.to_string()));
+                }
+            });
+            entries
+        }
+    }
 }
 
 /// The line walker's raw value of `key` (an array may span lines) in the `[section]`
@@ -1366,6 +1507,21 @@ const TABLE_REQUIRED_PROJECT_TOML_TABLES: &str = "cache verify";
 /// audit-spec's serde parser names the exact key.
 const SELF_REPORTING_PROJECT_TOML_TABLES: &str = "audit-spec audit_spec";
 
+/// The settings read as lists (`toml_string_array`), as `table.key`: the doctor names what
+/// the list reader drops from these, and only from these, since a comma or a number in a
+/// scalar setting is read as written. A list setting is added here with its reader.
+const PROJECT_TOML_LIST_SETTINGS: &str = "axioms.allow csimp.allow ffi.allow \
+     ffi.cache_sources host_effects.trust host_effects.trust_pure_elab \
+     hygiene.negative_control_modules hygiene.test_modules implemented_by.allow \
+     project.exclude unsafe.allow";
+
+/// `(table, key)` for each of `PROJECT_TOML_LIST_SETTINGS`.
+fn project_toml_list_settings() -> impl Iterator<Item = (&'static str, &'static str)> {
+    PROJECT_TOML_LIST_SETTINGS
+        .split_whitespace()
+        .filter_map(|setting| setting.split_once('.'))
+}
+
 /// A warning about the settings of a `turbo-lean.toml` that no reader takes in, `None`
 /// when there is none. One rule decides each shape: the doctor reports it only where its
 /// report beats the reader's own.
@@ -1381,15 +1537,18 @@ const SELF_REPORTING_PROJECT_TOML_TABLES: &str = "audit-spec audit_spec";
 ///   value. A table-required name (`TABLE_REQUIRED_PROJECT_TOML_TABLES`) gets its own
 ///   clause, since its reader refuses the value too, but only when the consuming step
 ///   runs; a self-reporting name (`SELF_REPORTING_PROJECT_TOML_TABLES`) gets none;
-/// - a list entry holding a comma, which `toml_string_array` drops.
+/// - an entry a list setting (`PROJECT_TOML_LIST_SETTINGS`) drops, lone or in an array:
+///   a value that is not a string, or a string holding a comma (`toml_string_array`).
 ///
-/// A file the parser rejects is read by the line walker, and the doctor names every join
-/// the walker could not close (`unclosed_toml_warning`): the readers drop what it held,
-/// and after an unclosed string everything else, and report nothing.
+/// A file the parser rejects always draws a warning (`rejected_toml_warning`): the parse
+/// error and what line-by-line reading misses, every join the walker could not close (the
+/// readers drop what it held, and after an unclosed string everything else, and report
+/// nothing), and the entries the walker's list reader drops.
 pub(crate) fn unknown_project_toml_warning(text: &str) -> Option<String> {
-    let Ok(doc) = text.parse::<toml::Table>() else {
-        return unclosed_toml_warning(text);
-    };
+    if let Some(why) = toml_parse_failure(text) {
+        return Some(rejected_toml_warning(text, &why));
+    }
+    let doc: toml::Table = text.parse().ok()?;
     let known: Vec<&str> = KNOWN_PROJECT_TOML_TABLES.split_whitespace().collect();
     let table_required: Vec<&str> = TABLE_REQUIRED_PROJECT_TOML_TABLES
         .split_whitespace()
@@ -1398,25 +1557,12 @@ pub(crate) fn unknown_project_toml_warning(text: &str) -> Option<String> {
         .split_whitespace()
         .collect();
     let (mut tables, mut keys) = (Vec::new(), Vec::new());
-    let (mut non_table, mut refused, mut comma_entries) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut non_table, mut refused) = (Vec::new(), Vec::new());
     for (k, v) in doc.iter() {
         let name = k.as_str();
         if known.contains(&name) {
             match v {
-                toml::Value::Table(_)
-                    if table_required.contains(&name) || self_reporting.contains(&name) => {}
-                toml::Value::Table(settings) => {
-                    for (key, value) in settings {
-                        let Some(items) = value.as_array() else {
-                            continue;
-                        };
-                        for entry in items.iter().filter_map(toml::Value::as_str) {
-                            if entry.contains(',') {
-                                comma_entries.push(format!("`[{k}] {key}` entry {entry:?}"));
-                            }
-                        }
-                    }
-                }
+                toml::Value::Table(_) => {}
                 _ if table_required.contains(&name) => refused.push(k.clone()),
                 _ if self_reporting.contains(&name) => {}
                 _ => non_table.push(k.clone()),
@@ -1460,22 +1606,103 @@ pub(crate) fn unknown_project_toml_warning(text: &str) -> Option<String> {
              spelling (`{k} = 1`, a `[[{k}]]` array) rather than reading defaults past it"
         ));
     }
-    if !comma_entries.is_empty() {
-        parts.push(format!(
-            "a list entry holding a comma is dropped, since the readers pass these lists on \
-             comma-separated, where it would split into several: {}",
-            comma_entries.join(", ")
-        ));
+    let (mut comma, mut non_string) = (Vec::new(), Vec::new());
+    for (table, key) in project_toml_list_settings() {
+        let Some(value) = parsed_toml_entry(&doc, table, key) else {
+            continue;
+        };
+        let items = match value {
+            toml::Value::Array(items) => items.as_slice(),
+            lone => std::slice::from_ref(lone),
+        };
+        for item in items {
+            match item {
+                toml::Value::String(s) if s.contains(',') => {
+                    comma.push(format!("`[{table}] {key}` entry {s:?}"))
+                }
+                toml::Value::String(_) => {}
+                other => non_string.push(format!("`[{table}] {key}` entry {other}")),
+            }
+        }
     }
+    parts.extend(list_drop_clauses(&comma, &non_string));
     (!parts.is_empty()).then(|| format!("turbo-lean.toml: {}", parts.join("; ")))
 }
 
-/// The doctor's report for a file the full parser rejects: every join the line walker
-/// could not close, by line, since the readers drop what it held and report nothing.
-fn unclosed_toml_warning(text: &str) -> Option<String> {
-    let notes: Vec<String> = walk_toml_entries(text, |_, _, _, _| {})
+/// The doctor's clauses for the list entries `toml_string_array` drops.
+fn list_drop_clauses(comma: &[String], non_string: &[String]) -> Vec<String> {
+    let mut parts = Vec::new();
+    if !comma.is_empty() {
+        parts.push(format!(
+            "a list entry holding a comma is dropped, since the readers pass these lists on \
+             comma-separated, where it would split into several: {}",
+            comma.join(", ")
+        ));
+    }
+    if !non_string.is_empty() {
+        parts.push(format!(
+            "a list entry that is not a string is dropped, since the readers take only \
+             strings into these lists: {}",
+            non_string.join(", ")
+        ));
+    }
+    parts
+}
+
+/// The doctor's report for a file the full parser rejects (`why`, from
+/// `toml_parse_failure`): the parse error and what reading the file line by line misses;
+/// every join the line walker could not close, by line, since the readers drop what it
+/// held and report nothing; and the entries the walker's list reader drops from a list
+/// setting, as on the parse path.
+fn rejected_toml_warning(text: &str, why: &str) -> String {
+    let mut parts = vec![format!(
+        "the file does not parse as TOML ({why}), so the readers read every setting in it \
+         line by line, where a setting counts only as a `key = value` line under a plain \
+         `[table]` header (an inline table, a dotted key or a quoted header is not read)"
+    )];
+    parts.extend(unclosed_toml_notes(text));
+    let (mut comma, mut non_string) = (Vec::new(), Vec::new());
+    for (table, key) in project_toml_list_settings() {
+        let Some(raw) = walker_toml_value(text, table, key) else {
+            continue;
+        };
+        for entry in parse_relaxed_toml_string_array(&raw) {
+            if entry.contains(',') {
+                comma.push(format!("`[{table}] {key}` entry {entry:?}"));
+            }
+        }
+        // The pieces the relaxed reader splits the value into, as it does: a piece TOML
+        // reads as a value that is not a string is one it drops.
+        let raw = raw.trim();
+        let inner = raw
+            .strip_prefix('[')
+            .and_then(|x| x.strip_suffix(']'))
+            .unwrap_or(raw);
+        for piece in split_relaxed_toml_array(inner) {
+            let piece = piece.trim();
+            if toml_reads_as_non_string(piece) {
+                non_string.push(format!("`[{table}] {key}` entry {piece}"));
+            }
+        }
+    }
+    parts.extend(list_drop_clauses(&comma, &non_string));
+    format!("turbo-lean.toml: {}", parts.join("; "))
+}
+
+/// Every join the line walker could not close, by line. A multi-line string opened on a
+/// later line of the setting it sits in costs that whole setting, so both lines are named.
+fn unclosed_toml_notes(text: &str) -> Vec<String> {
+    walk_toml_entries(text, |_, _, _, _| {})
         .into_iter()
         .map(|join| match join.header {
+            _ if join.string && join.start != join.opened => format!(
+                "the multi-line string opened on line {} never closes, and it sits in the \
+                 setting that starts on line {}, so the line-based readers ignore every \
+                 setting from line {} on",
+                join.opened + 1,
+                join.start + 1,
+                join.start + 1
+            ),
             _ if join.string => format!(
                 "the multi-line string opened on line {} never closes, so the line-based \
                  readers ignore every setting from that line on",
@@ -1493,13 +1720,7 @@ fn unclosed_toml_warning(text: &str) -> Option<String> {
                 header + 1
             ),
         })
-        .collect();
-    (!notes.is_empty()).then(|| {
-        format!(
-            "turbo-lean.toml: {} (the file does not parse as TOML)",
-            notes.join("; ")
-        )
-    })
+        .collect()
 }
 
 pub fn is_excluded_core_constant(c: &str) -> bool {
@@ -4710,7 +4931,8 @@ mod tests {
             "[ zygote ]\nidle_ttl_secs = 3\n\n[build]\nmodule_timeout_secs = 1\n",
             "zygote",
             &[("idle_ttl_secs", "10".to_string())],
-        );
+        )
+        .expect("a spaced header is replaced in place");
         assert_eq!(
             super::toml_value(&out, "zygote", "idle_ttl_secs").as_deref(),
             Some("10"),
@@ -4737,7 +4959,8 @@ mod tests {
         let existing = "[telemetry]\nenabled = false\n[hygiene]\nnote = \"\"\"\n[telemetry]\nenabled = true\n\"\"\"\ntest_modules = [\"X\"]\n";
         let before: toml::Table = existing.parse().unwrap();
         let out =
-            super::upsert_toml_section(existing, "telemetry", &[("enabled", "true".to_string())]);
+            super::upsert_toml_section(existing, "telemetry", &[("enabled", "true".to_string())])
+                .expect("the real header is replaced");
         let after: toml::Table = out
             .parse()
             .unwrap_or_else(|e| panic!("the result stays valid TOML ({e}):\n{out}"));
@@ -4762,8 +4985,168 @@ mod tests {
     fn upsert_toml_section_keeps_lines_it_cannot_read() {
         let existing = "[telemetry]\nenabled = false\nnote = \"\"\"\nnever closed\n";
         let out =
-            super::upsert_toml_section(existing, "telemetry", &[("enabled", "true".to_string())]);
+            super::upsert_toml_section(existing, "telemetry", &[("enabled", "true".to_string())])
+                .expect("a file the parser rejects is updated the way its readers read it");
         assert_eq!(out, "[telemetry]\nenabled = true\nnote = \"\"\"\nnever closed\n");
+    }
+
+    /// The upsert never leaves a file the parser accepted in a state it rejects. Where the
+    /// table is set without a plain `[name]` header (an inline table, dotted keys, a quoted
+    /// header), the line walker finds no header to replace and a new one would define the
+    /// table twice, so the upsert refuses, saying how to fix the file, and returns nothing to
+    /// write. A file holding only a subtable takes the header, since TOML allows a table
+    /// after its subtable, and a value that is not TOML text is refused, not written.
+    #[test]
+    fn upsert_toml_section_refuses_what_would_stop_the_file_parsing() {
+        let set = &[("enabled", "true".to_string())];
+        for existing in [
+            "telemetry = { enabled = false }\n",
+            "telemetry.enabled = false\n[axioms]\nallow = [\"x\"]\n",
+            "[\"telemetry\"]\nenabled = false\n",
+        ] {
+            assert!(existing.parse::<toml::Table>().is_ok(), "{existing}");
+            let why = super::upsert_toml_section(existing, "telemetry", set)
+                .expect_err("an update the file cannot take is refused");
+            assert!(
+                why.contains("set without a plain `[telemetry]` header")
+                    && why.contains("stop parsing as TOML")
+                    && why.contains("move those settings under a `[telemetry]` header"),
+                "{existing}: {why}"
+            );
+        }
+        let sub = "[telemetry.sink]\nurl = \"x\"\n";
+        let out = super::upsert_toml_section(sub, "telemetry", set)
+            .expect("a table may be defined after its subtable");
+        let doc: toml::Table = out
+            .parse()
+            .unwrap_or_else(|e| panic!("the result stays valid TOML ({e}):\n{out}"));
+        assert_eq!(doc["telemetry"]["enabled"].as_bool(), Some(true), "{out}");
+        assert_eq!(doc["telemetry"]["sink"]["url"].as_str(), Some("x"), "{out}");
+        let why = super::upsert_toml_section(
+            "[telemetry]\n",
+            "telemetry",
+            &[("mode", "\"a".to_string())],
+        )
+        .expect_err("a value that is not TOML text is refused");
+        assert!(why.contains("would not parse as TOML"), "{why}");
+    }
+
+    /// A file the parser rejects always draws a warning, whether or not a join was left
+    /// open: it names the parser's error with its line and says the file is read line by
+    /// line, which the readers then do.
+    #[test]
+    fn a_file_the_parser_rejects_always_draws_a_warning() {
+        let text = "[zygote]\nidle_ttl_secs = 1\nbroken line\n";
+        let error = text
+            .parse::<toml::Table>()
+            .expect_err("the cell must not parse");
+        let message = error
+            .message()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let warning = super::unknown_project_toml_warning(text)
+            .expect("a rejected file is due a warning, a join left open or not");
+        let named = format!("the file does not parse as TOML (line 3: {message})");
+        assert!(
+            warning.contains(&named) && warning.contains("read every setting in it line by line"),
+            "{warning}"
+        );
+        assert_eq!(
+            super::toml_value(text, "zygote", "idle_ttl_secs").as_deref(),
+            Some("1"),
+            "the readers read the rejected file line by line"
+        );
+    }
+
+    /// A list setting takes only strings, on both paths, and drops a string holding a
+    /// comma; the doctor names every dropped entry, lone or in an array, for the list
+    /// settings only (a comma or a number in a scalar setting is read as written).
+    #[test]
+    fn list_settings_take_only_strings_and_the_doctor_names_what_is_dropped() {
+        let lone = "[ffi]\nallow = \"a,b\"\n";
+        assert_eq!(
+            super::toml_string_array(lone, "ffi", "allow"),
+            Some(Vec::new())
+        );
+        let warning = super::unknown_project_toml_warning(lone)
+            .expect("a dropped lone entry is due a warning");
+        assert!(
+            warning.contains("a list entry holding a comma is dropped")
+                && warning.contains("`[ffi] allow` entry \"a,b\""),
+            "{warning}"
+        );
+        let typed = "[axioms]\nallow = true\n[hygiene]\ntest_modules = [\"A\", 1, 2.5, true]\n";
+        assert_eq!(
+            super::toml_string_array(typed, "axioms", "allow"),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            super::toml_string_array(typed, "hygiene", "test_modules"),
+            Some(vec!["A".to_string()])
+        );
+        let warning = super::unknown_project_toml_warning(typed)
+            .expect("a dropped non-string entry is due a warning");
+        assert!(
+            warning.contains("a list entry that is not a string is dropped")
+                && warning.contains("`[axioms] allow` entry true")
+                && warning.contains("`[hygiene] test_modules` entry 1")
+                && warning.contains("`[hygiene] test_modules` entry 2.5"),
+            "{warning}"
+        );
+        let scalar = "[kernel]\nengine = \"a,b\"\n[zygote]\nidle_ttl_secs = 30\n";
+        assert!(
+            super::unknown_project_toml_warning(scalar).is_none(),
+            "a scalar setting is no list"
+        );
+        assert_eq!(
+            super::toml_value(scalar, "kernel", "engine").as_deref(),
+            Some("\"a,b\"")
+        );
+        let rejected =
+            "[axioms]\nallow = [true, sorryAx, 1, \"a,b\"]\n[ffi]\nallow = \"c,d\"\nbroken\n";
+        assert!(rejected.parse::<toml::Table>().is_err());
+        assert_eq!(
+            super::toml_string_array(rejected, "axioms", "allow"),
+            Some(vec!["sorryAx".to_string()]),
+            "the line walker takes the same entries as the parse would"
+        );
+        let warning = super::unknown_project_toml_warning(rejected)
+            .expect("a rejected file is due a warning");
+        assert!(
+            warning.contains("`[axioms] allow` entry \"a,b\"")
+                && warning.contains("`[ffi] allow` entry \"c,d\"")
+                && warning.contains("`[axioms] allow` entry true")
+                && warning.contains("`[axioms] allow` entry 1"),
+            "{warning}"
+        );
+    }
+
+    /// A multi-line string that never closes, opened on a later line of the setting it sits
+    /// in, costs that whole setting: the doctor names both lines.
+    #[test]
+    fn unclosed_string_warning_names_the_setting_it_costs() {
+        let in_array = "[hygiene]\nx = [\n\"a\",\n\"\"\"\nopen\n[zygote]\nidle_ttl_secs = 6\n";
+        let warning = super::unknown_project_toml_warning(in_array)
+            .expect("an unclosed multi-line string is due a warning");
+        assert!(
+            warning.contains(
+                "the multi-line string opened on line 4 never closes, and it sits in the setting \
+                 that starts on line 2, so the line-based readers ignore every setting from line \
+                 2 on"
+            ),
+            "{warning}"
+        );
+        let own_line = "[hygiene]\nnote = '''\nnever closed\n";
+        let warning = super::unknown_project_toml_warning(own_line)
+            .expect("an unclosed multi-line string is due a warning");
+        assert!(
+            warning.contains(
+                "the multi-line string opened on line 2 never closes, so the line-based readers \
+                 ignore every setting from that line on"
+            ),
+            "{warning}"
+        );
     }
 
     /// The reader-kind lists are hand-maintained subsets of `KNOWN_PROJECT_TOML_TABLES`,
@@ -4771,7 +5154,8 @@ mod tests {
     /// `verify` are table-required (the doctor's warning is an early duplicate of their
     /// reader's refusal), and the audit-spec pair reports its own shape. Every other known
     /// name is read from the parse in any table spelling and draws a warning only for a
-    /// non-table value, so no list of line-read names is kept.
+    /// non-table value, so no list of line-read names is kept. The list settings the doctor
+    /// checks for dropped entries are keys of known tables.
     #[test]
     fn project_toml_table_kinds_are_known_subsets() {
         let set = |names: &'static str| {
@@ -4789,6 +5173,20 @@ mod tests {
             self_reporting.into_iter().collect::<Vec<_>>(),
             ["audit-spec", "audit_spec"]
         );
+        // Every list setting is `table.key` under a known table, named once.
+        let settings: Vec<&str> = super::PROJECT_TOML_LIST_SETTINGS
+            .split_whitespace()
+            .collect();
+        let pairs: Vec<(&str, &str)> = super::project_toml_list_settings().collect();
+        assert_eq!(
+            pairs.len(),
+            settings.len(),
+            "each list setting is `table.key`"
+        );
+        assert_eq!(set(super::PROJECT_TOML_LIST_SETTINGS).len(), settings.len());
+        for (table, key) in pairs {
+            assert!(known.contains(table) && !key.is_empty(), "{table}.{key}");
+        }
     }
 
     /// A file the full parser accepts is read from the parse, so every TOML spelling of a
@@ -5041,21 +5439,21 @@ mod tests {
                 "quoted_header",
                 "zygote",
                 "idle_ttl_secs",
-                view(Some("3"), &["3"], Some(3), None),
+                view(Some("3"), &[], Some(3), None),
                 "a quoted header names its table; the walker matches only the bare spelling",
             ),
             (
                 "inline_table",
                 "zygote",
                 "idle_ttl_secs",
-                view(Some("1"), &["1"], Some(1), Some(true)),
+                view(Some("1"), &[], Some(1), Some(true)),
                 "an inline table is a table; the walker reads only `[name]` sections",
             ),
             (
                 "dotted_key",
                 "zygote",
                 "idle_ttl_secs",
-                view(Some("2"), &["2"], Some(2), None),
+                view(Some("2"), &[], Some(2), None),
                 "a dotted key sets a key of its table; the walker reads it as a root key",
             ),
             (
@@ -5090,14 +5488,14 @@ mod tests {
                 "ints",
                 "zygote",
                 "idle_ttl_secs",
-                view(Some("1000"), &["1000"], Some(1000), None),
+                view(Some("1000"), &[], Some(1000), None),
                 "`1_000` is the integer 1000",
             ),
             (
                 "ints",
                 "zygote",
                 "timeout_secs",
-                view(Some("26"), &["26"], Some(26), None),
+                view(Some("26"), &[], Some(26), None),
                 "`0x1A` is the integer 26",
             ),
         ];
