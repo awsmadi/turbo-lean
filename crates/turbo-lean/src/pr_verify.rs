@@ -700,7 +700,37 @@ impl PrClassificationAccum {
     }
 }
 
-pub(crate) fn build_cached_head_file_entry(
+/// The HEAD-tree map's one persist-skip point, shared by both map writers (the warm
+/// rebuild in `warm_git_head_tree_cache`, and the pr-verify classify write): a row whose
+/// dep list or split carries the degrade marker is left out (`split_row_degraded`), so
+/// each writer's len-equality gate skips the whole write and no map ever holds a degraded
+/// entry. Such an entry could never serve (its dep list's belt hash is unique to one
+/// call), and the stat refresh keeps entries rather than rebuilding them, so a map that
+/// held one would carry the dead entry indefinitely.
+pub(crate) fn head_tree_entry_unless_degraded(
+    base_src: &str,
+    sp: &splitter::SplitResult,
+    toolchain: &str,
+    head_stat: Option<(i64, i64, i64)>,
+    dep_hashes: Vec<String>,
+    file_lean_args: &[String],
+) -> Option<CachedHeadFileEntry> {
+    if crate::lake_build::split_row_degraded(&dep_hashes, sp.deps_degraded) {
+        return None;
+    }
+    Some(build_cached_head_file_entry(
+        base_src,
+        sp,
+        toolchain,
+        head_stat,
+        dep_hashes,
+        file_lean_args,
+    ))
+}
+
+/// Builds a HEAD-tree map entry with no degrade check. Private, so every writer outside
+/// this module goes through [`head_tree_entry_unless_degraded`].
+fn build_cached_head_file_entry(
     base_src: &str,
     sp: &splitter::SplitResult,
     toolchain: &str,
@@ -1002,6 +1032,11 @@ pub(crate) fn warm_git_head_tree_cache(
                 }
             }
         }
+        // The stat refresh never keeps a degraded entry, because none can reach it: the
+        // cache file's name hashes the build epoch (every source file of this crate), so a
+        // map written by a build of other source is never opened here, and both of this
+        // source's writers (the rebuild below and the pr-verify classify write) build their
+        // entries through `head_tree_entry_unless_degraded` and write only a full map.
         if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&cache_file) {
             if let Ok(mut head_tree_map) = serde_json::from_slice::<
                 std::collections::HashMap<String, CachedHeadFileEntry>,
@@ -1118,26 +1153,18 @@ pub(crate) fn warm_git_head_tree_cache(
                                     crate::module_builder::resolve_file_lean_args_in_package(pkg, p)
                                 })
                                 .unwrap_or_default();
-                            // The one persist-skip predicate, where both signals are in
+                            // The one persist-skip point, where both signals are in
                             // scope: a degraded row is left out, so the len-equality
                             // gate at the write site skips both writes.
-                            if crate::lake_build::split_row_degraded(
-                                &dep_hashes,
-                                sp.deps_degraded,
-                            ) {
-                                return None;
-                            }
-                            Some((
-                                rel,
-                                build_cached_head_file_entry(
-                                    bs,
-                                    &sp,
-                                    toolchain,
-                                    head_stat,
-                                    dep_hashes,
-                                    &file_lean_args,
-                                ),
-                            ))
+                            head_tree_entry_unless_degraded(
+                                bs,
+                                &sp,
+                                toolchain,
+                                head_stat,
+                                dep_hashes,
+                                &file_lean_args,
+                            )
+                            .map(|entry| (rel, entry))
                         })
                     })
                     .collect();
@@ -4025,17 +4052,18 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                         None
                     };
                     let file_lean_args = resolve_base_lean_args(&rel);
-                    rel_blob_map.insert(
-                        rel,
-                        build_cached_head_file_entry(
-                            bs,
-                            &sp,
-                            toolchain,
-                            head_stat,
-                            dep_hashes,
-                            &file_lean_args,
-                        ),
-                    );
+                    // The map's shared persist-skip point: a degraded row is left out, so
+                    // the len-equality gate below skips the write.
+                    if let Some(entry) = head_tree_entry_unless_degraded(
+                        bs,
+                        &sp,
+                        toolchain,
+                        head_stat,
+                        dep_hashes,
+                        &file_lean_args,
+                    ) {
+                        rel_blob_map.insert(rel, entry);
+                    }
                 }
             }
             if rel_blob_map.len() == lean_paths.len() {
@@ -17972,6 +18000,39 @@ allow = [
         assert!(format!("{err:#}").contains("Failed to resolve Lean options"));
         let _ = fs::remove_dir_all(dir);
         Ok(())
+    }
+
+    /// Both HEAD-tree map writers build entries through one persist-skip point, and it
+    /// leaves out a row whose dep list carries the degrade marker AND a row whose split was
+    /// marked degraded, while a healthy row builds. The writers' len-equality gates then
+    /// skip any map that would hold one, so no degraded entry ever reaches the stat
+    /// refresh.
+    #[test]
+    fn head_tree_entry_skip_leaves_out_both_degraded_shapes() {
+        let src = "theorem kept : True := by trivial\n";
+        let tc = "leanprover/lean4:v4.36.0";
+        let healthy = split_lean_source(src, &[]);
+        assert!(!healthy.deps_degraded, "fixture: no dep hash, no degrade");
+        assert!(
+            head_tree_entry_unless_degraded(src, &healthy, tc, None, Vec::new(), &[]).is_some(),
+            "control: a healthy row builds"
+        );
+        let marked = format!(
+            "{}:{}:fixture-nonce",
+            crate::lake_build::INVALID_SEARCH_DIRS_PREFIX,
+            crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS
+        );
+        assert!(
+            head_tree_entry_unless_degraded(src, &healthy, tc, None, vec![marked.clone()], &[])
+                .is_none(),
+            "a marked dep list is left out even beside an unmarked split"
+        );
+        let degraded = split_lean_source(src, std::slice::from_ref(&marked));
+        assert!(degraded.deps_degraded, "fixture: a marked dep hash degrades the split");
+        assert!(
+            head_tree_entry_unless_degraded(src, &degraded, tc, None, Vec::new(), &[]).is_none(),
+            "a degraded split is left out even beside an unmarked dep list"
+        );
     }
 
     #[test]
