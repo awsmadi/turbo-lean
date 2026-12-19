@@ -17632,6 +17632,105 @@ root = "Spoof"
         Ok(())
     }
 
+    /// A property pin, not a red-first proof of a fix: nothing is being fixed, the property
+    /// already holds, and this cell keeps it. When a change bumps a Git dependency (the base
+    /// manifest pins A, the head pins B), base seeding writes the dependency into the base
+    /// snapshot at A with its own Git objects and HEAD pinned there. So the trusted stock-lake
+    /// build of the base snapshot, which runs with Git's transports off, finds the package
+    /// already on its pinned revision, fetches nothing, and builds A's sources (the root proves
+    /// A's value by `rfl`). The planted must-fail control is the same seeded snapshot with the
+    /// dependency's `.git` removed, which models a seed that strips Git objects: Lake then has
+    /// to fetch A, and the offline build stops at the fetch.
+    #[test]
+    fn trusted_base_snapshot_lake_builds_a_bumped_git_dep_offline() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("bumped_base_git_dep_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let tc = include_str!("../../../lean/lean-toolchain");
+        let origin = dir.join("dep-origin");
+        fs::create_dir_all(&origin)?;
+        fs::write(origin.join("lean-toolchain"), tc)?;
+        fs::write(origin.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        fs::write(origin.join("Dep.lean"), "def depVal : Nat := 1\n")?;
+        git_init_and_commit(&origin, "dep_a")?;
+        let rev_a = git_head_sha_for_test(&origin)?;
+        fs::write(origin.join("Dep.lean"), "def depVal : Nat := 2\n")?;
+        git_commit_all(&origin, "dep_b")?;
+        let rev_b = git_head_sha_for_test(&origin)?;
+        let url = origin.display().to_string();
+        let write_root = |root: &Path, rev: &str, val: u32| -> Result<()> {
+            fs::create_dir_all(root.join(".lake/packages"))?;
+            fs::write(root.join("lean-toolchain"), tc)?;
+            fs::write(
+                root.join("lakefile.toml"),
+                format!(
+                    "name = \"app\"\n[[require]]\nname = \"dep\"\ngit = \"{url}\"\nrev = \"{rev}\"\n[[lean_lib]]\nname = \"App\"\n"
+                ),
+            )?;
+            let manifest = serde_json::json!({
+                "version":"1.1.0", "packagesDir":".lake/packages", "packages":[{
+                    "type":"git", "scope":"", "name":"dep", "manifestFile":"lake-manifest.json",
+                    "inherited":false, "url":url, "rev":rev, "inputRev":rev,
+                    "subDir":null, "configFile":"lakefile.toml"
+                }]
+            });
+            fs::write(root.join("lake-manifest.json"), manifest.to_string())?;
+            fs::write(
+                root.join("App.lean"),
+                format!("import Dep\ntheorem pinned : depVal = {val} := rfl\n"),
+            )?;
+            Ok(())
+        };
+        let head = dir.join("head");
+        write_root(&head, &rev_b, 2)?;
+        let head_dep = head.join(".lake/packages/dep");
+        let st = crate::trusted_tools::git(&head)?
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .args(["clone", "--quiet", "--"])
+            .arg(&origin)
+            .arg(&head_dep)
+            .status()?;
+        anyhow::ensure!(st.success(), "git clone failed");
+        assert_eq!(git_head_sha_for_test(&head_dep)?, rev_b, "control: the head is at B");
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let head_cfg = crate::module_builder::resolve_project_config(&head)?;
+        let seeded = |name: &str| -> Result<PathBuf> {
+            let base = dir.join(name);
+            write_root(&base, &rev_a, 1)?;
+            seed_base_statement_dependencies(&base, &head, &head_cfg, false)?;
+            Ok(base)
+        };
+        let build = |base: &Path| -> Result<(bool, String)> {
+            let out = statement_lake_command(base, false)?.args(["build", "App"]).output()?;
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok((out.status.success(), text))
+        };
+        let base = seeded("base")?;
+        let dep = base.join(".lake/packages/dep");
+        assert!(
+            dep.join(".git").is_dir() && !dep.is_symlink(),
+            "the seed carries the dependency's own Git objects"
+        );
+        assert_eq!(git_head_sha_for_test(&dep)?, rev_a, "the seed pins HEAD at the base revision");
+        let (ok, text) = build(&base)?;
+        assert!(ok && !text.contains(LAKE_FETCH_FAILED), "the base snapshot builds offline at A: {text}");
+        let stripped = seeded("base-stripped")?;
+        fs::remove_dir_all(stripped.join(".lake/packages/dep/.git"))?;
+        let (ok, text) = build(&stripped)?;
+        assert!(
+            !ok && text.contains(LAKE_FETCH_FAILED),
+            "planted control: without its Git objects the dependency needs a fetch, which the offline build refuses: {text}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn kernel_policy_is_resolved_at_base_and_never_admits_forbidden_axioms() -> Result<()> {
         let _env_guard = crate::pack::tests::env_test_lock()
