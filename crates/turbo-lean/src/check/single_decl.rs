@@ -4895,7 +4895,8 @@ pub(super) fn check_single_decl(
                     store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")?
                 }
             }
-            other => other,
+            // Passed through to the match below, which handles each variant explicitly.
+            leading @ (SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly { .. }) => leading,
         };
     crate::phase_timing::record_active_span_since("cas_lookup", sf_lookup_started);
 
@@ -5883,10 +5884,10 @@ pub(super) fn check_single_decl(
             }
             insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
             kernel_prov.insert_json_fields(&mut out_json);
-            // The publishes below ride this key's lease, and the store refuses a marked key
-            // at its lease and batch gates; this summary reads the CAS path's fail-closed
-            // binding above (the split flag or that same marker), so it reports what the
-            // gates did.
+            // The publishes below ride this key's lease, and a degrade-marked key's acquire
+            // answers VerifyOnly, so no lease exists for one; this summary reads the CAS
+            // path's fail-closed binding above (the split flag or that same marker), so it
+            // reports what the gates did.
             super::note_receipts_outcome(
                 &mut out_json,
                 true,

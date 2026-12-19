@@ -1217,28 +1217,30 @@ pub(crate) fn store_csimp_observation_bytes(
         "thm:csimp_posture".to_string(),
         bytes.len() as u64,
     )];
-    // `VerifyOnly` cannot occur for a `csimp_obs:` key (a hex mint that never carries
-    // the degrade marker); if it ever does, skipping the persist is the designed answer.
-    if let SingleflightOutcome::Leader(mut lease) =
-        store.acquire_singleflight(&action_key, toolchain, "csimp_obs", trust_domain)?
-    {
-        let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-        let ingest = (trust_domain == "trusted")
-            .then(|| store.native_ingest_guard())
-            .transpose()?;
-        // A `None` is the stager's own belt refusing a marked trusted lease
-        // (unreachable: acquire never mints one): publish nothing, no CAS bytes behind.
-        if let Some(entries) = store.stage_blob_batch(
-            &items,
-            trust_domain,
-            0,
-            ingest.as_ref().map(|g| (g, &mut lease)),
-        )? {
-            if let Err(e) = store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
-                store.remove_singleflight_done(&lease.action_key);
-                drop(lease);
-                return Err(e);
-            }
+    let mut lease = match store.acquire_singleflight(&action_key, toolchain, "csimp_obs", trust_domain)? {
+        SingleflightOutcome::Leader(lease) => lease,
+        // A peer published it meanwhile.
+        SingleflightOutcome::CacheHit { .. } => return Ok(()),
+        // Cannot occur for a `csimp_obs:` key (a hex mint that never carries the degrade
+        // marker); if it ever does, skipping the persist is the designed answer.
+        SingleflightOutcome::VerifyOnly { .. } => return Ok(()),
+    };
+    let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
+    let ingest = (trust_domain == "trusted")
+        .then(|| store.native_ingest_guard())
+        .transpose()?;
+    // A `None` is the stager's own belt refusing a marked trusted lease
+    // (unreachable: acquire never mints one): publish nothing, no CAS bytes behind.
+    if let Some(entries) = store.stage_blob_batch(
+        &items,
+        trust_domain,
+        0,
+        ingest.as_ref().map(|g| (g, &mut lease)),
+    )? {
+        if let Err(e) = store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
+            store.remove_singleflight_done(&lease.action_key);
+            drop(lease);
+            return Err(e);
         }
     }
     Ok(())

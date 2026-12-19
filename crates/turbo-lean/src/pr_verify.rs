@@ -11475,17 +11475,19 @@ fn write_cached_json_blob<T: serde::Serialize>(
     let Ok(mut st) = TurboStore::open(Some(store_root)) else {
         return;
     };
-    // The statement-report keys are bare hex digests; a `VerifyOnly` answer (a marked
-    // key) would skip this publish-only arm, which is the designed behavior.
-    if let Ok(crate::db::SingleflightOutcome::Leader(lease)) =
-        st.acquire_singleflight(action_key, toolchain, action_kind, "trusted")
+    // A best-effort cache write: only a lease publishes. The statement-report keys are bare
+    // hex digests, so `VerifyOnly` (a marked key, which persists nothing) cannot occur.
+    let lease = match st.acquire_singleflight(action_key, toolchain, action_kind, "trusted") {
+        Ok(crate::db::SingleflightOutcome::Leader(lease)) => lease,
+        Ok(crate::db::SingleflightOutcome::CacheHit { .. })
+        | Ok(crate::db::SingleflightOutcome::VerifyOnly { .. })
+        | Err(_) => return,
+    };
+    if st
+        .publish_action_with_blob(&lease, &bytes, "stmt_report", rel_path, dur_ms, "trusted")
+        .is_err()
     {
-        if st
-            .publish_action_with_blob(&lease, &bytes, "stmt_report", rel_path, dur_ms, "trusted")
-            .is_err()
-        {
-            st.remove_singleflight_done(&lease.action_key);
-        }
+        st.remove_singleflight_done(&lease.action_key);
     }
 }
 
@@ -13814,17 +13816,19 @@ fn kernel_statement_changes_and_csimp_with_trust(
                                     continue;
                                 };
                                 let output = item.output;
-                                // Publish-only arm over a bare hex key: a `VerifyOnly` (marked
-                                // key) skips it like a hit does, by design.
-                                let Ok(crate::db::SingleflightOutcome::Leader(lease)) = pub_store
-                                    .acquire_singleflight(
-                                        &key,
-                                        &cfg.toolchain,
-                                        "standalone_stmt_olean",
-                                        "trusted",
-                                    )
-                                else {
-                                    continue;
+                                // Publish only, after the compile above: a lease publishes; a hit
+                                // is already cached; a `VerifyOnly` (a marked key, impossible for
+                                // this bare hex key) persists nothing; an error skips the cache.
+                                let lease = match pub_store.acquire_singleflight(
+                                    &key,
+                                    &cfg.toolchain,
+                                    "standalone_stmt_olean",
+                                    "trusted",
+                                ) {
+                                    Ok(crate::db::SingleflightOutcome::Leader(lease)) => lease,
+                                    Ok(crate::db::SingleflightOutcome::CacheHit { .. })
+                                    | Ok(crate::db::SingleflightOutcome::VerifyOnly { .. })
+                                    | Err(_) => continue,
                                 };
                                 let mut blob_items = Vec::new();
                                 let mut read_ok = true;

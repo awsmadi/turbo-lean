@@ -1988,33 +1988,36 @@ pub(super) fn check_single_file(
                 }
             } else {
                 for (shard_key, shard) in uncached_shards {
-                    // Verification already ran above; this arm only builds and publishes
-                    // the receipt, so a degrade-marked key's `VerifyOnly` skips it by design.
-                    if let SingleflightOutcome::Leader(lease) =
-                        store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")?
-                    {
-                        let kth_opt = attested_kths
-                            .get(&shard_key)
-                            .or_else(|| whole_verified_types.get(shard.decl_name()))
-                            .map(String::as_str);
-                        let receipt = make_attested_shard_receipt_bytes(
-                            shard.decl_name(),
-                            &shard.prefix_env_hash,
-                            &shard.stmt_hash,
-                            &shard.proof_hash,
-                            now,
-                            kth_opt,
-                        )?;
-                        let rel_path = format!("thm:{}", shard.decl_name());
-                        store.publish_action_with_blob(
-                            &lease,
-                            &receipt,
-                            "expr_shard",
-                            &rel_path,
-                            dur_ms,
-                            "trusted",
-                        )?;
-                    }
+                    // Verification already ran above; this loop only builds and publishes
+                    // receipts, so only a lease publishes one.
+                    let lease =
+                        match store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")? {
+                            SingleflightOutcome::Leader(lease) => lease,
+                            // A hit already holds the receipt; a degrade-marked key's
+                            // `VerifyOnly` persists nothing.
+                            SingleflightOutcome::CacheHit { .. } | SingleflightOutcome::VerifyOnly { .. } => continue,
+                        };
+                    let kth_opt = attested_kths
+                        .get(&shard_key)
+                        .or_else(|| whole_verified_types.get(shard.decl_name()))
+                        .map(String::as_str);
+                    let receipt = make_attested_shard_receipt_bytes(
+                        shard.decl_name(),
+                        &shard.prefix_env_hash,
+                        &shard.stmt_hash,
+                        &shard.proof_hash,
+                        now,
+                        kth_opt,
+                    )?;
+                    let rel_path = format!("thm:{}", shard.decl_name());
+                    store.publish_action_with_blob(
+                        &lease,
+                        &receipt,
+                        "expr_shard",
+                        &rel_path,
+                        dur_ms,
+                        "trusted",
+                    )?;
                 }
             }
         }

@@ -2528,8 +2528,14 @@ fn run_build(
                 println!("[turbo-lean] CACHE HIT (coalesced={}) for {} ({} artifacts linked in {} ms)", coalesced, project_name, linked, elapsed_ms);
             }
         }
-        leader_opt => {
-            let lease_opt = match leader_opt { Some(SingleflightOutcome::Leader(lease)) => Some(lease), _ => None };
+        // Local-only (`None`) and a degrade-marked key (`VerifyOnly`) build and verify with
+        // no lease, like a leader; each variant is named so a new one cannot fall in here.
+        leader_opt @ (None | Some(SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly { .. })) => {
+            let lease_opt = match leader_opt {
+                Some(SingleflightOutcome::Leader(lease)) => Some(lease),
+                None | Some(SingleflightOutcome::VerifyOnly { .. }) => None,
+                Some(SingleflightOutcome::CacheHit { .. }) => unreachable!("hits are answered above"),
+            };
             let profile_phases = std::env::var("TURBO_LEAN_PROFILE_PHASES").ok().is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
             let t_native = std::time::Instant::now();
             ensure_clean_pkg_build_dirs(&canon_dir, cfg, is_untrusted);
