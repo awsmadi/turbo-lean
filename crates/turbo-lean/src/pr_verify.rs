@@ -5301,7 +5301,7 @@ pub fn run_ci_verify_command(
                 SingleflightOutcome::Leader(lease) => Some(lease),
                 // A degrade-marked key: no lease and no hit, so the build+verify branch
                 // below still runs; the staging gate there skips the persist.
-                SingleflightOutcome::VerifyOnly { .. } => None,
+                SingleflightOutcome::VerifyOnly => None,
             }
         };
 
@@ -9435,7 +9435,7 @@ fn compile_standalone_statement_modules(
                         // The standalone key is a bare hex digest, so it never carries the
                         // degrade marker; were it to, compiling with no lease (nothing
                         // persisted) is the designed answer.
-                        crate::db::SingleflightOutcome::VerifyOnly { .. } => {}
+                        crate::db::SingleflightOutcome::VerifyOnly => {}
                     }
                 }
             }
@@ -11482,7 +11482,7 @@ fn write_cached_json_blob<T: serde::Serialize>(
     let lease = match st.acquire_singleflight(action_key, toolchain, action_kind, "trusted") {
         Ok(crate::db::SingleflightOutcome::Leader(lease)) => lease,
         Ok(crate::db::SingleflightOutcome::CacheHit { .. })
-        | Ok(crate::db::SingleflightOutcome::VerifyOnly { .. })
+        | Ok(crate::db::SingleflightOutcome::VerifyOnly)
         | Err(_) => return,
     };
     if st
@@ -13829,7 +13829,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                                 ) {
                                     Ok(crate::db::SingleflightOutcome::Leader(lease)) => lease,
                                     Ok(crate::db::SingleflightOutcome::CacheHit { .. })
-                                    | Ok(crate::db::SingleflightOutcome::VerifyOnly { .. })
+                                    | Ok(crate::db::SingleflightOutcome::VerifyOnly)
                                     | Err(_) => continue,
                                 };
                                 let mut blob_items = Vec::new();

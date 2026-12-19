@@ -1223,7 +1223,7 @@ pub(crate) fn store_csimp_observation_bytes(
         SingleflightOutcome::CacheHit { .. } => return Ok(()),
         // Cannot occur for a `csimp_obs:` key (a hex mint that never carries the degrade
         // marker); if it ever does, skipping the persist is the designed answer.
-        SingleflightOutcome::VerifyOnly { .. } => return Ok(()),
+        SingleflightOutcome::VerifyOnly => return Ok(()),
     };
     let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
     let ingest = (trust_domain == "trusted")

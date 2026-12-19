@@ -4896,7 +4896,7 @@ pub(super) fn check_single_decl(
                 }
             }
             // Passed through to the match below, which handles each variant explicitly.
-            leading @ (SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly { .. }) => leading,
+            leading @ (SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly) => leading,
         };
     crate::phase_timing::record_active_span_since("cas_lookup", sf_lookup_started);
 
@@ -4919,15 +4919,11 @@ pub(super) fn check_single_decl(
         // A degrade-marked key answers `VerifyOnly`: it runs the SAME verification with
         // no lease and persists nothing, so it shares this arm; only the lease-backed
         // receipt publish below needs the lease.
-        leading @ (SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly { .. }) => {
-            let (lease_opt, lease_key) = match leading {
-                SingleflightOutcome::Leader(lease) => {
-                    let key = lease.action_key().to_string();
-                    (Some(lease), key)
-                }
-                SingleflightOutcome::VerifyOnly { action_key } => (None, action_key),
-                SingleflightOutcome::CacheHit { .. } => unreachable!("hits are answered above"),
-            };
+        leading @ (SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly) => {
+            // `leading` is one of these two, and both answer for `shard_key`, the key
+            // acquired above, so the lease-backed calls below name that key.
+            let lease_opt = if let SingleflightOutcome::Leader(lease) = leading { Some(lease) } else { None };
+            let lease_key = shard_key.as_str();
             let elab_started = Instant::now();
             let same_as_initial = active_file == resolved_file;
             let canon_file = if same_as_initial {

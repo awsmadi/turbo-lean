@@ -2457,10 +2457,7 @@ mod check_ownership {
         let locks_before = lock_count(&locks_dir);
         for attempt in ["first", "repeat"] {
             match store.acquire_singleflight(&marked_key, "tc", "zygote", "trusted")? {
-                crate::db::SingleflightOutcome::VerifyOnly { action_key } => assert_eq!(
-                    action_key, marked_key,
-                    "VerifyOnly echoes the marked key ({attempt} acquire)"
-                ),
+                crate::db::SingleflightOutcome::VerifyOnly => {}
                 _ => panic!(
                     "a marked key must answer VerifyOnly (verification proceeds), never a lease or a hit ({attempt} acquire)"
                 ),
@@ -2575,7 +2572,7 @@ mod check_ownership {
         assert!(
             matches!(
                 store.acquire_singleflight(&wt_marked_key, "tc", "zygote", "trusted")?,
-                crate::db::SingleflightOutcome::VerifyOnly { .. }
+                crate::db::SingleflightOutcome::VerifyOnly
             ),
             "a marked worktree key answers VerifyOnly"
         );

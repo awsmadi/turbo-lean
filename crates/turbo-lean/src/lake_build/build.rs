@@ -2417,7 +2417,7 @@ fn run_build(
     // publishing would strand CAS bytes with no row and still report
     // `artifacts_stored = N`. The fold follows acquire's own answer, so the publisher's
     // gate stays a backstop.
-    if matches!(outcome, Some(SingleflightOutcome::VerifyOnly { .. })) {
+    if matches!(outcome, Some(SingleflightOutcome::VerifyOnly)) {
         local_only = true;
     }
     let link_resolved_executables = |exe_targets: &[crate::module_builder::ResolvedExeLinkTarget]| -> Result<()> {
@@ -2530,10 +2530,10 @@ fn run_build(
         }
         // Local-only (`None`) and a degrade-marked key (`VerifyOnly`) build and verify with
         // no lease, like a leader; each variant is named so a new one cannot fall in here.
-        leader_opt @ (None | Some(SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly { .. })) => {
+        leader_opt @ (None | Some(SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly)) => {
             let lease_opt = match leader_opt {
                 Some(SingleflightOutcome::Leader(lease)) => Some(lease),
-                None | Some(SingleflightOutcome::VerifyOnly { .. }) => None,
+                None | Some(SingleflightOutcome::VerifyOnly) => None,
                 Some(SingleflightOutcome::CacheHit { .. }) => unreachable!("hits are answered above"),
             };
             let profile_phases = std::env::var("TURBO_LEAN_PROFILE_PHASES").ok().is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));

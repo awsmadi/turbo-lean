@@ -1995,7 +1995,7 @@ pub(super) fn check_single_file(
                             SingleflightOutcome::Leader(lease) => lease,
                             // A hit already holds the receipt; a degrade-marked key's
                             // `VerifyOnly` persists nothing.
-                            SingleflightOutcome::CacheHit { .. } | SingleflightOutcome::VerifyOnly { .. } => continue,
+                            SingleflightOutcome::CacheHit { .. } | SingleflightOutcome::VerifyOnly => continue,
                         };
                     let kth_opt = attested_kths
                         .get(&shard_key)

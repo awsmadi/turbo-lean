@@ -429,11 +429,12 @@ pub enum SingleflightOutcome {
         coalesced: bool,
     },
     Leader(SingleflightLease),
-    /// The degraded-persist outcome: `action_key` carries the degrade marker, so the
+    /// The degraded-persist outcome: the acquired key carries the degrade marker, so the
     /// computation VERIFIES but persists nothing. No lock file, no `.done`, no row and
-    /// no lease, so a lease's key is never marked. The key is echoed back so a caller
-    /// can keep naming the cause (`degraded_search_reason_anywhere`).
-    VerifyOnly { action_key: String },
+    /// no lease, so a lease's key is never marked. It carries no key: the caller passed
+    /// the key in and still holds it, so the cause is read from that key
+    /// (`degraded_search_reason_anywhere`).
+    VerifyOnly,
 }
 
 const WORKTREE_LEASES_DDL: &str = "
@@ -2281,7 +2282,7 @@ impl TurboStore {
         // `write_singleflight_done`, `record_attestation`, `stage_blob_batch`) stay as
         // defense in depth: for the leaseless writers and for any lease built in this module.
         if crate::lake_build::key_carries_degrade(action_key) {
-            return Ok(SingleflightOutcome::VerifyOnly { action_key: action_key.to_string() });
+            return Ok(SingleflightOutcome::VerifyOnly);
         }
         let done_name = format!("{action_key}.done");
         if trust_domain == "trusted" {
@@ -9467,9 +9468,7 @@ mod tests {
         let before = entries(&locks);
         for (attempt, domain) in [("first", "trusted"), ("repeat", "trusted"), ("untrusted", "untrusted:pr")] {
             match store.acquire_singleflight(&marked, "tc", "theorem_shard", domain)? {
-                SingleflightOutcome::VerifyOnly { action_key } => {
-                    assert_eq!(action_key, marked, "VerifyOnly echoes the key ({attempt})")
-                }
+                SingleflightOutcome::VerifyOnly => {}
                 SingleflightOutcome::Leader(_) => panic!("a marked key must never mint a lease ({attempt})"),
                 SingleflightOutcome::CacheHit { .. } => panic!("a marked key must never hit ({attempt})"),
             }
@@ -9851,7 +9850,7 @@ mod tests {
                 assert_eq!(l.lock_file.metadata()?.ino(), lock_ino_before);
             }
             SingleflightOutcome::CacheHit { .. } => panic!("hit for action missing from DB"),
-            SingleflightOutcome::VerifyOnly { .. } => panic!("an unmarked key must not answer VerifyOnly"),
+            SingleflightOutcome::VerifyOnly => panic!("an unmarked key must not answer VerifyOnly"),
         }
         let hits: i64 = store
             .conn
@@ -9972,7 +9971,7 @@ mod tests {
                 assert_eq!(a, b, "leader holds the lock file currently on disk");
             }
             SingleflightOutcome::CacheHit { .. } => panic!("unexpected hit"),
-            SingleflightOutcome::VerifyOnly { .. } => panic!("an unmarked key must not answer VerifyOnly"),
+            SingleflightOutcome::VerifyOnly => panic!("an unmarked key must not answer VerifyOnly"),
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -10328,7 +10327,7 @@ mod tests {
             match store_leader.acquire_singleflight(action_key, tc, "theorem_shard", "trusted")? {
                 SingleflightOutcome::Leader(l) => l,
                 SingleflightOutcome::CacheHit { .. } => panic!("expected Leader for first caller"),
-                SingleflightOutcome::VerifyOnly { .. } => panic!("an unmarked key must not answer VerifyOnly"),
+                SingleflightOutcome::VerifyOnly => panic!("an unmarked key must not answer VerifyOnly"),
             };
 
         let mut handles = Vec::new();
@@ -11888,7 +11887,7 @@ mod tests {
             SingleflightOutcome::CacheHit { .. } => {
                 panic!("corrupt blob behind .done marker must not produce CacheHit")
             }
-            SingleflightOutcome::VerifyOnly { .. } => panic!("an unmarked key must not answer VerifyOnly"),
+            SingleflightOutcome::VerifyOnly => panic!("an unmarked key must not answer VerifyOnly"),
         }
 
         // 4. Same-uncompressed-length forged `TLZ1` cold blob (valid TLZ1 stream of different bytes

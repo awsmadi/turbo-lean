@@ -5359,7 +5359,7 @@ pub(super) fn commit_staged_module_cas_entry(
         // A degrade-marked key, in every trust domain: the unit was verified, and
         // nothing is staged or published for it. Module-unit keys are bare hex digests
         // today, so this arm is the type-level backstop rather than a live path.
-        SingleflightOutcome::VerifyOnly { .. } => Ok(None),
+        SingleflightOutcome::VerifyOnly => Ok(None),
         SingleflightOutcome::CacheHit { outputs, .. } => Ok(Some(outputs)),
     }
 }
