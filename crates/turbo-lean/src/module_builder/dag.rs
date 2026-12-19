@@ -14861,9 +14861,10 @@ fn pkg_declares_native_recipes(p: &PackageConfig) -> bool {
 /// a workspace can say what it declares. The first kind present wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LakeInputsReason {
-    /// A package declares `input_file` / `input_dir`.
+    /// A package declares `input_file` / `input_dir` (an input not materialized from a recipe).
     FileInputs,
-    /// A package declares a custom `target` or an `extern_lib`.
+    /// A package declares a custom `target` or an `extern_lib`, or holds one's materialized
+    /// output (which `materialize_lake_recipes` records among its `inputs`).
     NativeRecipes,
     /// A dependency's Lake recipes were deferred.
     DeferredRecipes,
@@ -14901,9 +14902,11 @@ impl LakeInputsReason {
 /// are written from: `Some` exactly when the digest (where it is `Ok`) is non-empty.
 pub(crate) fn workspace_lake_inputs_reason(cfg: &ProjectConfig) -> Option<LakeInputsReason> {
     let pkgs = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
-    if pkgs().any(|p| !p.inputs.is_empty()) {
+    // A materialized output writes an input line too, but it is a native recipe's artifact,
+    // not a declared input: only an input that was not materialized names file inputs.
+    if pkgs().any(|p| p.inputs.iter().any(|i| !i.materialized_output)) {
         Some(LakeInputsReason::FileInputs)
-    } else if pkgs().any(pkg_declares_native_recipes) {
+    } else if pkgs().any(|p| pkg_declares_native_recipes(p) || !p.inputs.is_empty()) {
         Some(LakeInputsReason::NativeRecipes)
     } else if cfg.dep_pkgs.iter().any(|p| p.recipes_deferred.is_some()) {
         Some(LakeInputsReason::DeferredRecipes)
@@ -15230,6 +15233,77 @@ mod tests {
             assert_eq!(workspace_lake_inputs_reason(&c), want, "{label}: {digest:?}");
             assert_eq!(digest.is_empty(), want.is_none(), "{label}: {digest:?}");
         }
+    }
+
+    /// A materialized recipe output (what `materialize_lake_recipes` pushes into a package's
+    /// `inputs` for a custom `target`, ProofWidgets' `widgetJsAll` among them) is a native
+    /// recipe's line, not a declared input: a workspace whose only inputs are such outputs is
+    /// told it declares a native Lake recipe, never that it declares Lake file inputs. A real
+    /// declared input beside the output still names file inputs.
+    #[test]
+    fn lake_inputs_reason_names_materialized_outputs_as_native_recipes() -> Result<()> {
+        let base = TempDirGuard(std::env::temp_dir().join(format!("tl-inputs-reason-mat-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        let dep_root = base.0.join(".lake/packages/proofwidgets");
+        fs::create_dir_all(&dep_root)?;
+        fs::write(dep_root.join("widget.js"), "export default 1;\n")?;
+        // The output as the materializer records it: named for its target, flagged, hashed from disk.
+        let mut output = InputTargetConfig {
+            materialized_output: true,
+            name: "widgetJsAll".to_string(),
+            path: PathBuf::from("widget.js"),
+            is_dir: false,
+            extension: None,
+            extensions: None,
+            text: false,
+            blake3: String::new(),
+            lake_hash: String::new(),
+            unsupported: None,
+        };
+        (output.blake3, output.lake_hash) = hash_input_target(&dep_root, &output)?;
+        let cfg = |declared: bool| {
+            let mut dep = mk_test_pkg(dep_root.clone());
+            dep.name = "proofwidgets".to_string();
+            dep.custom_targets.push("widgetJsAll".to_string());
+            dep.inputs.push(output.clone());
+            if declared {
+                dep.inputs.push(InputTargetConfig {
+                    materialized_output: false,
+                    name: "seed".to_string(),
+                    path: PathBuf::from("seed.txt"),
+                    is_dir: false,
+                    extension: None,
+                    extensions: None,
+                    text: true,
+                    blake3: "seed-hash".to_string(),
+                    lake_hash: "seed-lake-hash".to_string(),
+                    unsupported: None,
+                });
+            }
+            ProjectConfig {
+                toolchain: String::new(),
+                lean_bin: PathBuf::new(),
+                lean_githash: String::new(),
+                toolchain_lib_lean: PathBuf::new(),
+                toolchain_lib: PathBuf::new(),
+                root_pkg: mk_test_pkg(base.0.clone()),
+                manifest_packages: Vec::new(),
+                dep_pkgs: vec![dep],
+                canonical_config_digest: "canonical".to_string(),
+                is_untrusted: false,
+            }
+        };
+        let (mixed, only) = (cfg(true), cfg(false));
+        assert_eq!(workspace_lake_inputs_reason(&mixed), Some(LakeInputsReason::FileInputs), "control: a real declared input beside the output names file inputs");
+        assert_eq!(
+            workspace_lake_inputs_reason(&only).map(LakeInputsReason::claim),
+            Some(LakeInputsReason::NativeRecipes.claim()),
+            "a workspace whose only inputs are materialized outputs declares a native recipe, not file inputs"
+        );
+        for (label, c) in [("mixed", &mixed), ("materialized only", &only)] {
+            let digest = workspace_lake_inputs_digest(c).with_context(|| label.to_string())?;
+            assert!(!digest.is_empty(), "{label}: the reason is `Some` exactly when the digest is non-empty");
+        }
+        Ok(())
     }
 
     fn mk_test_lib(
