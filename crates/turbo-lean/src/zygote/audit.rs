@@ -3683,23 +3683,28 @@ pub(crate) enum AuditSorryMode {
     Certifying,
     /// `--allow-sorry`: reports sorry use for the status; certifies nothing.
     Diagnostic,
-    /// The diagnostic audit, then, when it reports no sorry, the certifying audit over the
-    /// SAME compiled module: one compile, the status from the first, the verdict from the
-    /// second.
-    DiagnosticThenCertify,
+    /// The certifying audit first, over the compiled module: a pass with no sorry reported
+    /// certifies, and its reply gives the status, so a clean shard (the kind a caller can
+    /// store) takes one auditor run. Otherwise the diagnostic audit of the SAME compiled
+    /// module gives the status and the sorry report, beside the refusal or the unfinished
+    /// run. A caller whose shard text holds a sorry has nothing to certify and asks for
+    /// `Diagnostic` instead.
+    CertifyThenDiagnose,
 }
 
 /// What the certifying audit said about an audited shard run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum AuditCertification {
-    /// No certifying audit ran: a diagnostic-only run, or a diagnostic run that reported
-    /// sorry use (nothing to certify).
+    /// No certifying audit ran: a diagnostic-only run.
     #[default]
     NotAttempted,
     /// A certifying audit accepted the module: the only value that may back a trusted
     /// receipt.
     Certified,
-    /// A certifying audit reached its verdict and refused the module.
+    /// A certifying audit reached its verdict and refused the module, or passed it with sorry
+    /// reported. The diagnostic audit that followed it passed (else the run is an error), and
+    /// the two differ only in `--allow-sorry`, so the refusal is sorry use the diagnostic
+    /// report may not name.
     Refused,
     /// A certifying audit ran out of budget, failed to run, or produced no reply.
     Unfinished,
@@ -4221,8 +4226,8 @@ fn run_audited_lean_shard_impl(
     });
     let parsed_shards = crate::splitter::split_lean_source(source, &[]).shards;
     let fast_map = crate::splitter::FastVerifyMap::parse_and_validate(source, &parsed_shards)?;
-    // One audit of the compiled module, with or without `--allow-sorry`. The certifying run
-    // (`DiagnosticThenCertify`) audits the same staged module again, so it needs no compile.
+    // One audit of the compiled module, with or without `--allow-sorry`. The diagnostic run
+    // of `CertifyThenDiagnose` audits the same staged module again, so it needs no compile.
     let run_audit = |allow_sorry: bool| -> Result<std::process::Output> {
         let mut auditor = Command::new(&zygote_bin);
         auditor
@@ -4274,8 +4279,30 @@ fn run_audited_lean_shard_impl(
                 )
             })
     };
-    let audit_out = run_audit(mode != AuditSorryMode::Certifying)?;
-    let parsed_reply = parse_audit_modules_reply(&audit_out, std::slice::from_ref(&mod_name))?;
+    let mod_names = std::slice::from_ref(&mod_name);
+    // The reply the status reads, and the verdict that may back a trusted receipt: a
+    // certifying audit's alone. A rejection in either single-mode run is an error, like any
+    // audit rejection; `CertifyThenDiagnose` records its certifying outcome instead and
+    // reads the status from the diagnostic run whenever that outcome is not a pass.
+    let (parsed_reply, certification) = match mode {
+        AuditSorryMode::Certifying => (
+            parse_audit_modules_reply(&run_audit(false)?, mod_names)?,
+            AuditCertification::Certified,
+        ),
+        AuditSorryMode::Diagnostic => (
+            parse_audit_modules_reply(&run_audit(true)?, mod_names)?,
+            AuditCertification::NotAttempted,
+        ),
+        AuditSorryMode::CertifyThenDiagnose => {
+            match certifying_audit_outcome(run_audit(false).as_ref().ok(), mod_names) {
+                Ok(reply) => (reply, AuditCertification::Certified),
+                Err(outcome) => (
+                    parse_audit_modules_reply(&run_audit(true)?, mod_names)?,
+                    outcome,
+                ),
+            }
+        }
+    };
     let decls = parsed_reply.decls.unwrap_or_default();
     let missing: Vec<&String> = audit
         .iter()
@@ -4293,27 +4320,6 @@ fn run_audited_lean_shard_impl(
     }
     let sorry_decls = parsed_reply.sorry_decls;
     let used_sorry = parsed_reply.used_sorry || !sorry_decls.is_empty();
-    // The verdict that may back a trusted receipt: a certifying audit's alone. A certifying
-    // run that rejects returns an error above, like any audit rejection; the second audit of
-    // `DiagnosticThenCertify` instead records its outcome, since the diagnostic run already
-    // gave the status.
-    let certification = match mode {
-        AuditSorryMode::Certifying => AuditCertification::Certified,
-        AuditSorryMode::Diagnostic => AuditCertification::NotAttempted,
-        AuditSorryMode::DiagnosticThenCertify if used_sorry => AuditCertification::NotAttempted,
-        AuditSorryMode::DiagnosticThenCertify => match run_audit(false) {
-            Ok(cert_out) => {
-                if parse_audit_modules_reply(&cert_out, std::slice::from_ref(&mod_name)).is_ok() {
-                    AuditCertification::Certified
-                } else if audit_reply_reached_verdict(&cert_out) {
-                    AuditCertification::Refused
-                } else {
-                    AuditCertification::Unfinished
-                }
-            }
-            Err(_) => AuditCertification::Unfinished,
-        },
-    };
     if let (Some(orig), Some(pre_sig)) = (source_path, live_source_pre_sig.as_ref()) {
         let (post_audit_sig, _) = read_verified_live_source(orig)?;
         if &post_audit_sig != pre_sig {
@@ -4336,6 +4342,26 @@ fn run_audited_lean_shard_impl(
             certification,
         },
     ))
+}
+
+/// The certifying audit's outcome in `CertifyThenDiagnose`: its reply when it passed with no
+/// sorry reported, else whether it refused or never finished. A reply that says `ok` while
+/// naming sorry use is a refusal, the same belt the other certifying callers apply to a
+/// non-`--allow-sorry` reply: `ok` alone is not proof of no sorry. `cert_out` is `None` when
+/// the auditor did not run at all.
+fn certifying_audit_outcome(
+    cert_out: Option<&std::process::Output>,
+    mod_names: &[String],
+) -> std::result::Result<ZygoteAuditModulesReply, AuditCertification> {
+    let Some(out) = cert_out else {
+        return Err(AuditCertification::Unfinished);
+    };
+    match parse_audit_modules_reply(out, mod_names) {
+        Ok(reply) if !reply.used_sorry && reply.sorry_decls.is_empty() => Ok(reply),
+        Ok(_) => Err(AuditCertification::Refused),
+        Err(_) if audit_reply_reached_verdict(out) => Err(AuditCertification::Refused),
+        Err(_) => Err(AuditCertification::Unfinished),
+    }
 }
 
 /// Whether an auditor run produced a reply it stands behind (its JSON verdict line), as
@@ -4474,6 +4500,38 @@ mod audited_shard_certify_gate_tests {
         assert!(!audit_reply_reached_verdict(&out(137, "")));
         assert!(!audit_reply_reached_verdict(&out(1, "PANIC at something")));
         assert!(!audit_reply_reached_verdict(&out(1, "{not json}")));
+    }
+
+    /// The certifying run of `CertifyThenDiagnose`: only a pass that reports no sorry
+    /// certifies. A pass that names sorry use is a refusal (`ok` alone is no proof of no
+    /// sorry), a reply with a verdict that rejects is a refusal, and a dead run or one that
+    /// never ran is unfinished.
+    #[cfg(unix)]
+    #[test]
+    fn the_certifying_run_passes_only_with_no_sorry_reported() {
+        let out = |code: i32, stdout: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        };
+        let mods = ["M".to_string()];
+        let outcome = |o: Option<&std::process::Output>| {
+            certifying_audit_outcome(o, &mods).map(|r| r.audited)
+        };
+        let pass = r#"{"ok":true,"audited":["M"],"violations":[],"decls":["M.t"]}"#;
+        assert_eq!(
+            outcome(Some(&out(0, pass))),
+            Ok(Some(vec!["M".to_string()])),
+            "control: a clean pass certifies and its reply is the status"
+        );
+        let names_sorry = r#"{"ok":true,"audited":["M"],"violations":[],"used_sorry":true}"#;
+        assert_eq!(outcome(Some(&out(0, names_sorry))), Err(AuditCertification::Refused));
+        let lists_sorry = r#"{"ok":true,"audited":["M"],"violations":[],"sorry_decls":["M.t"]}"#;
+        assert_eq!(outcome(Some(&out(0, lists_sorry))), Err(AuditCertification::Refused));
+        let refused = r#"{"ok":false,"audited":["M"],"violations":["sorryAx"]}"#;
+        assert_eq!(outcome(Some(&out(1, refused))), Err(AuditCertification::Refused));
+        assert_eq!(outcome(Some(&out(137, ""))), Err(AuditCertification::Unfinished));
+        assert_eq!(outcome(None), Err(AuditCertification::Unfinished));
     }
 }
 

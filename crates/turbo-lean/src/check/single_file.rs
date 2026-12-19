@@ -362,6 +362,10 @@ pub(super) fn check_single_file(
                 // timed out or failed its import): a modulo-sorry pass after that, with no
                 // sorry used, is a verify the strict check could not certify, not a policy.
                 let mut strict_unfinished = false;
+                // Whether the strict check reached its verdict and refused. The modulo run
+                // differs only in `--allow-sorry`, so a modulo pass after it is sorry in the
+                // closure even when the modulo reply names none.
+                let mut strict_refused = false;
 
                 if !shard_has_sorry {
                     // Try strict verification first so clean sibling shards with `0 sorryAx`
@@ -418,6 +422,7 @@ pub(super) fn check_single_file(
                         }
                         continue;
                     }
+                    strict_refused = !strict_unfinished;
                 }
 
                 // Modulo-sorry check for sorry-bearing shards or clean-text shards that depend
@@ -457,6 +462,7 @@ pub(super) fn check_single_file(
                     }
                     shard_verified_modulo = true;
                     let this_used_sorry = shard_has_sorry
+                        || strict_refused
                         || mod_reply.used_sorry
                         || !mod_reply.sorry_decls.is_empty();
                     file_used_sorry |= this_used_sorry;
@@ -501,9 +507,15 @@ pub(super) fn check_single_file(
                 }
 
                 if !shard_verified_modulo {
-                    // The diagnostic audit gives the status and the sorry report; only the
-                    // certifying audit that follows it (no `--allow-sorry`, same compiled
-                    // module) may back a receipt.
+                    // A shard with no sorry in its text runs the certifying audit first (no
+                    // `--allow-sorry`) and the diagnostic audit of the same compiled module
+                    // only when that does not pass; only a certifying pass may back a
+                    // receipt. A sorry-bearing shard takes the one diagnostic audit.
+                    let audit_mode = if shard_has_sorry {
+                        crate::zygote::AuditSorryMode::Diagnostic
+                    } else {
+                        crate::zygote::AuditSorryMode::CertifyThenDiagnose
+                    };
                     let (out, audit_rep) = crate::zygote::run_audited_lean_shard_with_sorry_report(
                         store,
                         Path::new(&lean_bin),
@@ -514,7 +526,7 @@ pub(super) fn check_single_file(
                         &expected_pair,
                         &file_lean_args,
                         Some(crate::zygote::remaining_timeout_ms(None, *t0)),
-                        crate::zygote::AuditSorryMode::DiagnosticThenCertify,
+                        audit_mode,
                     )?;
                     if !out.status.success() {
                         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -544,13 +556,17 @@ pub(super) fn check_single_file(
                             h_suffix
                         );
                     }
+                    // A certifying refusal beside the diagnostic pass (a failing diagnostic
+                    // bailed above) is sorry in the closure, so the shard is not clean even
+                    // when the diagnostic report names no sorry.
                     let audit_clean = !shard_has_sorry
+                        && audit_rep.certification != crate::zygote::AuditCertification::Refused
                         && !audit_rep.used_sorry
                         && audit_rep.sorry_decls.is_empty();
                     if audit_clean && !audit_rep.certifies() {
-                        // Verified with no sorry, but no certifying verdict: never stored. A
-                        // certifying audit that never finished is uncertified; one that
-                        // refused is the policy class (counted by subtraction below).
+                        // Verified with no sorry, but no certifying verdict: never stored, and
+                        // only a certifying audit that never finished gets here, so this is
+                        // the uncertified class.
                         if audit_rep.certification == crate::zygote::AuditCertification::Unfinished {
                             uncertified_verified += 1;
                         }

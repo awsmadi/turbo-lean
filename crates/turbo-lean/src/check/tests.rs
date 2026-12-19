@@ -6238,12 +6238,45 @@ fn remote_for_kernel_drops_the_remote_before_any_arm() {
     );
 }
 
-/// `check --decl --allow-sorry` stores a receipt only on a STRICT verdict. The divergence
-/// case: a `partial def` in the target's prefix whose body reaches an imported sorry. The
-/// modulo-sorry check passes it with no sorry reported (the prefix run's own sorry list is
-/// dropped, and the final run's prefix scan skips the auxiliary `loopF._unsafe_rec`, while
-/// the opaque `loopF` is clean), but the strict check refuses it, so nothing may be stored.
-/// A clean decl in another file is the control that this test can see a store at all.
+/// The `--allow-sorry` decl arm's two gates, pinned as predicates (the integration cell
+/// below exercises the wiring only where Lean is installed): the strict check runs first
+/// only for a shard that could be stored, and the modulo run after a strict refusal starts
+/// a budget of its own instead of spending what the strict run left.
+#[test]
+fn allow_sorry_decl_arm_runs_strict_only_when_storable_and_rebudgets_after_a_refusal() {
+    use super::single_decl::{decl_strict_first_runs, modulo_budget_ms};
+    assert!(decl_strict_first_runs(false, true), "control: a storable shard runs strict first");
+    assert!(!decl_strict_first_runs(true, true), "a sorry in the text: never stored");
+    assert!(!decl_strict_first_runs(false, false), "a file not clean for certification: never stored");
+    assert!(!decl_strict_first_runs(true, false));
+
+    let budget_ms = 10_000;
+    let long_ago = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(60))
+        .expect("the clock reaches a minute back");
+    assert_eq!(
+        modulo_budget_ms(Some(budget_ms), false, long_ago),
+        0,
+        "control: a run past its budget has nothing left for a modulo run on the same budget"
+    );
+    // The fresh budget starts inside the call, so a scheduling pause between that start and
+    // its read can take a few ms off it; half the budget is far from both answers.
+    let fresh = modulo_budget_ms(Some(budget_ms), true, long_ago);
+    assert!(
+        fresh > budget_ms / 2 && fresh <= budget_ms,
+        "after a strict refusal the modulo run gets a budget of its own: {fresh}"
+    );
+}
+
+/// `check --decl --allow-sorry` stores a receipt only on a STRICT verdict, and reports the
+/// sorry a strict refusal proves. The divergence case: a `partial def` in the target's prefix
+/// whose body reaches an imported sorry. The modulo-sorry check passes it with no sorry
+/// reported (the prefix run's own sorry list is dropped, and the final run's prefix scan
+/// skips the auxiliary `loopF._unsafe_rec`, while the opaque `loopF` is clean), but the
+/// strict check refuses it. Nothing may be stored, and the status may not read
+/// `theorem_verified`: the two checks differ only in `--allow-sorry`, so the refusal is sorry
+/// in the closure, attributed to the target because no reply names it. A clean decl in
+/// another file is the control that this test can see a store and a clean status at all.
 #[test]
 fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
     let fixture_root = session_fixture_root();
@@ -6327,9 +6360,19 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
         assert_eq!(clean["receipts_persisted"], true, "control: a strict pass stores: {clean}");
         let clean_key = clean["shard_key"].as_str().context("control shard_key")?.to_string();
 
+        assert_eq!(clean["used_sorry"], false, "control: {clean}");
         let looped = check(&loop_file, "loopF_refl")?;
-        assert_eq!(looped["status"], "theorem_verified", "the modulo check reports no sorry: {looped}");
-        assert_eq!(looped["used_sorry"], false, "{looped}");
+        assert_eq!(
+            looped["status"], "verified_modulo_sorry",
+            "a strict refusal is sorry in the closure, whatever the modulo reply names: {looped}"
+        );
+        assert_eq!(looped["used_sorry"], true, "{looped}");
+        assert!(
+            looped["sorry_decls"]
+                .as_array()
+                .is_some_and(|d| d.iter().any(|n| n == "loopF_refl")),
+            "the unnamed sorry is attributed to the target: {looped}"
+        );
         assert_eq!(
             looped["receipts_persisted"], false,
             "a shard the strict check refuses is never stored: {looped}"
@@ -6347,6 +6390,43 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
         assert!(
             store.get_cached_action_no_hit_bump(&looped_key, "trusted")?.is_none(),
             "no trusted row for the strict-refused decl"
+        );
+
+        // The file entrance reads the same refusal the same way.
+        let mut check_file = |file: &Path| {
+            run_check_command_inner(
+                &mut store,
+                true,
+                true,
+                false,
+                false,
+                file.to_path_buf(),
+                None,
+                proj.clone(),
+                None,
+                false,
+                None,
+                true,
+            )
+        };
+        // Control: a clean file reads clean at this entrance (verified, or a hit on the receipt
+        // the decl check stored).
+        let clean_whole = check_file(&clean_file)?;
+        assert!(
+            clean_whole["status"] == "file_verified" || clean_whole["status"] == "all_shards_cached",
+            "control: {clean_whole}"
+        );
+        let looped_whole = check_file(&loop_file)?;
+        assert_eq!(
+            looped_whole["status"], "verified_modulo_sorry",
+            "the file entrance reports the sorry the strict refusal proves: {looped_whole}"
+        );
+        assert_eq!(looped_whole["used_sorry"], true, "{looped_whole}");
+        assert!(
+            looped_whole["sorry_decls"]
+                .as_array()
+                .is_some_and(|d| d.iter().any(|n| n == "loopF_refl")),
+            "{looped_whole}"
         );
         Ok(())
     }));
