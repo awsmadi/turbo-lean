@@ -2512,6 +2512,88 @@ mod check_ownership {
         Ok(())
     }
 
+    /// The `st_` rows and the v11 stat slice are read by the stat loaders, and the batch
+    /// loader rewrites both names whenever it could not use them, so an unusable regular file
+    /// there (unparsable, or a slice of the wrong length) lasts one call, not until an input
+    /// changes. The content splitter's own writes of these names skip when the name exists
+    /// and nothing was recomputed; this pins that the skip cannot keep a bad file, because the
+    /// reader heals it.
+    #[cfg(unix)]
+    #[test]
+    fn stat_loader_replaces_unusable_st_and_v11_names() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let base = fixture_root.join(format!("stat-heal-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&base)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(base.clone());
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        // A private staging root, so the names this test corrupts are its own.
+        let staging_override = base.join("staging");
+        let _restore_staging = crate::pack::tests::ScopedEnvVar::set(
+            "TURBO_LEAN_STAGING_DIR",
+            staging_override.to_str().expect("the fixture root is UTF-8"),
+        );
+        let store = TurboStore::open(Some(&base.join("store")))?;
+        let staging = store.fast_staging_dir();
+        let splits_dir = shm_file_splits_dir(&store);
+        let file = base.join("Clean.lean");
+        fs::write(&file, "import App\ndef c : Nat := 1\n")?;
+        let paths = vec![file];
+        load_and_split_files_with_hashes_cached(&store, &paths)?;
+        let named = |dir: &Path, prefix: &str| -> Vec<PathBuf> {
+            fs::read_dir(dir)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(prefix)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let sts = named(&splits_dir, "st_");
+        let v11s = named(&staging, "project_stat_splits_v11_");
+        let ([st], [v11]) = (sts.as_slice(), v11s.as_slice()) else {
+            anyhow::bail!("control: the first load writes one st_ row and one v11 slice, found {sts:?} and {v11s:?}");
+        };
+        let st_usable = |p: &Path| {
+            fs::read(p)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<ShmCachedFileSplit>(&b).ok())
+                .is_some_and(|c| !c.src_blake3.is_empty())
+        };
+        let v11_usable = |p: &Path| {
+            fs::read(p)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Vec<ShmCachedFileSplit>>(&b).ok())
+                .is_some_and(|v| v.len() == paths.len())
+        };
+        assert!(st_usable(st) && v11_usable(v11), "control: the first load's names are usable");
+        // The production read, not this test's copy of its rule: a load over a usable slice
+        // returns before any write, so the slice keeps its inode and mtime.
+        let served_without_rewrite = |p: &Path| -> Result<bool> {
+            use std::os::unix::fs::MetadataExt;
+            let before = fs::symlink_metadata(p)?;
+            load_and_split_files_with_hashes_cached(&store, &paths)?;
+            let after = fs::symlink_metadata(p)?;
+            Ok(after.ino() == before.ino() && after.modified()? == before.modified()?)
+        };
+        for (case, st_bytes, v11_bytes) in [
+            ("unparsable names", b"not json".as_slice(), b"not json".as_slice()),
+            ("a wrong-length slice and an empty row", b"{}".as_slice(), b"[]".as_slice()),
+        ] {
+            fs::write(st, st_bytes)?;
+            fs::write(v11, v11_bytes)?;
+            assert!(!st_usable(st) && !v11_usable(v11), "control: {case} are unusable");
+            load_and_split_files_with_hashes_cached(&store, &paths)?;
+            assert!(st_usable(st), "{case}: the st_ row is replaced by a usable one in one load");
+            assert!(v11_usable(v11), "{case}: the v11 slice is replaced by a usable one in one load");
+            assert!(served_without_rewrite(v11)?, "{case}: the replaced slice serves the next load without a rewrite");
+        }
+        Ok(())
+    }
+
     /// Degraded hash lists never persist: the belt entry is unique to its one call, so a
     /// row keyed or stamped with it can never be matched again. The split records the
     /// degrade AT FOLD TIME (the hashes are one-way after that), and the one shm-split

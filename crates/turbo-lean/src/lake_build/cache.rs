@@ -2831,6 +2831,10 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             if let Some(ref sp) = results[idx] {
                 let st_hash = compute_single_stat_hash(&pk, ms, mn, sz);
                 let st_path = splits_dir.join(format!("st_{}.json", &st_hash[..24]));
+                // The existence probe only spares a redundant write when nothing was
+                // recomputed. It cannot keep an unusable name: this function never reads
+                // `st_` rows, and their readers (the stat loaders) rewrite a row they could
+                // not use on their own miss.
                 if !crate::shm_cache::staging_exists_nofollow(&st_path) || !new_splits.is_empty() {
                     // Through the shm-split persist gate, which carries the degrade skip,
                     // like every other writer.
@@ -2865,6 +2869,8 @@ pub(crate) fn split_and_audit_with_hashes_cached(
         let stat_p = store
             .fast_staging_dir()
             .join(format!("project_stat_splits_v11_{}.json", &stat_hash[..24]));
+        // As for the `st_` rows above: the probe spares a redundant write, and the slice's
+        // one reader, the batch stat loader, rewrites a slice it could not use.
         if !crate::shm_cache::staging_exists_nofollow(&stat_p) || !new_splits.is_empty() {
             let rows: Vec<(&str, &splitter::SplitResult, &[String])> = results
                 .iter()
