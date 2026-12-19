@@ -1794,11 +1794,12 @@ mod check_ownership {
         Ok(())
     }
 
-    /// An explicit lean path carrying the NUL sentinel mints the invalid-caller degrade, in
-    /// the search key and in the hash list a split reads `deps_degraded` from. Control: a
-    /// NUL-free relative non-dir entry still drops without degrading.
+    /// An explicit lean path carrying the NUL sentinel mints the remote-sentinel degrade (its
+    /// own reason, never the caller's `LEAN_PATH`), in the search key and in the hash list a
+    /// split records its reason from. Control: a NUL-free relative non-dir entry still drops
+    /// without degrading.
     #[test]
-    fn explicit_sentinel_lean_path_mints_the_invalid_caller_degrade() {
+    fn explicit_sentinel_lean_path_mints_the_remote_sentinel_degrade() {
         let _env_guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1814,8 +1815,8 @@ mod check_ownership {
         let (dirs, key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(sentinel));
         assert_eq!(
             degrade_reason_in(&key),
-            Some(DegradeReason::InvalidCallerLeanPath.as_str()),
-            "the sentinel as an explicit lean path must mint the invalid-caller degrade: {key:?}"
+            Some("remote_search_path_sentinel"),
+            "the sentinel as an explicit lean path must mint the remote-sentinel degrade: {key:?}"
         );
         assert!(dirs.is_empty(), "a degraded resolve serves no dirs: {dirs:?}");
         let hashes = compute_imported_olean_interface_hashes(
@@ -1825,8 +1826,8 @@ mod check_ownership {
         );
         assert_eq!(
             hashes.iter().find_map(|h| degrade_reason_in(h)),
-            Some(DegradeReason::InvalidCallerLeanPath.as_str()),
-            "the hash list under an explicit sentinel must carry the invalid-caller reason: {hashes:?}"
+            Some("remote_search_path_sentinel"),
+            "the hash list under an explicit sentinel must carry the remote-sentinel reason: {hashes:?}"
         );
     }
 
@@ -2023,6 +2024,7 @@ mod check_ownership {
             "invalid_caller_lean_path",
             "invalid_project_lib_dirs",
             "invalid_caller_lean_path_entry",
+            "remote_search_path_sentinel",
         ];
         assert_eq!(DegradeReason::ALL.map(DegradeReason::as_str), wire);
         assert_eq!(KNOWN_DEGRADE_REASONS, wire);

@@ -727,18 +727,25 @@ pub(crate) fn key_carries_degrade(key: &str) -> bool {
 /// one a deliberate act.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DegradeReason {
-    /// Every `caller_lean_path_utf8` failure, which is more than UTF-8: a separator the
-    /// resolution introduced, and a relative entry with no caller cwd to anchor it.
+    /// Every failure of the caller's own `LEAN_PATH` read (`caller_lean_path_utf8`), which
+    /// is more than UTF-8: a separator the resolution introduced, and a relative entry with
+    /// no caller cwd to anchor it.
     InvalidCallerLeanPath,
     InvalidProjectLibDirs,
     InvalidCallerLeanPathEntry,
+    /// The explicit search path is the remote resolver's sentinel, its in-band answer for a
+    /// remote search path that did not resolve. The cause is whatever the resolver's own
+    /// warning named (the caller's value, the project's dirs, a store read), so this names
+    /// the sentinel and points there, never at the caller's `LEAN_PATH`.
+    RemoteSearchPathSentinel,
 }
 
 impl DegradeReason {
-    pub(crate) const ALL: [DegradeReason; 3] = [
+    pub(crate) const ALL: [DegradeReason; 4] = [
         DegradeReason::InvalidCallerLeanPath,
         DegradeReason::InvalidProjectLibDirs,
         DegradeReason::InvalidCallerLeanPathEntry,
+        DegradeReason::RemoteSearchPathSentinel,
     ];
 
     /// The persisted spelling. Wire and store format: never edit a returned string.
@@ -747,6 +754,7 @@ impl DegradeReason {
             DegradeReason::InvalidCallerLeanPath => "invalid_caller_lean_path",
             DegradeReason::InvalidProjectLibDirs => "invalid_project_lib_dirs",
             DegradeReason::InvalidCallerLeanPathEntry => "invalid_caller_lean_path_entry",
+            DegradeReason::RemoteSearchPathSentinel => "remote_search_path_sentinel",
         }
     }
 
@@ -770,10 +778,11 @@ impl std::fmt::Display for DegradeReason {
 /// parse names only these, so a marked string whose second segment is a digest (a
 /// derivation's re-prepended marker) reads as unknown, never as a cause.
 #[cfg(test)]
-pub(crate) const KNOWN_DEGRADE_REASONS: [&str; 3] = [
+pub(crate) const KNOWN_DEGRADE_REASONS: [&str; 4] = [
     DegradeReason::InvalidCallerLeanPath.as_str(),
     DegradeReason::InvalidProjectLibDirs.as_str(),
     DegradeReason::InvalidCallerLeanPathEntry.as_str(),
+    DegradeReason::RemoteSearchPathSentinel.as_str(),
 ];
 
 /// The reason named for a marked string whose reason segment is none of the known tags
@@ -940,24 +949,26 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
         }
     };
     let caller_lp = match lean_path.filter(|s| !s.is_empty()) {
-        // An explicit value takes the env read's whole-value rule (`caller_lean_path_utf8`,
-        // `anchor_lean_path_str`): no NUL. The NUL-delimited remote search-path sentinel is
-        // that refused read in band, so it degrades rather than dropping under a healthy key.
-        Some(s) if crate::module_builder::is_invalid_lean_path(s) => Err(anyhow::anyhow!(
-            "non-UTF8 LEAN_PATH is unsupported (the value carries a NUL byte, as the remote search-path sentinel does)"
+        // An explicit value that is (or carries) the remote resolver's sentinel is that
+        // resolver's in-band failure answer, never a search path, so it degrades rather
+        // than dropping under a healthy key. It degrades under its own reason: the cause is
+        // whatever the resolver's own warning already named, and the caller may have set no
+        // LEAN_PATH at all.
+        Some(s) if crate::module_builder::is_invalid_lean_path(s) => Err((
+            DegradeReason::RemoteSearchPathSentinel,
+            anyhow::anyhow!(
+                "the explicit search path is the remote resolver's sentinel; the resolver's own warning names why the remote search path did not resolve"
+            ),
         )),
         Some(s) => Ok(Some(s.to_string())),
-        None => crate::module_builder::caller_lean_path_utf8(),
+        None => crate::module_builder::caller_lean_path_utf8()
+            .map_err(|e| (DegradeReason::InvalidCallerLeanPath, e)),
     };
     let lp_owned = match caller_lp {
         Ok(v) => v,
-        Err(e) => {
-            warn_degrade(DegradeReason::InvalidCallerLeanPath, &e);
-            return (
-                Vec::new(),
-                invalid_search_dirs_key(DegradeReason::InvalidCallerLeanPath),
-                None,
-            );
+        Err((reason, e)) => {
+            warn_degrade(reason, &e);
+            return (Vec::new(), invalid_search_dirs_key(reason), None);
         }
     };
     // An empty dir is the no-project state: it never mints a `ProjectDir`, so split and
