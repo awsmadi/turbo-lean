@@ -1622,10 +1622,11 @@ fn test_untrusted_cut_replay_marked_key_stores_nothing() {
     // both write belts go (the replay's own key skip and the batch entrance's marked-key
     // filter). The replay's hit probe reads these same two tables by key with no key
     // filter, so a repeat replay of the marked items would verify again; no second
-    // sandboxed replay is needed to show it. Control: the same counts over the healthy key
-    // the control replay stored find its rows.
-    let (label, source) = &shards[0];
-    let healthy_key = untrusted_cut_store_key(CUTS_TOOLCHAIN, &[], CUTS_PREFIX, label, source);
+    // sandboxed replay is needed to show it. Control: the same counts over the key the
+    // control replay stored under find its rows. That key is the control item's own: the
+    // key hashes the import list it was built over (`fixture-nonce`), so a key rebuilt over
+    // no imports names a row nobody wrote.
+    let healthy_key = control_items[0].1.clone();
     let marked_key = &items[0].1;
     let rows_under = |key: &str| -> (i64, i64) {
         let count = |sql: &str| -> i64 {
