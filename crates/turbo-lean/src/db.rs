@@ -3195,7 +3195,7 @@ impl TurboStore {
                 let fencing_token = base_fencing_token + (idx as i64) + 1;
                 let rel_path = format!("thm:{}", row.decl_name);
                 let manifest_hash =
-                    Self::action_output_manifest_hash(&rel_path, &row.blob_hash);
+                    Self::action_output_manifest_hash(std::iter::once((rel_path.as_str(), row.blob_hash.as_str())));
                 let hit_inc = if lease_action_key == Some(row.action_key.as_str()) {
                     waiters
                 } else {
@@ -3411,14 +3411,8 @@ impl TurboStore {
                 );
             }
         }
-        let mut manifest_hasher = blake3::Hasher::new();
-        for o in outputs {
-            manifest_hasher.update(o.rel_path.as_bytes());
-            manifest_hasher.update(b":");
-            manifest_hasher.update(o.blob_hash.as_bytes());
-            manifest_hasher.update(b"\n");
-        }
-        let manifest_hash = manifest_hasher.finalize().to_hex().to_string();
+        let manifest_hash =
+            Self::action_output_manifest_hash(outputs.iter().map(|o| (o.rel_path.as_str(), o.blob_hash.as_str())));
         let waiters = self.seal_singleflight_waiters(&lease.action_key);
 
         let now = now_unix();
@@ -3515,14 +3509,19 @@ impl TurboStore {
         Ok((act_updated > 0).then_some(manifest_hash))
     }
 
-    /// The stored arm's answer in `publish_action_with_blob`: the action's one-line
-    /// output manifest (`rel_path:blob_hash\n`) digested.
-    fn action_output_manifest_hash(rel_path: &str, blob_hash: &str) -> String {
+    /// The one definition of an action's output-manifest hash: per output, IN THE GIVEN
+    /// ORDER, the bytes `rel_path` `:` `blob_hash` `\n`, digested with blake3 and written
+    /// as hex. Every publisher calls this. The bytes are persisted in action rows and
+    /// attested in pack manifests, so they must never change: no sorting and no other
+    /// framing, and a caller that wants a canonical order must sort before calling.
+    fn action_output_manifest_hash<'a>(outputs: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
         let mut manifest_hasher = blake3::Hasher::new();
-        manifest_hasher.update(rel_path.as_bytes());
-        manifest_hasher.update(b":");
-        manifest_hasher.update(blob_hash.as_bytes());
-        manifest_hasher.update(b"\n");
+        for (rel_path, blob_hash) in outputs {
+            manifest_hasher.update(rel_path.as_bytes());
+            manifest_hasher.update(b":");
+            manifest_hasher.update(blob_hash.as_bytes());
+            manifest_hasher.update(b"\n");
+        }
         manifest_hasher.finalize().to_hex().to_string()
     }
 
@@ -3555,7 +3554,7 @@ impl TurboStore {
         let size = bytes.len() as i64;
         let staged_opt = self.prestage_cas_if_needed(&dest, &blob_hash, bytes, true)?;
         // The one definition of the manifest bytes (`action_output_manifest_hash`).
-        let manifest_hash = Self::action_output_manifest_hash(rel_path, &blob_hash);
+        let manifest_hash = Self::action_output_manifest_hash(std::iter::once((rel_path, blob_hash.as_str())));
         let waiters = self.seal_singleflight_waiters(&lease.action_key);
 
         let now = now_unix();
@@ -4231,14 +4230,8 @@ impl TurboStore {
                 anyhow::bail!("Refusing to publish ingested action {action_key}: CAS blob {} ({}) missing or torn on disk", o.blob_hash, o.rel_path);
             }
         }
-        let mut manifest_hasher = blake3::Hasher::new();
-        for o in outputs {
-            manifest_hasher.update(o.rel_path.as_bytes());
-            manifest_hasher.update(b":");
-            manifest_hasher.update(o.blob_hash.as_bytes());
-            manifest_hasher.update(b"\n");
-        }
-        let manifest_hash = manifest_hasher.finalize().to_hex().to_string();
+        let manifest_hash =
+            Self::action_output_manifest_hash(outputs.iter().map(|o| (o.rel_path.as_str(), o.blob_hash.as_str())));
         let waiters = if lease_opt.is_some() {
             self.seal_singleflight_waiters(action_key)
         } else {
@@ -9578,6 +9571,33 @@ mod tests {
         drop(lease);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// The output-manifest hash is persisted in action rows and attested in pack
+    /// manifests, so its bytes are pinned here against a hasher written out in the test:
+    /// per output, in the given order, `rel_path:blob_hash\n`. Two orders of the same pair
+    /// set give two hashes, so the helper never sorts.
+    #[test]
+    fn action_output_manifest_hash_pins_its_bytes_and_order() {
+        let by_hand = |pairs: &[(&str, &str)]| {
+            let mut h = blake3::Hasher::new();
+            for (rel, blob) in pairs {
+                h.update(rel.as_bytes());
+                h.update(b":");
+                h.update(blob.as_bytes());
+                h.update(b"\n");
+            }
+            h.finalize().to_hex().to_string()
+        };
+        let helper = |pairs: &[(&str, &str)]| TurboStore::action_output_manifest_hash(pairs.iter().copied());
+        let one = [("thm:Demo.decl", "aa11")];
+        assert_eq!(helper(&one), by_hand(&one), "one output");
+        let ab = [("lib/A.olean", "11aa"), ("lib/B.olean", "22bb")];
+        let ba = [("lib/B.olean", "22bb"), ("lib/A.olean", "11aa")];
+        assert_eq!(helper(&ab), by_hand(&ab), "two outputs, given order");
+        assert_eq!(helper(&ba), by_hand(&ba), "two outputs, the other order");
+        assert_ne!(helper(&ab), helper(&ba), "the helper hashes in caller order and never sorts");
+        assert_eq!(helper(&[]), blake3::hash(b"").to_hex().to_string(), "no outputs is the empty digest");
     }
 
     /// A marked worktree publish answers before the publication guard: it answers `None`
