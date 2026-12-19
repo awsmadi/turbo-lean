@@ -7042,7 +7042,9 @@ fn seed_base_statement_dependencies(
         let checkout = base_project.join(&packages_dir).join(
             crate::module_builder::module_name_to_rel_slash(&mp.name).replace('/', ".")
         );
-        let prefix = target.strip_prefix(&checkout)?;
+        let prefix = target.strip_prefix(&checkout).with_context(|| {
+            format!("Unsupported base Git dependency directory for {}", mp.name)
+        })?;
         anyhow::ensure!(!prefix.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")),
             "Invalid package directory for {}", mp.name);
         ensure_statement_snapshot_path(base_project, &checkout)?;
