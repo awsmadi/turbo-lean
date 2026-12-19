@@ -5963,6 +5963,14 @@ pub(crate) fn batch_import_pack_metadata_with_domain(
             "UPDATE blobs SET trust_domain = 'trusted', last_accessed = ?2 WHERE blob_hash = ?1",
         )?;
         for act in actions {
+            // An import is a publisher too: a trusted import over changed outputs drops the
+            // claims about the outputs it replaces, the rule every publisher applies.
+            drop_stale_attestations_before_publish(
+                &tx,
+                &act.action_key,
+                &act.output_manifest_hash,
+                td,
+            )?;
             let _ = ins_act.execute(params![
                 act.action_key,
                 act.toolchain_githash,
@@ -9668,6 +9676,38 @@ mod tests {
         assert_eq!(attestations(&store, "blob_changed")?, 1, "control: a same-outputs republish keeps the claim");
         assert!(store.publish_action_with_blob(&lease("blob_changed", "expr_shard")?, b"receipt-b", "expr_shard", "thm:x", 1, "trusted")?.is_some());
         assert_eq!(attestations(&store, "blob_changed")?, 0, "publish_action_with_blob: the claim about A must not survive onto B");
+
+        // The pack import.
+        let imported = |out: &BlobEntry, manifest: &str| ActionRecord {
+            action_key: "pack_changed".into(),
+            toolchain_githash: "tc".into(),
+            kind: "module_full".into(),
+            status: "completed".into(),
+            fencing_token: 0,
+            output_manifest_hash: manifest.into(),
+            duration_ms: 1,
+            peak_pss_bytes: 0,
+            heartbeats: 0,
+            trust_domain: "trusted".into(),
+            outputs: vec![out.clone()],
+        };
+        let import = |st: &mut TurboStore, out: &BlobEntry, manifest: &str, domain: &str| {
+            st.batch_import_pack_metadata_with_domain(&[], &[imported(out, manifest)], domain)
+        };
+        import(&mut store, &out_a, "pack-manifest-a", "trusted")?;
+        attest(&store, "pack_changed")?;
+        import(&mut store, &out_a, "pack-manifest-a", "trusted")?;
+        assert_eq!(attestations(&store, "pack_changed")?, 1, "control: a same-outputs import keeps the claim");
+        import(&mut store, &out_untrusted, "pack-manifest-untrusted", "untrusted")?;
+        assert_eq!(attestations(&store, "pack_changed")?, 1, "control: an untrusted import refused over the trusted row drops nothing");
+        import(&mut store, &out_b, "pack-manifest-b", "trusted")?;
+        let manifest: String = store.conn.query_row(
+            "SELECT output_manifest_hash FROM actions WHERE action_key = 'pack_changed'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(manifest, "pack-manifest-b", "precondition: the import replaced A with B");
+        assert_eq!(attestations(&store, "pack_changed")?, 0, "pack import: the claim about A must not survive onto B");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
