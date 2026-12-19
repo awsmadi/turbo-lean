@@ -997,6 +997,15 @@ pub(crate) fn apply_global_cli_env(cli: &Cli) {
     }
 }
 
+/// Warn, once per run, about a user telemetry config the policy just read that does not
+/// parse (read line by line) or whose `telemetry` is not a table (ignored), so neither is
+/// read in silence (`mcp::telemetry_config_warning`).
+fn warn_about_user_telemetry_config(policy: &mcp::EffectiveTelemetryPolicy) {
+    if let Some(warning) = mcp::telemetry_config_warning(&policy.user_config_path) {
+        eprintln!("turbo-lean: warning: {warning}");
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     module_builder::ensure_caller_lean_path_utf8()?;
     let run_setup_started = std::time::Instant::now();
@@ -1121,6 +1130,7 @@ fn run(cli: Cli) -> Result<()> {
         && std::env::var("TURBO_LEAN_TELEMETRY").is_err()
     {
         let pol = mcp::resolve_telemetry_policy_with_trust(tel_dir, trust_proj_toml);
+        warn_about_user_telemetry_config(&pol);
         if !pol.enabled {
             std::env::set_var("TURBO_LEAN_TELEMETRY", "off");
             std::env::set_var("LEAN_NATIVE_TELEMETRY", "off");
@@ -1132,10 +1142,12 @@ fn run(cli: Cli) -> Result<()> {
         } else if pol.mode == "local" {
             std::env::set_var("TURBO_LEAN_TELEMETRY", "local");
         }
-    } else if !is_telemetry_cmd
-        && !mcp::resolve_telemetry_policy_with_trust(tel_dir, trust_proj_toml).enabled
-    {
-        std::env::set_var("LEAN_NATIVE_TELEMETRY", "off");
+    } else if !is_telemetry_cmd {
+        let pol = mcp::resolve_telemetry_policy_with_trust(tel_dir, trust_proj_toml);
+        warn_about_user_telemetry_config(&pol);
+        if !pol.enabled {
+            std::env::set_var("LEAN_NATIVE_TELEMETRY", "off");
+        }
     }
 
     if let Commands::Telemetry {

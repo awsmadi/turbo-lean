@@ -449,15 +449,21 @@ pub fn resolve_telemetry_policy_with_trust(
 }
 
 /// Update or insert `[telemetry]` in a TOML config string while preserving all other
-/// sections. `Err` names why the file cannot take the update without ceasing to parse
-/// (`shm_cache::upsert_toml_section`); nothing is to be written then.
+/// settings, in the file's own spelling of the table (`shm_cache::upsert_toml_section_with`).
+///
+/// Opting out never fails: an update that leaves remote telemetry off (`disable`, `local`,
+/// `metrics`) replaces a value no reader reads as settings where one stands in the way
+/// (`telemetry = "off"`, a `[[telemetry]]` array), reporting it (`Upserted::replaced`).
+/// Turning remote telemetry on over such a value is refused instead, so nothing the user
+/// wrote is overwritten to opt them in. `Err` names why nothing is to be written.
 pub fn upsert_telemetry_toml_section(
     existing: &str,
     enabled: bool,
     remote: bool,
     mode: &str,
-) -> Result<String, String> {
-    crate::shm_cache::upsert_toml_section(
+) -> Result<crate::shm_cache::Upserted, String> {
+    use crate::shm_cache::NonTableValue;
+    crate::shm_cache::upsert_toml_section_with(
         existing,
         "telemetry",
         &[
@@ -465,7 +471,35 @@ pub fn upsert_telemetry_toml_section(
             ("remote", remote.to_string()),
             ("mode", format!("\"{}\"", mode)),
         ],
+        if remote {
+            NonTableValue::Refuse
+        } else {
+            NonTableValue::Replace
+        },
     )
+}
+
+/// A warning about the telemetry config at `path`, `None` when there is none to give: a file
+/// the TOML parser rejects (its settings are read line by line), or a `telemetry` value that
+/// is not a table (it is ignored, so it neither opts in nor out).
+pub fn telemetry_config_warning(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    if let Some(why) = crate::shm_cache::toml_parse_failure(&text) {
+        return Some(format!(
+            "{} does not parse as TOML ({why}), so its settings are read line by line, where a \
+             setting counts only as a `key = value` line under a plain `[table]` header",
+            path.display()
+        ));
+    }
+    let doc: toml::Table = text.parse().ok()?;
+    let value = doc.get("telemetry").filter(|v| !v.is_table())?;
+    Some(format!(
+        "{}: `telemetry` is {}, not a table, so it is ignored and does not turn telemetry off; \
+         telemetry settings go under a `[telemetry]` header (`turbo-lean telemetry disable` \
+         writes one)",
+        path.display(),
+        crate::shm_cache::toml_value_shape("telemetry", value)
+    ))
 }
 
 /// CLI handler for `turbo-lean telemetry <status|enable|disable|local>`.
@@ -505,23 +539,20 @@ pub fn run_telemetry_command(
                     cfg_path.display()
                 )
             })?;
-        fs::write(&cfg_path, updated)
+        fs::write(&cfg_path, &updated.text)
             .with_context(|| format!("Failed to write {}", cfg_path.display()))?;
+        for was in &updated.replaced {
+            eprintln!(
+                "turbo-lean: note: {}: replaced `{was}`, which no reader read as a setting",
+                cfg_path.display()
+            );
+        }
     }
 
     let policy = resolve_telemetry_policy(project_dir);
-    // A config the TOML parser rejects is read line by line; say so for each file read.
     for path in std::iter::once(&policy.user_config_path).chain(&policy.project_config_path) {
-        let failure = fs::read_to_string(path)
-            .ok()
-            .and_then(|text| crate::shm_cache::toml_parse_failure(&text));
-        if let Some(why) = failure {
-            eprintln!(
-                "warning: {} does not parse as TOML ({why}), so its settings are read line by \
-                 line, where a setting counts only as a `key = value` line under a plain \
-                 `[table]` header",
-                path.display()
-            );
+        if let Some(warning) = telemetry_config_warning(path) {
+            eprintln!("turbo-lean: warning: {warning}");
         }
     }
     if json_mode {
@@ -1903,10 +1934,10 @@ fn agent_step_needs_isolated_policy(file: &Path, project_dir: Option<&Path>) -> 
     let canon_target = target_proj
         .canonicalize()
         .unwrap_or_else(|_| target_proj.clone());
-    // Fail closed on malformed target `turbo-lean.toml`, matching CLI `agent-step`. This is
-    // the one policy for a file the TOML parser rejects: a step that takes trust settings
-    // from it refuses it, so the line-by-line readers never read it here; everywhere else
-    // the readers walk it and the doctor says so (`shm_cache::toml_value`).
+    // Fail closed on malformed target `turbo-lean.toml`, matching CLI `agent-step`. This check
+    // refuses a file the TOML parser rejects, so the line-by-line readers never read its
+    // trust lists here; the CLI's own config read walks such a file after printing the
+    // doctor's warning (`shm_cache::toml_value` lists where each happens).
     let config = match crate::splitter::read_project_config(&canon_target, None)? {
         Some(raw) => {
             toml::from_str::<toml::Value>(&raw).with_context(|| {
@@ -6141,9 +6172,11 @@ mod tests {
     }
 
     /// `turbo-lean telemetry` never leaves a user config the TOML parser accepted in a state
-    /// it rejects. Over a table set without a plain `[telemetry]` header, a new header
-    /// would define it twice, so the command refuses, saying why, and leaves the file as it
-    /// was, its setting still read; over a plain header the setting is rewritten in place.
+    /// it rejects, and writes the table in the file's own spelling: over an inline table,
+    /// dotted keys or a quoted header, `enable` and then `disable` each take effect, the
+    /// spelling and the other tables kept. Over a value no reader reads (`telemetry =
+    /// "off"`), `enable` is refused, naming what is there, and leaves the file as it was,
+    /// while `disable` replaces it.
     #[test]
     fn telemetry_command_never_leaves_a_user_config_that_does_not_parse() {
         let _guard = crate::pack::tests::env_test_lock()
@@ -6153,58 +6186,119 @@ mod tests {
         let proj_dir = env_scope.root.join("proj");
         fs::create_dir_all(&proj_dir).unwrap();
         let cfg = env_scope.root.join("user_config.toml");
-        for original in [
-            "telemetry = { enabled = false }\n[axioms]\nallow = [\"x\"]\n",
-            "telemetry.enabled = false\n",
-            "[\"telemetry\"]\nenabled = false\n",
-        ] {
-            fs::write(&cfg, original).unwrap();
-            let result = run_telemetry_command("enable", Some(&proj_dir), true);
+        let parses = |what: &str| {
             let after = fs::read_to_string(&cfg).unwrap();
             assert!(
                 after.parse::<toml::Table>().is_ok(),
-                "the command left a user config that does not parse:\n{after}"
+                "{what} left a user config that does not parse:\n{after}"
             );
-            assert_eq!(
-                after, original,
-                "a refused update leaves the file as it was"
-            );
-            let error = format!(
-                "{:#}",
-                result.expect_err("an update the file cannot take is refused")
-            );
+            after
+        };
+        for (original, spelling) in [
+            (
+                "telemetry = { enabled = false }\n[axioms]\nallow = [\"x\"]\n",
+                "telemetry = {",
+            ),
+            (
+                "telemetry.enabled = false\n[axioms]\nallow = [\"x\"]\n",
+                "telemetry.enabled",
+            ),
+            (
+                "[\"telemetry\"]\nenabled = false\n[axioms]\nallow = [\"x\"]\n",
+                "[\"telemetry\"]",
+            ),
+        ] {
+            fs::write(&cfg, original).unwrap();
+            run_telemetry_command("enable", Some(&proj_dir), true)
+                .unwrap_or_else(|e| panic!("enable over {original:?}: {e:#}"));
+            let after = parses("enable");
             assert!(
-                error.contains("set without a plain `[telemetry]` header")
-                    && error.contains("the file is unchanged"),
-                "{error}"
+                after.contains(spelling) && after.contains("[axioms]"),
+                "{after}"
             );
-            assert!(
-                !resolve_telemetry_policy(Some(&proj_dir)).enabled,
-                "the setting the file holds is still read: {original}"
-            );
+            assert!(resolve_telemetry_policy(Some(&proj_dir)).remote, "{after}");
+            run_telemetry_command("disable", Some(&proj_dir), true)
+                .unwrap_or_else(|e| panic!("disable over {original:?}: {e:#}"));
+            let after = parses("disable");
+            let policy = resolve_telemetry_policy(Some(&proj_dir));
+            assert!(!policy.enabled && !policy.remote, "{after}");
         }
-        fs::write(
-            &cfg,
-            "[telemetry]\nenabled = true\n[axioms]\nallow = [\"x\"]\n",
-        )
-        .unwrap();
-        run_telemetry_command("disable", Some(&proj_dir), true).unwrap();
-        let after = fs::read_to_string(&cfg).unwrap();
-        let doc: toml::Table = after
-            .parse()
-            .unwrap_or_else(|e| panic!("the result stays valid TOML ({e}):\n{after}"));
-        assert_eq!(
-            doc.get("telemetry")
-                .and_then(|t| t.get("enabled"))
-                .and_then(toml::Value::as_bool),
-            Some(false),
-            "{after}"
+        let scalar = "telemetry = \"off\"\n[axioms]\nallow = [\"x\"]\n";
+        fs::write(&cfg, scalar).unwrap();
+        let error = format!(
+            "{:#}",
+            run_telemetry_command("enable", Some(&proj_dir), true)
+                .expect_err("turning remote on over a value no reader reads is refused")
         );
         assert!(
-            doc.get("axioms").is_some(),
-            "other tables are kept:\n{after}"
+            error.contains("`telemetry` is a string") && error.contains("the file is unchanged"),
+            "{error}"
         );
-        assert!(!resolve_telemetry_policy(Some(&proj_dir)).enabled);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), scalar);
+        run_telemetry_command("disable", Some(&proj_dir), true).unwrap();
+        let after = parses("disable");
+        assert!(after.contains("[axioms]"), "{after}");
+        assert!(
+            !resolve_telemetry_policy(Some(&proj_dir)).enabled,
+            "{after}"
+        );
+    }
+
+    /// Opting out never fails. For every spelling of a user config, those that turn remote
+    /// telemetry on included (checked first), each update that leaves remote off
+    /// (`disable`, `local`, `metrics`) succeeds and takes effect, and a config that parsed
+    /// still parses. A refused opt-out that leaves a user opted in fails this cell.
+    #[test]
+    fn telemetry_opt_out_never_fails() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_scope = ScopedTelemetryTestEnv::new("opt_out");
+        let proj_dir = env_scope.root.join("proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let cfg = env_scope.root.join("user_config.toml");
+        // (config, whether it turns remote telemetry on)
+        let configs = [
+            ("[telemetry]\nremote = true\nsink = \"x\"\n", true),
+            ("[ telemetry ]\nremote = true\n", true),
+            ("telemetry = { remote = true }\n", true),
+            ("telemetry.remote = true\n", true),
+            ("[\"telemetry\"]\nremote = true\n", true),
+            ("[telemetry]\n\"remote\" = true\n", true),
+            (
+                "[telemetry.sink]\nurl = \"x\"\n[telemetry]\nremote = true\n",
+                true,
+            ),
+            ("[telemetry]\nremote = true\nbroken\n", true),
+            ("telemetry = \"off\"\n", false),
+            ("[[telemetry]]\nremote = true\n", false),
+            ("[telemetry.remote]\nk = 1\n", false),
+            ("", false),
+        ];
+        for (config, opts_in) in configs {
+            for action in ["disable", "local", "metrics"] {
+                let original = format!("{config}[axioms]\nallow = [\"x\"]\n");
+                fs::write(&cfg, &original).unwrap();
+                if opts_in {
+                    assert!(
+                        resolve_telemetry_policy(Some(&proj_dir)).remote,
+                        "the cell must start opted in:\n{original}"
+                    );
+                }
+                run_telemetry_command(action, Some(&proj_dir), true).unwrap_or_else(|e| {
+                    panic!("opting out (`{action}`) failed over:\n{original}\n{e:#}")
+                });
+                let after = fs::read_to_string(&cfg).unwrap();
+                if original.parse::<toml::Table>().is_ok() {
+                    assert!(after.parse::<toml::Table>().is_ok(), "{action}:\n{after}");
+                }
+                let policy = resolve_telemetry_policy(Some(&proj_dir));
+                assert!(!policy.remote, "`{action}` left remote on:\n{after}");
+                if action == "disable" {
+                    assert!(!policy.enabled, "`disable` left telemetry on:\n{after}");
+                }
+            }
+        }
     }
 
     #[test]
