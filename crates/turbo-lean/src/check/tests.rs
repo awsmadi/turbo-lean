@@ -6194,3 +6194,122 @@ fn remote_for_kernel_drops_the_remote_before_any_arm() {
         Some(url)
     );
 }
+
+/// `check --decl --allow-sorry` stores a receipt only on a STRICT verdict. The divergence
+/// case: a `partial def` in the target's prefix whose body reaches an imported sorry. The
+/// modulo-sorry check passes it with no sorry reported (the prefix run's own sorry list is
+/// dropped, and the final run's prefix scan skips the auxiliary `loopF._unsafe_rec`, while
+/// the opaque `loopF` is clean), but the strict check refuses it, so nothing may be stored.
+/// A clean decl in another file is the control that this test can see a store at all.
+#[test]
+fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
+    let tmp_dir = fixture_root.join(format!(
+        "turbo_check_strict_first_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Dep"))?;
+    fs::create_dir_all(proj.join("Mod"))?;
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"strict_first_pkg\"\ndefaultTargets = [\"Dep\"]\n\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
+    )?;
+    fs::write(
+        proj.join("Dep/Helper.lean"),
+        "def helperBad (n : Nat) : Bool := sorry\n",
+    )?;
+    let loop_file = proj.join("Mod/Loop.lean");
+    fs::write(
+        &loop_file,
+        "import Dep.Helper\npartial def loopF (n : Nat) : Nat := if helperBad n then loopF (n + 1) else n\ntheorem loopF_refl : loopF 0 = loopF 0 := rfl\n",
+    )?;
+    let clean_file = proj.join("Mod/Clean.lean");
+    fs::write(&clean_file, "theorem clean_thm : 2 + 2 = 4 := rfl\n")?;
+
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
+    else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        // `Dep` holds a sorry, which a trusted build refuses by design, so stock Lake builds
+        // it; the check only imports its `.olean`.
+        let cfg = crate::module_builder::resolve_project_config(&proj)?;
+        let lake_bin = cfg.lean_bin.parent().context("lean bin parent")?.join("lake");
+        let built = Command::new(&lake_bin)
+            .args(["build", "Dep.Helper"])
+            .env("SANDBOXED_ALLOW_RAW_LAKE", "1")
+            .current_dir(&proj)
+            .output()?;
+        anyhow::ensure!(
+            built.status.success(),
+            "stock lake build of Dep.Helper failed: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let mut check = |file: &Path, decl: &str| {
+            run_check_command_inner(
+                &mut store,
+                true,
+                true,
+                false,
+                false,
+                file.to_path_buf(),
+                Some(decl.to_string()),
+                proj.clone(),
+                None,
+                false,
+                None,
+                true,
+            )
+        };
+
+        // Control: a clean decl passes the strict check and is stored, so the store is
+        // observable here.
+        let clean = check(&clean_file, "clean_thm")?;
+        assert_eq!(clean["status"], "theorem_verified", "control: {clean}");
+        assert_eq!(clean["receipts_persisted"], true, "control: a strict pass stores: {clean}");
+        let clean_key = clean["shard_key"].as_str().context("control shard_key")?.to_string();
+
+        let looped = check(&loop_file, "loopF_refl")?;
+        assert_eq!(looped["status"], "theorem_verified", "the modulo check reports no sorry: {looped}");
+        assert_eq!(looped["used_sorry"], false, "{looped}");
+        assert_eq!(
+            looped["receipts_persisted"], false,
+            "a shard the strict check refuses is never stored: {looped}"
+        );
+        assert_eq!(
+            looped["receipts_persistence"], "not_due",
+            "the strict check reached its verdict, so the miss is policy, not uncertified: {looped}"
+        );
+        let looped_key = looped["shard_key"].as_str().context("shard_key")?.to_string();
+        drop(check);
+        assert!(
+            store.get_cached_action_no_hit_bump(&clean_key, "trusted")?.is_some(),
+            "control: the clean decl's trusted row exists"
+        );
+        assert!(
+            store.get_cached_action_no_hit_bump(&looped_key, "trusted")?.is_none(),
+            "no trusted row for the strict-refused decl"
+        );
+        Ok(())
+    }));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    match res {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}

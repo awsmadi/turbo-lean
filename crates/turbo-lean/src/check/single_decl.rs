@@ -4264,27 +4264,81 @@ pub(super) fn check_single_decl(
         let mut used_sorry = shard_has_sorry;
         let mut sorry_decls: Vec<String> = Vec::new();
 
-        let reply = crate::zygote::eval_with_zygote_pool_for_targets_modulo_sorry(
-            store,
-            toolchain,
-            &local_lean_path,
-            &env_vars,
-            Path::new(&lean_bin),
-            &full_shard_src,
-            &stub_targets,
-            Some(crate::zygote::remaining_timeout_ms(None, *t0)),
-            &file_lean_args,
-            true,
-        )
-        .with_context(|| {
-            format!(
-                "Zygote check failed for `{}` in {} (lines {}..={})",
-                target_decl,
-                file.display(),
-                shard.start_line,
-                shard.end_line
+        // Only a STRICT verdict certifies a shard, the rule the file arm keeps: a modulo-sorry
+        // pass that reports no sorry is not equivalent to a strict pass, because the worker
+        // forgives some sorry without recording it (a prefix run's own sorry list is dropped,
+        // and the final run re-collects prefix sorry by name only, skipping auxiliary names
+        // such as a partial def's `_unsafe_rec`). So a shard whose text has no sorry runs the
+        // strict check first and is stored only when it passes. Otherwise the modulo run gives
+        // the status and nothing is stored: `uncertified` when the strict check never reached
+        // a verdict (crashed, timed out or failed its import), policy otherwise.
+        let mut strict_unfinished = false;
+        let strict_pass_reply = if shard_has_sorry {
+            None
+        } else {
+            let strict_reply = crate::zygote::eval_with_zygote_pool_for_targets(
+                store,
+                toolchain,
+                &local_lean_path,
+                &env_vars,
+                Path::new(&lean_bin),
+                &full_shard_src,
+                &stub_targets,
+                Some(crate::zygote::remaining_timeout_ms(None, *t0)),
+                &file_lean_args,
             )
-        })?;
+            .with_context(|| {
+                format!(
+                    "Zygote strict check failed for `{}` in {} (lines {}..={})",
+                    target_decl,
+                    file.display(),
+                    shard.start_line,
+                    shard.end_line
+                )
+            })?;
+            strict_unfinished = super::single_file::strict_reply_unfinished(&strict_reply);
+            let strict_c_abi_sound = unsafe {
+                crate::splitter::turbo_spec_is_sound_decl_summary(
+                    0,
+                    0,
+                    0,
+                    if strict_reply.ok { 0 } else { 1 },
+                ) != 0
+            };
+            (strict_reply.import_ok
+                && strict_reply.ok
+                && !strict_reply.crashed
+                && !strict_reply.timed_out
+                && strict_c_abi_sound)
+                .then_some(strict_reply)
+        };
+        let strict_certified = strict_pass_reply.is_some();
+
+        // A strict pass is the reply of record; otherwise the modulo run answers.
+        let reply = match strict_pass_reply {
+            Some(strict_reply) => strict_reply,
+            None => crate::zygote::eval_with_zygote_pool_for_targets_modulo_sorry(
+                store,
+                toolchain,
+                &local_lean_path,
+                &env_vars,
+                Path::new(&lean_bin),
+                &full_shard_src,
+                &stub_targets,
+                Some(crate::zygote::remaining_timeout_ms(None, *t0)),
+                &file_lean_args,
+                true,
+            )
+            .with_context(|| {
+                format!(
+                    "Zygote check failed for `{}` in {} (lines {}..={})",
+                    target_decl,
+                    file.display(),
+                    shard.start_line,
+                    shard.end_line
+                )
+            })?,
+        };
         let c_abi_sound = unsafe {
             crate::splitter::turbo_spec_is_sound_decl_summary(0, 0, 0, if reply.ok { 0 } else { 1 })
                 != 0
@@ -4402,16 +4456,25 @@ pub(super) fn check_single_decl(
 
         let dur_ms = t0.elapsed().as_millis() as i64;
         // The arm's gate, split into its facts so the summary reports the same ones: the
-        // decl verified without a receipt (a hit returned above), a clean verify of a
+        // decl verified without a receipt (a hit returned above); a clean verify of a
         // certifiable file is the kind this arm stores (a sorry-bearing decl, or one in a
-        // file that is not clean for certification, never is, on any env), and the ONE
-        // degrade binding skips a storable one (a marked key would be refused at the
-        // entrance).
-        let storable = !used_sorry
+        // file that is not clean for certification, never is, on any env), but only on a
+        // strict verdict; a certifiable verify the strict check never finished is
+        // uncertified; and the ONE degrade binding skips a storable one (a marked key would
+        // be refused at the entrance).
+        let certifiable = !used_sorry
             && !shard_has_sorry
             && sorry_decls.is_empty()
             && split.hygiene.is_clean_for_certification();
+        let storable = certifiable && strict_certified;
+        let uncertified = certifiable && !strict_certified && strict_unfinished;
         let degraded = super::split_keys_degraded(split.deps_degraded(), [shard_key.as_str()]);
+        if uncertified {
+            eprintln!(
+                "[turbo-lean] warning: the strict check of `{}` did not finish (crashed, timed out or failed its import); it verified only modulo sorry, is not stored, and verifies again on the next run",
+                target_decl
+            );
+        }
         if storable && !degraded {
             let receipt = make_attested_shard_receipt_bytes(
                 target_decl,
@@ -4506,11 +4569,17 @@ pub(super) fn check_single_decl(
             "elapsed_ms": dur_ms
         });
         kernel_prov.insert_json_fields(&mut out_json);
-        super::note_receipts_outcome(
+        // The three classes this verify can fall into, read from the gate above: stored
+        // (a strict verdict), uncertified (`partial`: the strict check never finished) and
+        // policy (any other modulo-sorry verify, never stored on any env).
+        super::note_receipts_state(
             &mut out_json,
-            true,
-            storable,
-            degraded,
+            super::receipts_outcome_by_classes(
+                storable,
+                uncertified,
+                !storable && !uncertified,
+                degraded,
+            ),
             super::split_degrade_reason(split),
             file,
         );
