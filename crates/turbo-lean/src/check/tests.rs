@@ -647,18 +647,17 @@ fn directory_zero_miss_line_honors_the_persistence_note() {
         let mut fold = WholeRunsPersistence::default();
         fold.absorb_class(Some(run), &empty);
         let mut out = serde_json::json!({});
-        let persisted = note_directory_receipts(
+        let receipts = note_directory_receipts(
             &mut out,
             &fold,
             deferred,
             ShardBatchFacts::default(),
             subject,
-        )
-        .persisted;
+        );
         assert_eq!(
-            zero_miss_line(whole_misses, deferred, persisted, &fold),
+            zero_miss_line(whole_misses, deferred, &receipts),
             want,
-            "run={label} whole_misses={whole_misses} deferred={deferred} persisted={persisted}"
+            "run={label} whole_misses={whole_misses} deferred={deferred} receipts={receipts:?}"
         );
     }
     // A summary the fold could not read is a shortfall on the line too, though it is
@@ -666,10 +665,102 @@ fn directory_zero_miss_line_honors_the_persistence_note() {
     let mut fold = WholeRunsPersistence::default();
     fold.absorb_class(None, &empty);
     let mut out = serde_json::json!({});
-    let persisted =
-        note_directory_receipts(&mut out, &fold, 0, ShardBatchFacts::default(), subject)
-            .persisted;
-    assert_eq!(zero_miss_line(1, 0, persisted, &fold), ZeroMissLine::NotAllPersisted);
+    let receipts =
+        note_directory_receipts(&mut out, &fold, 0, ShardBatchFacts::default(), subject);
+    assert_eq!(zero_miss_line(1, 0, &receipts), ZeroMissLine::NotAllPersisted);
+}
+
+/// The words both directory paths print beside their verifies, read off the note: a
+/// policy-gated file alone (a sorry file, or a kernel-gate deferral) makes the summary's
+/// bool false but is no shortfall, so the miss-path word stays "cached" and the
+/// modulo-sorry line adds nothing (the re-verify line names those files); a degrade skip,
+/// a remote or sub-run shortfall, or an unreadable sub-run summary is a shortfall on both.
+#[test]
+fn directory_line_words_name_only_a_real_shortfall() {
+    use super::directory::{
+        note_directory_receipts, DirectoryReceipts, ShardBatchFacts, SubRunPersistence,
+        WholeRunsPersistence,
+    };
+    let subject = Path::new("Dir");
+    let empty = serde_json::json!({});
+    let stored_batch = ShardBatchFacts {
+        stored: true,
+        ..ShardBatchFacts::default()
+    };
+    let note = |runs: Vec<Option<SubRunPersistence>>,
+                deferred: usize,
+                batch: ShardBatchFacts<'_>|
+     -> DirectoryReceipts {
+        let mut fold = WholeRunsPersistence::default();
+        for run in runs {
+            fold.absorb_class(run, &empty);
+        }
+        note_directory_receipts(&mut serde_json::json!({}), &fold, deferred, batch, subject)
+    };
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    let cases: [(&str, DirectoryReceipts, bool); 8] = [
+        ("stored batch", note(vec![], 0, stored_batch), false),
+        (
+            "sorry file beside a stored batch",
+            note(vec![Some(SubRunPersistence::PolicyGated)], 0, stored_batch),
+            false,
+        ),
+        ("kernel-gate deferral beside a stored batch", note(vec![], 2, stored_batch), false),
+        (
+            "sub-run partial",
+            note(vec![Some(SubRunPersistence::Partial)], 0, stored_batch),
+            true,
+        ),
+        (
+            "sub-run degrade skip",
+            note(vec![Some(SubRunPersistence::SkippedDegraded)], 0, stored_batch),
+            true,
+        ),
+        ("unreadable sub-run summary", note(vec![None], 0, stored_batch), true),
+        (
+            "degraded batch",
+            note(
+                vec![],
+                0,
+                ShardBatchFacts {
+                    degraded: true,
+                    reason: Some(reason),
+                    ..stored_batch
+                },
+            ),
+            true,
+        ),
+        (
+            "remote shortfall",
+            note(
+                vec![],
+                0,
+                ShardBatchFacts {
+                    unmirrored: 3,
+                    ..ShardBatchFacts::default()
+                },
+            ),
+            true,
+        ),
+    ];
+    for (label, receipts, shortfall) in cases {
+        assert_eq!(receipts.shortfall, shortfall, "{label}: {receipts:?}");
+        assert_eq!(
+            receipts.misses_word(),
+            if shortfall { "NOT all persisted" } else { "cached" },
+            "{label}: the miss-path word"
+        );
+        assert_eq!(
+            receipts.shortfall_clause(),
+            if shortfall { ", NOT all persisted" } else { "" },
+            "{label}: the modulo-sorry clause"
+        );
+    }
+    // The policy-gated cases still read false on the summary's bool: the word follows the
+    // shortfall, not the bool.
+    let policy = note(vec![Some(SubRunPersistence::PolicyGated)], 0, stored_batch);
+    assert!(!policy.persisted);
+    assert_eq!(policy.policy_gated_unpersisted, 1);
 }
 
 #[test]

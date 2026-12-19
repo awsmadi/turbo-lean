@@ -140,13 +140,41 @@ pub(super) struct ShardBatchFacts<'a> {
 }
 
 /// What the directory note decided, for the human lines to read off the same facts the
-/// JSON carries: `persisted` is the summary's bool, and `policy_gated_unpersisted` counts
-/// the files this run never stores by policy (kernel-gate deferrals and sub-runs that
-/// paired themselves as policy-gated), which the lines name on their own.
+/// JSON carries: `persisted` is the summary's bool; `shortfall` is true when receipts
+/// that were due fell short (a degrade skip, a remote or sub-run shortfall, or a sub-run
+/// summary the fold could not read), the one condition under which a line says "NOT all
+/// persisted"; and `policy_gated_unpersisted` counts the files this run never stores by
+/// policy (kernel-gate deferrals and sub-runs that paired themselves as policy-gated),
+/// which the lines name on their own. A policy-gated file makes `persisted` false with no
+/// shortfall: its receipts were never due.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DirectoryReceipts {
     pub(super) persisted: bool,
+    pub(super) shortfall: bool,
     pub(super) policy_gated_unpersisted: usize,
+}
+
+impl DirectoryReceipts {
+    /// The word a miss-path line puts beside the shards it verified: "cached" unless
+    /// receipts that were due fell short. Policy-gated files do not change it; the
+    /// re-verify line names them.
+    pub(super) fn misses_word(&self) -> &'static str {
+        if self.shortfall {
+            "NOT all persisted"
+        } else {
+            "cached"
+        }
+    }
+
+    /// The clause the zero-miss modulo-sorry line adds after its hits: empty unless
+    /// receipts that were due fell short.
+    pub(super) fn shortfall_clause(&self) -> &'static str {
+        if self.shortfall {
+            ", NOT all persisted"
+        } else {
+            ""
+        }
+    }
 }
 
 /// The directory's persistence note, shared by both summaries and read off the facts its
@@ -200,16 +228,18 @@ pub(super) fn note_directory_receipts(
     );
     DirectoryReceipts {
         persisted,
+        shortfall: skipped || partial,
         policy_gated_unpersisted,
     }
 }
 
-/// The human line the zero-miss directory path prints (outside the sorry line), chosen
-/// from the same facts its persistence note reads, so the line never claims more than
-/// the note: "all cached" only when nothing verified and `persisted` (the note's bool) is
-/// true; "NOT all persisted" when a sub-run skipped on a degrade or left a shortfall
-/// (`partial`, or a summary the fold could not read); otherwise the plain verified line,
-/// which counts any policy-gated files.
+/// The human line the zero-miss directory path prints when no file used a sorry, chosen
+/// from what its persistence note decided, so the line never claims more than the note:
+/// "all cached" only when nothing verified and the note's bool is true; "NOT all
+/// persisted" on the note's shortfall (a sub-run that skipped on a degrade or left a
+/// shortfall, `partial` or a summary the fold could not read); otherwise the plain
+/// verified line, with any policy-gated files named on the re-verify line after it. The
+/// modulo-sorry line reads the same shortfall (`DirectoryReceipts::shortfall_clause`).
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ZeroMissLine {
     AllCached,
@@ -220,12 +250,11 @@ pub(super) enum ZeroMissLine {
 pub(super) fn zero_miss_line(
     whole_misses: usize,
     deferred_verified_files: usize,
-    persisted: bool,
-    whole: &WholeRunsPersistence,
+    receipts: &DirectoryReceipts,
 ) -> ZeroMissLine {
-    if whole_misses == 0 && deferred_verified_files == 0 && persisted {
+    if whole_misses == 0 && deferred_verified_files == 0 && receipts.persisted {
         ZeroMissLine::AllCached
-    } else if whole.skipped_degraded || whole.any_partial || whole.contract_violations > 0 {
+    } else if receipts.shortfall {
         ZeroMissLine::NotAllPersisted
     } else {
         ZeroMissLine::Verified
@@ -569,24 +598,21 @@ pub(super) fn check_directory(
         kernel_prov.insert_json_fields(&mut out_json);
         // The sub-runs never print their own lines (this call passes emit_stdout off),
         // and a policy deferral has no stderr reason, so the directory's lines carry both
-        // facts, read off the note's own bool and fold (`zero_miss_line`).
-        let line = zero_miss_line(
-            whole_misses,
-            deferred_verified_files,
-            receipts.persisted,
-            &whole_persistence,
-        );
+        // facts, read off what the note decided (`zero_miss_line`, and the same shortfall
+        // on the modulo-sorry line).
+        let line = zero_miss_line(whole_misses, deferred_verified_files, &receipts);
         if emit_stdout {
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
             } else if dir_used_sorry {
                 println!(
-                    "[turbo-lean] VERIFIED MODULO SORRY {} files in {} ({} sorry decl(s): [{}], {} clean hits, {} ms)",
+                    "[turbo-lean] VERIFIED MODULO SORRY {} files in {} ({} sorry decl(s): [{}], {} clean hits{}, {} ms)",
                     dir_files.len(),
                     file.display(),
                     dir_sorry_decls.len(),
                     dir_sorry_decls.join(", "),
                     combined_hits,
+                    receipts.shortfall_clause(),
                     elapsed_ms
                 );
             } else if line == ZeroMissLine::AllCached {
@@ -606,12 +632,12 @@ pub(super) fn check_directory(
                     elapsed_ms
                 );
             } else {
+                // Policy-gated files are counted once, on the re-verify line below.
                 println!(
-                    "[turbo-lean] DIRECTORY VERIFIED across {} files in {} ({} shard hits, {} policy-gated files, {} ms)",
+                    "[turbo-lean] DIRECTORY VERIFIED across {} files in {} ({} shard hits, {} ms)",
                     dir_files.len(),
                     file.display(),
                     combined_hits,
-                    policy_gated_unpersisted,
                     elapsed_ms
                 );
             }
@@ -621,11 +647,14 @@ pub(super) fn check_directory(
                 );
             }
         }
-        // The one warm not gated on `went_remote`: this path verified nothing itself (any
-        // miss it had was a whole-file sub-run, whose own local arm decides its warm), so no
-        // local run happened here to warm for, and a configured remote stays the route the
-        // next run's misses take. (A remote declined for this run's kernel is already `None`
-        // here, so such a run warms: its later runs decline the same way.)
+        // The one warm not gated on `went_remote`. No shard batch ran here: any shard-level
+        // miss was a whole-file sub-run, whose own local arm decides its warm. The verifies
+        // this path does run itself are the kernel-gate deferrals above, which run locally on
+        // every run whether or not a remote is configured; the warm still keeps the
+        // configured-remote gate, so with a remote configured they run on a cold daemon,
+        // because the remote stays the route the next run's shard misses take. (A remote
+        // declined for this run's kernel is already `None` here, so such a run warms: its
+        // later runs decline the same way.)
         if remote_http.is_none() && !crate::zygote::daemon_disabled() {
             let mut fast_ev = HashMap::new();
             fast_ev.insert(
@@ -1152,7 +1181,8 @@ pub(super) fn check_directory(
     // (false, not_due) signature. Every other shard miss on this path was verified into the
     // batch the publish above took (the zero-miss case returned earlier), so the batch
     // stored whenever it held any shard. The human line below says "NOT all persisted"
-    // rather than "cached" whenever the bool is false.
+    // rather than "cached" on the note's shortfall; a policy-gated file alone keeps
+    // "cached" (the shard batch stored all it owed) and is named on the re-verify line.
     let receipts = note_directory_receipts(
         &mut out_json,
         &whole_persistence,
@@ -1166,11 +1196,7 @@ pub(super) fn check_directory(
         file,
     );
     let policy_gated_unpersisted = receipts.policy_gated_unpersisted;
-    let misses_word = if receipts.persisted {
-        "cached"
-    } else {
-        "NOT all persisted"
-    };
+    let misses_word = receipts.misses_word();
     if emit_stdout {
         if json_output {
             println!("{}", serde_json::to_string_pretty(&out_json)?);
