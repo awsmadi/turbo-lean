@@ -942,7 +942,7 @@ pub(crate) fn run_check_command_inner(
                     "`--emit-olean` cannot be combined with `--allow-sorry`"
                 );
             }
-            let defer_con_leche_shards = emit_olean && kernel_prov.shard_cache_digest().is_some();
+            let defer_engine_shards = emit_olean && kernel_prov.shard_cache_digest().is_some();
             let mut deferred_shards: Vec<single_file::DeferredShardPublish> = Vec::new();
             let mut out_json = check_single_file(
                 store,
@@ -964,7 +964,7 @@ pub(crate) fn run_check_command_inner(
                 parallel_shards,
                 remote_http.as_deref(),
                 allow_sorry,
-                defer_con_leche_shards.then_some(&mut deferred_shards),
+                defer_engine_shards.then_some(&mut deferred_shards),
                 decl.as_deref(),
             )?;
             if emit_olean {
@@ -1085,7 +1085,7 @@ pub(crate) fn run_check_command_inner(
                                 let batch_items: Vec<(String, String, Vec<u8>, i64)> =
                                     std::mem::take(&mut deferred_shards)
                                         .into_iter()
-                                        .map(|d| (d.con_leche_key, d.decl_name, d.receipt, d.dur_ms))
+                                        .map(|d| (d.engine_key, d.decl_name, d.receipt, d.dur_ms))
                                         .collect();
                                 store.batch_publish_theorem_shards(
                                     &toolchain,
@@ -1131,9 +1131,9 @@ pub(crate) fn run_check_command_inner(
                     )?;
                     // The deferral's promise, kept: under an alien engine the deferred
                     // shards' keys were computed with the alien engine digest (the
-                    // deferral's `con_leche_key` field holds whichever engine digest
-                    // keyed the run), so they publish as-is once the alien verifier
-                    // accepted the emitted module. No downgrade shape exists on this path
+                    // deferral's `engine_key` field holds whichever engine digest keyed
+                    // the run), so they publish as-is once the alien verifier accepted
+                    // the emitted module. No downgrade shape exists on this path
                     // (the verifier errors instead), so one publish is the whole arm.
                     // `crate::kernel::verify_and_run_alien_olean` returns `Ok` only after
                     // the alien verifier accepted the module, and any other outcome is an
@@ -1146,7 +1146,7 @@ pub(crate) fn run_check_command_inner(
                         let batch_items: Vec<(String, String, Vec<u8>, i64)> =
                             std::mem::take(&mut deferred_shards)
                                 .into_iter()
-                                .map(|d| (d.con_leche_key, d.decl_name, d.receipt, d.dur_ms))
+                                .map(|d| (d.engine_key, d.decl_name, d.receipt, d.dur_ms))
                                 .collect();
                         store.batch_publish_theorem_shards(&toolchain, "trusted", &batch_items)?;
                     }

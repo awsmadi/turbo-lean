@@ -22,8 +22,12 @@ use super::single_decl::{
 };
 use super::{default_parallel_jobs, make_attested_shard_receipt_bytes};
 
+/// A shard receipt held back until an `--emit-olean` run's engine verdict is in. Its two
+/// keys: `engine_key`, computed under whichever digest-bearing engine keyed the run
+/// (ConLeche or an alien engine), and `standard_key`, the same shard under the standard
+/// kernel, which the publish uses instead when the engine run downgrades to it.
 pub(super) struct DeferredShardPublish {
-    pub con_leche_key: String,
+    pub engine_key: String,
     pub standard_key: String,
     pub decl_name: String,
     pub receipt: Vec<u8>,
@@ -1565,7 +1569,7 @@ pub(super) fn check_single_file(
                 let standard_key =
                     compute_shard_key_with_args(toolchain, shard, &file_lean_args, None);
                 deferred.push(DeferredShardPublish {
-                    con_leche_key: shard_key,
+                    engine_key: shard_key,
                     standard_key,
                     decl_name: shard.decl_name().to_string(),
                     receipt,
@@ -1975,7 +1979,7 @@ pub(super) fn check_single_file(
                     let standard_key =
                         compute_shard_key_with_args(toolchain, shard, &file_lean_args, None);
                     deferred.push(DeferredShardPublish {
-                        con_leche_key: shard_key,
+                        engine_key: shard_key,
                         standard_key,
                         decl_name: shard.decl_name().to_string(),
                         receipt,
