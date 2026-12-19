@@ -3047,6 +3047,8 @@ enum PinScope<'a> {
     /// root. Every gitlink in the checkout fails. Untracked non-`.lean` files under
     /// `dir/<buildDir>` are exempt the way a root package's own build directory is; everything
     /// else in the whole checkout must be clean, since the pin covers the whole repository.
+    /// `dir` must also be a tree of the pinned commit. The whole verdict shares one memo entry,
+    /// so every module of the package after the first runs no Git.
     SubDir {
         dir: &'a Path,
         pkg: Option<&'a PackageConfig>,
@@ -3207,6 +3209,19 @@ fn clean_pinned_git_checkout_in_scope(
                 continue;
             }
             if !allowed_gitlinks.iter().any(|gl| gl == rel) {
+                return Some(false);
+            }
+        }
+        // A subDir must be a directory of the pinned commit: a gitignored directory or a file
+        // there passes `git status` but is not covered by the pin.
+        if let PinScope::SubDir { dir, .. } = scope {
+            let spec = format!("{expected}:{}", dir.to_str()?);
+            let mut tree_cmd = crate::trusted_tools::git_readonly_checkout(&canon).ok()?;
+            let tree_out = tree_cmd
+                .args(["-C", &canon.to_string_lossy(), "cat-file", "-t", &spec])
+                .output()
+                .ok()?;
+            if !tree_out.status.success() || tree_out.stdout != b"tree\n" {
                 return Some(false);
             }
         }
@@ -5506,12 +5521,10 @@ pub(super) fn is_clean_git_pinned_pkg(
     let Some(path) = prefix.to_str() else { return false };
     if path.is_empty() || pkg_root.canonicalize().ok().as_deref() != Some(pkg_root)
         || !repo.join(".git").is_dir()
-        || !clean_pinned_git_checkout_in_scope(&repo, rev, PinScope::SubDir { dir: prefix, pkg })
     { return false; }
-    crate::trusted_tools::git_readonly_checkout(&repo).is_ok_and(|mut git| {
-        git.arg("-C").arg(&repo).args(["cat-file", "-t", &format!("{rev}:{path}")])
-            .output().is_ok_and(|out| out.status.success() && out.stdout == b"tree\n")
-    })
+    // The checkout and tree checks are memoized per checkout, subDir and pin for the memo
+    // window, so a package with many modules runs Git once, not once per module.
+    clean_pinned_git_checkout_in_scope(&repo, rev, PinScope::SubDir { dir: prefix, pkg })
 }
 
 pub(super) fn is_git_pinned_manifest_package(cfg: &ProjectConfig, spec: &DiscoveredModuleSpec) -> bool {
@@ -12237,6 +12250,57 @@ lean_lib Smoke where
         assert!(
             !subdir_pin_verdict(&fx, "lean"),
             "a gitlink anywhere in the subDir package's repository must fail closed"
+        );
+        Ok(())
+    }
+
+    /// Within one memo window a `subDir` verdict, the tree check included, is computed once per
+    /// checkout and pin: asking again for another module of the package runs no Git. A verdict
+    /// Git could not produce is never remembered as a pass.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_verdict_is_memoized_and_errors_are_not_passes() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // With the object store moved away every Git read fails, so a pass can only come from
+        // the memo. A concurrent memo reset forces a recomputation, so retry on a fresh checkout.
+        let mut served_from_memo = false;
+        for _ in 0..5 {
+            let fx = subdir_pin_fixture("memo", false, false)?;
+            assert!(subdir_pin_verdict(&fx, "lean"), "control: the subDir package is clean");
+            let objects = fx.repo.join(".git/objects");
+            let moved = fx.repo.join(".git/objects.moved");
+            fs::rename(&objects, &moved)?;
+            let again = subdir_pin_verdict(&fx, "lean");
+            fs::rename(&moved, &objects)?;
+            if again {
+                served_from_memo = true;
+                break;
+            }
+        }
+        assert!(
+            served_from_memo,
+            "a same-window subDir verdict must be served from the memo without running Git"
+        );
+
+        let fx = subdir_pin_fixture("memo_err", false, false)?;
+        let objects = fx.repo.join(".git/objects");
+        let moved = fx.repo.join(".git/objects.moved");
+        fs::rename(&objects, &moved)?;
+        assert!(
+            !subdir_pin_verdict(&fx, "lean"),
+            "an unreadable object store must fail closed"
+        );
+        assert!(
+            !subdir_pin_verdict(&fx, "lean"),
+            "a verdict that failed on a Git error must not be remembered as a pass"
+        );
+        fs::rename(&moved, &objects)?;
+        reset_lake_inputs_tag_memo();
+        assert!(
+            subdir_pin_verdict(&fx, "lean"),
+            "a new memo window reads Git again"
         );
         Ok(())
     }
