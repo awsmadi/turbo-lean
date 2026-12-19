@@ -359,19 +359,25 @@ pub fn try_stateless_remote_check(
     let file_lean_args = crate::module_builder::validate_effective_lean_args(
         &crate::module_builder::try_resolve_lean_args_for_path(&canon_dir, Some(&canon_file))?,
     )?;
-    let req_items: Vec<pack::CheckShardBatchItem> = split
+    // Each request item and the shard's own decl name, the name the full check's lookup
+    // passes, come out of one map: the publish below writes that name into each receipt and
+    // the read-back checks the same name, item for item.
+    let (req_items, req_decls): (Vec<pack::CheckShardBatchItem>, Vec<&str>) = split
         .shards
         .iter()
         .zip(&attested)
-        .map(|(s, att)| pack::CheckShardBatchItem {
-            shard_key: compute_shard_key_with_args(&toolchain, s, &file_lean_args, None),
-            decl_name: s.rooted_name(),
-            prefix_env_hash: s.prefix_env_hash.clone(),
-            stmt_hash: s.stmt_hash.clone(),
-            proof_hash: s.proof_hash.clone(),
-            expected_kernel_type_hash: Some(att.kernel_type_hash.clone()),
+        .map(|(s, att)| {
+            let item = pack::CheckShardBatchItem {
+                shard_key: compute_shard_key_with_args(&toolchain, s, &file_lean_args, None),
+                decl_name: s.rooted_name(),
+                prefix_env_hash: s.prefix_env_hash.clone(),
+                stmt_hash: s.stmt_hash.clone(),
+                proof_hash: s.proof_hash.clone(),
+                expected_kernel_type_hash: Some(att.kernel_type_hash.clone()),
+            };
+            (item, s.decl_name())
         })
-        .collect();
+        .unzip();
     let endpoint = format!("{}/check-shards-batch", remote_url.trim_end_matches('/'));
     let req_body = serde_json::to_vec(&pack::CheckShardsBatchRequest {
         items: req_items.clone(),
@@ -403,11 +409,7 @@ pub fn try_stateless_remote_check(
     let now = db::now_unix();
     let per_shard_ms = ((resp.elapsed_ms as i64) / (req_items.len() as i64).max(1)).max(1);
     let mut publish_items = Vec::with_capacity(req_items.len());
-    for item in &req_items {
-        let clean_decl = item
-            .decl_name
-            .strip_prefix("_root_.")
-            .unwrap_or(&item.decl_name);
+    for (item, clean_decl) in req_items.iter().zip(req_decls.iter().copied()) {
         let r_bytes = make_attested_shard_receipt_bytes(
             clean_decl,
             &item.prefix_env_hash,
@@ -462,10 +464,9 @@ pub fn try_stateless_remote_check(
     // persisted); nothing ties it to the split flag any more. The file is clean for
     // certification and the CLI admits no `--allow-sorry` here, so the lookup reads the
     // attested form too.
-    let lookups: Vec<(&pack::CheckShardBatchItem, &str)> = req_items
-        .iter()
-        .zip(split.shards.iter().map(|s| s.decl_name()))
-        .collect();
+    // The two halves of one unzip: every item with its own shard's name, none dropped.
+    let lookups: Vec<(&pack::CheckShardBatchItem, &str)> =
+        req_items.iter().zip(req_decls.iter().copied()).collect();
     let unstored = super::items_lookup_would_not_serve(&store, &lookups, true, file);
     let persisted =
         super::note_wire_receipts_persisted(&mut out_json, &req_items, unstored, file);

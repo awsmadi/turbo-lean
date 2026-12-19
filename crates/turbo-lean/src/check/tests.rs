@@ -5097,11 +5097,26 @@ fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
         proof_hash: String::new(),
         expected_kernel_type_hash: Some(kth.to_string()),
     };
+    // Real shards, so each item carries the rooted name production sends and the read-back
+    // below pairs it with the name production passes, the shard's own `decl_name()`.
+    let off = split_lean_source(
+        "namespace Off\ntheorem healthy : True := True.intro\ntheorem marked : True := True.intro\ntheorem stale : True := True.intro\nend Off\n",
+        &[],
+    );
+    let find = |n: &str| {
+        off.shards
+            .iter()
+            .position(|s| s.decl_name() == n)
+            .expect("fixture: the split names its shards by namespace")
+    };
+    let healthy = &off.shards[find("Off.healthy")];
+    let marked = &off.shards[find("Off.marked")];
+    let stale = &off.shards[find("Off.stale")];
     let healthy_key = "healthy-shard-key";
     let marked_key = marked_test_key(crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS);
     let items = vec![
-        item(healthy_key, "Off.healthy", &healthy_kth),
-        item(&marked_key, "Off.marked", &marked_kth),
+        item(healthy_key, &healthy.rooted_name(), &healthy_kth),
+        item(&marked_key, &marked.rooted_name(), &marked_kth),
     ];
     let body = serde_json::json!({
         "ok": true,
@@ -5168,22 +5183,23 @@ fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
         "control: the healthy attested row is in both raw tables"
     );
     // The read-back a keyed remote summary rests on, over the same reply. Each item rides
-    // with its shard's `decl_name()` (the item carries the rooted name), as the arms pass it.
-    let lookup = |store: &TurboStore, its: &[pack::CheckShardBatchItem], attested: bool| {
-        let pairs: Vec<(&pack::CheckShardBatchItem, &str)> = its
-            .iter()
-            .map(|i| (i, i.decl_name.strip_prefix("_root_.").unwrap_or(&i.decl_name)))
-            .collect();
+    // with its shard's own `decl_name()`, as the arms pair them.
+    let lookup = |store: &TurboStore,
+                  its: &[(&pack::CheckShardBatchItem, &crate::splitter::TheoremShard)],
+                  attested: bool| {
+        let pairs: Vec<(&pack::CheckShardBatchItem, &str)> =
+            its.iter().map(|(i, s)| (*i, s.decl_name())).collect();
         items_lookup_would_not_serve(store, &pairs, attested, &dir)
     };
+    let both = [(&items[0], healthy), (&items[1], marked)];
     // It applies the single-file lookup's own test to either key form, so the healthy item
     // counts as stored through its attested row and only the marked one is missing: that
     // arm notes partial, never stored.
-    assert_eq!(lookup(&store, &items, true), 1);
+    assert_eq!(lookup(&store, &both, true), 1);
     // Where the lookup reads no attested form (a file checked with `--allow-sorry`), the
     // healthy item's attested row serves nothing, so it is missing too.
     assert_eq!(
-        lookup(&store, &items, false),
+        lookup(&store, &both, false),
         2,
         "an attested row the lookup does not read is not a stored receipt"
     );
@@ -5195,7 +5211,7 @@ fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
     let stale_kth = "3".repeat(64);
     let stale_key = "stale-shard-key";
     let stale_receipt = make_attested_shard_receipt_bytes(
-        "Off.stale",
+        stale.decl_name(),
         "",
         "",
         "",
@@ -5205,37 +5221,39 @@ fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
     store.put_theorem_shard(
         "leanprover/lean4:v4.36.0",
         stale_key,
-        "Off.stale",
+        stale.decl_name(),
         &stale_receipt,
         1,
     )?;
     assert!(store.has_theorem_shard(stale_key), "fixture: the planted row is there");
     let wanted_kth = "4".repeat(64);
+    let wanted = item(stale_key, &stale.rooted_name(), &wanted_kth);
     assert_eq!(
-        lookup(&store, &[item(stale_key, "_root_.Off.stale", &wanted_kth)], true),
+        lookup(&store, &[(&wanted, stale)], true),
         1,
         "a row whose receipt records another kernel type hash is not stored"
     );
+    let recorded = item(stale_key, &stale.rooted_name(), &stale_kth);
     for attested in [true, false] {
         assert_eq!(
-            lookup(&store, &[item(stale_key, "_root_.Off.stale", &stale_kth)], attested),
+            lookup(&store, &[(&recorded, stale)], attested),
             0,
             "control: the same plain row read with the hash it records serves"
         );
     }
-    let mut no_hash = item(stale_key, "Off.stale", &stale_kth);
+    let mut no_hash = item(stale_key, &stale.rooted_name(), &stale_kth);
     no_hash.expected_kernel_type_hash = None;
-    assert_eq!(lookup(&store, &[no_hash], true), 1);
+    assert_eq!(lookup(&store, &[(&no_hash, stale)], true), 1);
     // A read-back that fails (the table it reads is gone) counts every item as missing,
     // so a verified healthy batch notes partial instead of failing the check.
     let healthy_only = &items[..1];
     assert_eq!(
-        lookup(&store, healthy_only, true),
+        lookup(&store, &both[..1], true),
         0,
         "control: the healthy row reads back before the table is dropped"
     );
     store.conn.execute_batch("DROP TABLE action_outputs")?;
-    let unstored = lookup(&store, healthy_only, true);
+    let unstored = lookup(&store, &both[..1], true);
     assert_eq!(unstored, healthy_only.len());
     let mut out = serde_json::json!({});
     assert!(!note_wire_receipts_persisted(

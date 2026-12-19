@@ -978,17 +978,23 @@ pub(super) fn check_single_file(
                 .iter()
                 .map(|(_, s)| s.rooted_name())
                 .collect();
-            let req_items: Vec<pack::CheckShardBatchItem> = uncached_shards
-                .iter()
-                .map(|(k, s)| pack::CheckShardBatchItem {
-                    shard_key: k.clone(),
-                    decl_name: s.rooted_name(),
-                    prefix_env_hash: s.prefix_env_hash.clone(),
-                    stmt_hash: s.stmt_hash.clone(),
-                    proof_hash: s.proof_hash.clone(),
-                    expected_kernel_type_hash: attested_kths.get(k).cloned(),
-                })
-                .collect();
+            // Each request item and the shard's own decl name, the name this file's lookup
+            // passes, come out of one map, so the read-back below pairs them one to one.
+            let (req_items, req_decls): (Vec<pack::CheckShardBatchItem>, Vec<&str>) =
+                uncached_shards
+                    .iter()
+                    .map(|(k, s)| {
+                        let item = pack::CheckShardBatchItem {
+                            shard_key: k.clone(),
+                            decl_name: s.rooted_name(),
+                            prefix_env_hash: s.prefix_env_hash.clone(),
+                            stmt_hash: s.stmt_hash.clone(),
+                            proof_hash: s.proof_hash.clone(),
+                            expected_kernel_type_hash: attested_kths.get(k).cloned(),
+                        };
+                        (item, s.decl_name())
+                    })
+                    .unzip();
 
             let mut remote_resp = if split.shards.len() <= 1 {
                 None
@@ -1068,10 +1074,10 @@ pub(super) fn check_single_file(
             // strictly clean, no `--allow-sorry`), and a failed read reports the receipts
             // as not persisted rather than failing a verified file; the degrade half reads
             // the wire keys, which the entrance above keeps unmarked.
-            let lookups: Vec<(&pack::CheckShardBatchItem, &str)> = req_items
-                .iter()
-                .zip(uncached_shards.iter().map(|(_, s)| s.decl_name()))
-                .collect();
+            // `req_items` and `req_decls` are the two halves of one unzip, so this pairs
+            // every item with its own shard's name and drops none.
+            let lookups: Vec<(&pack::CheckShardBatchItem, &str)> =
+                req_items.iter().zip(req_decls.iter().copied()).collect();
             let unstored = super::items_lookup_would_not_serve(
                 store,
                 &lookups,
