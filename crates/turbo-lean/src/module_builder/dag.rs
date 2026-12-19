@@ -17377,7 +17377,7 @@ mod tests {
         fs::create_dir_all(&sql)?;
         fs::write(sql.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage leansqlite\nlean_lib Sqlite\nextern_lib libsqlite pkg := do\n  pure (Job.pure (pkg.buildDir / \"libsqlite.a\"))\n")?;
         fs::write(sql.join("Sqlite.lean"), "def s := 1\n")?;
-        fs::write(dir.0.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.0.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
         fs::write(dir.0.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
         let entry = |n: &str| format!(r#"{{"type": "path", "scope": "", "name": "{n}", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/{n}", "configFile": "lakefile.lean"}}"#);
         fs::write(dir.0.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{}, {}]}}"#, entry("verso"), entry("leansqlite")))?;
@@ -17395,7 +17395,7 @@ mod tests {
         fs::create_dir_all(&dep)?;
         fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
         fs::write(dep.join("Dep.lean"), "def d := 1\n")?;
-        fs::write(dir.0.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.0.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
         fs::write(dir.0.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
         fs::write(dir.0.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "dep", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/dep", "configFile": "lakefile.toml"}]}"#)?;
         fs::write(dir.0.join("App.lean"), "import Dep\n")?;

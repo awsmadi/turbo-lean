@@ -17442,7 +17442,7 @@ root = "Spoof"
         let dir = fixture_root.join(format!("unfetched_required_dep_{}", pack::next_tmp_id()));
         let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
         let (root, source) = (dir.join("app"), dir.join("dep-source"));
-        let tc = "leanprover/lean4:v4.36.0\n";
+        let tc = include_str!("../../../lean/lean-toolchain");
         fs::create_dir_all(&source)?;
         fs::write(source.join("lean-toolchain"), tc)?;
         fs::write(source.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
@@ -17511,7 +17511,7 @@ root = "Spoof"
         let dir = fixture_root.join(format!("unreached_manifest_entry_{}", pack::next_tmp_id()));
         let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
         fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
         let rev = "1".repeat(40);
         let manifest = serde_json::json!({
@@ -17577,7 +17577,7 @@ root = "Spoof"
         let manifest = r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "verso", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/verso", "configFile": "lakefile.lean"}]}"#;
         for root in [&proj, &snap] {
             fs::create_dir_all(root.join("App"))?;
-            fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(root.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
             fs::write(
                 root.join("lakefile.toml"),
                 "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"verso\"\npath = \".lake/packages/verso\"\n[[lean_lib]]\nname = \"App\"\n",
