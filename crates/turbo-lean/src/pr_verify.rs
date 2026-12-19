@@ -9035,18 +9035,14 @@ fn stock_statement_build_with_trust(
     compile_standalone_statement_modules(project, &pkg, &lib_dir, standalone, is_untrusted, None)
 }
 
-/// Lake's words (`materializeGitRepo`) when it could not fetch a dependency's pinned revision.
-const LAKE_FETCH_FAILED: &str = "failed to fetch the package revision";
-
 /// The line a failed trusted stock-lake build adds when Lake stopped at a dependency it had to
 /// fetch: that build runs with Git's transports off, so the dependency has to be fetched first.
 fn stock_lake_fetch_hint(output: &str) -> Option<String> {
-    output.contains(LAKE_FETCH_FAILED).then(|| {
-        format!(
-            "\nLake stopped at a dependency it would have to fetch, and the trusted stock-lake build runs with Git's transports off: {}",
-            crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY
-        )
-    })
+    crate::module_builder::offline_lake_fetch_hint(
+        output,
+        "the trusted stock-lake build",
+        crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY,
+    )
 }
 
 fn standalone_source_has_host_effects_for_module(mod_name: &str, src_text: &str) -> bool {
@@ -16014,6 +16010,7 @@ pub fn run_pr_verify_command(
 #[cfg(test)]
 mod pr_verify_tests {
     use super::*;
+    use crate::module_builder::LAKE_FETCH_FAILED;
     use crate::lake_build::{
         compute_imported_olean_interface_hashes, compute_shard_key, is_file_verified_in_lake_build,
     };

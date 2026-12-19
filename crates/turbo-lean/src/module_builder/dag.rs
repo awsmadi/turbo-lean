@@ -9402,6 +9402,29 @@ pub(crate) fn ensure_lake_may_load_workspace(cfg: &ProjectConfig) -> Result<()> 
 pub(crate) const UNREAD_LAKE_PACKAGE_REMEDY: &str =
     "fetch the workspace's dependencies first, or verify it with `--mode untrusted`, which builds in the sandbox";
 
+/// The remedy the Lake materialization query in [`materialize_lake_recipes`] names when it meets
+/// such a dependency. `--mode untrusted` is no way out there: an untrusted resolve refuses a
+/// dynamic recipe whose artifact was never built (`has_unbuilt_recipe`), and the query is what
+/// builds it.
+pub(crate) const LAKE_MATERIALIZATION_REMEDY: &str = "fetch the workspace's dependencies first";
+
+/// Lake's words (`materializeGitRepo`) when it could not fetch a dependency's pinned revision.
+pub(crate) const LAKE_FETCH_FAILED: &str = "failed to fetch the package revision";
+
+/// The line a failed Lake run under [`apply_offline_lake_git_env`] adds when Lake stopped at a
+/// dependency it had to fetch: `run` names the run and `remedy` what to do instead. Any other
+/// failure gets no line.
+pub(crate) fn offline_lake_fetch_hint(output: &str, run: &str, remedy: &str) -> Option<String> {
+    output.contains(LAKE_FETCH_FAILED).then(|| {
+        format!("\nLake stopped at a dependency it would have to fetch, and {run} runs with Git's transports off: {remedy}")
+    })
+}
+
+/// [`offline_lake_fetch_hint`] for the Lake materialization query.
+fn lake_materialization_fetch_hint(output: &str) -> Option<String> {
+    offline_lake_fetch_hint(output, "the Lake materialization query", LAKE_MATERIALIZATION_REMEDY)
+}
+
 /// Turns Git's transports off for a Lake run that loads a workspace the gate read, so Lake can
 /// neither clone nor fetch a package source. Every Git process Lake starts inherits these: an
 /// empty `GIT_ALLOW_PROTOCOL` allows no transport, local paths included, and a repository's
@@ -9433,10 +9456,17 @@ pub(crate) fn apply_offline_lake_git_env(cmd: &mut Command) -> &mut Command {
 /// so a `path` require loads a config the resolve never read (a Git or Reservoir `require` fails
 /// at fetch); a `.lake/package-overrides.json`, which Lake applies and the resolve does not read;
 /// a present checkout Lake moves to a different pinned revision; and Lake's HTTP downloads
-/// (Reservoir lookups, prebuilt build archives), which do not go through Git. Only the trusted
-/// stock-lake arm calls this; the other callers of [`ensure_lake_may_load_workspace`] keep its
-/// narrower answer.
+/// (Reservoir lookups, prebuilt build archives), which do not go through Git. The Lake
+/// materialization query runs under the same environment and takes the same check, with its own
+/// remedy ([`materialize_lake_recipes`]); the other callers of [`ensure_lake_may_load_workspace`]
+/// keep its narrower answer.
 pub(crate) fn ensure_trusted_stock_lake_may_load_workspace(cfg: &ProjectConfig) -> Result<()> {
+    ensure_offline_lake_may_load_workspace(cfg, UNREAD_LAKE_PACKAGE_REMEDY)
+}
+
+/// [`ensure_trusted_stock_lake_may_load_workspace`]'s check, naming `remedy` in its refusal of a
+/// package directory with no config.
+fn ensure_offline_lake_may_load_workspace(cfg: &ProjectConfig, remedy: &str) -> Result<()> {
     ensure_lake_may_load_workspace(cfg)?;
     let roots: HashSet<&Path> = cfg.dep_pkgs.iter().map(|p| p.pkg_root.as_path()).collect();
     for mp in &cfg.manifest_packages {
@@ -9446,7 +9476,7 @@ pub(crate) fn ensure_trusted_stock_lake_may_load_workspace(cfg: &ProjectConfig) 
         }
         let _ = c_abi::verify_static_lake_config(true, true, false, false);
         anyhow::bail!(
-            "Lake would load dependency `{}` ({}), whose Lake config the gate never read: its package directory holds no Lake config; {UNREAD_LAKE_PACKAGE_REMEDY}: fail-closed static Lake config gate",
+            "Lake would load dependency `{}` ({}), whose Lake config the gate never read: its package directory holds no Lake config; {remedy}: fail-closed static Lake config gate",
             mp.name,
             mp.dir.display()
         );
@@ -12420,7 +12450,10 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
     // H-B10: when the gate refuses to let Lake load this workspace at all (a dependency config it
     // refused was left out), a dependency the root cannot import contributes none of its recipes
     // instead of failing the whole resolution. A workspace Lake may load materializes every
-    // recipe exactly as before (links, input digests and `pr-verify` consume them).
+    // recipe exactly as before (links, input digests and `pr-verify` consume them). The deferral
+    // keys on the narrow refusal alone: a workspace only the query's own check refuses (a present
+    // package directory with no config, below) fails at the query instead of deferring, since a
+    // deferral enters `workspace_lake_inputs_digest` and so the module keys.
     let lake_refused = !is_untrusted && ensure_lake_may_load_workspace(cfg).is_err();
     let mut needed: Option<Option<HashSet<PathBuf>>> = None;
     for pkg in std::iter::once(&mut resolved.root_pkg).chain(&mut resolved.dep_pkgs) {
@@ -12496,7 +12529,11 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
             let mut queried = Vec::with_capacity(names.len());
             for name in &names {
                 let target = format!("@{}/{}", pkg.base_name, name);
-                ensure_lake_may_load_workspace(cfg)?;
+                // The query loads the workspace under `apply_offline_lake_git_env`, as the trusted
+                // stock-lake build does, so it takes that build's check, not only the narrow one:
+                // Lake can check a pinned revision out of a present package directory's own Git
+                // objects, which needs no transport, and load a config the gate never read.
+                ensure_offline_lake_may_load_workspace(cfg, LAKE_MATERIALIZATION_REMEDY)?;
                 let mut query_cmd = Command::new(&tools.lake);
                 scrub_untrusted_env(&mut query_cmd);
                 apply_offline_lake_git_env(&mut query_cmd);
@@ -12511,11 +12548,14 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
                     .context("Failed to execute Lake materialization")?;
                 // Foreign code (Lakefile) just executed: invalidate per-process git filter memo (G7).
                 crate::trusted_tools::invalidate_git_filter_memo();
-                anyhow::ensure!(
-                    output.status.success(),
-                    "Lake materialization of `{target}` failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
+                if !output.status.success() {
+                    let (stdout, stderr) =
+                        (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                    let hint = lake_materialization_fetch_hint(&stderr)
+                        .or_else(|| lake_materialization_fetch_hint(&stdout))
+                        .unwrap_or_default();
+                    anyhow::bail!("Lake materialization of `{target}` failed: {stderr}{hint}");
+                }
                 let path: String = serde_json::from_slice(&output.stdout).with_context(|| {
                     format!("Lake target `{target}` must return a single FilePath")
                 })?;
@@ -16161,6 +16201,119 @@ mod tests {
             "L16: untrusted mode must never execute lake query"
         );
 
+        Ok(())
+    }
+
+    /// The env keys the P4-H1 fixture sets or clears, saved and restored around each test.
+    const P4_H1_ENV_KEYS: [&str; 7] = [
+        "TURBO_LEAN_HOME",
+        "TURBO_LEAN_CACHE_DIR",
+        "TURBO_LEAN_BIN",
+        "ELAN_HOME",
+        "TURBO_LEAN_ELAN_ROOTS",
+        "LEAN_CC",
+        "LAKE_P4_TEST",
+    ];
+
+    /// The Lake materialization query runs under `apply_offline_lake_git_env`, as the trusted
+    /// stock-lake build does, so it takes that build's check: a manifest entry whose package
+    /// directory is present but holds no config the resolve read stops it before Lake runs, as
+    /// Lake can check a pinned revision out of that directory's own Git objects with no
+    /// transport. The remedy names only the fetch, since an untrusted resolve refuses the recipe
+    /// the query would build. With the directory gone, the entry is one Lake never touches and the
+    /// query runs.
+    #[test]
+    fn lake_materialization_refuses_a_present_package_dir_with_no_config() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("unread-dir")?;
+        fx.apply_env(&env_guard);
+        clear_p4_h1_in_process_memos_for_test();
+        let entry = |name: &str, rev: String| {
+            serde_json::json!({
+                "type": "git", "name": name, "url": format!("https://example.invalid/{name}.git"),
+                "rev": rev, "inherited": false
+            })
+        };
+        let manifest = serde_json::json!({
+            "version": "1.1.0", "packagesDir": ".lake/packages",
+            "packages": [
+                entry("recip", "1".repeat(40)),
+                entry("otherdep", "2".repeat(40)),
+                entry("ghost", "3".repeat(40)),
+            ]
+        });
+        fs::write(fx.proj.join("lake-manifest.json"), manifest.to_string())?;
+        let ghost = fx.proj.join(".lake/packages/ghost");
+        fs::create_dir_all(&ghost)?;
+        let err = match resolve_project_config_with_trust(&fx.proj, false) {
+            Ok(_) => panic!("the materialization query must refuse a package directory with no config"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("`ghost`")
+                && err.contains("its package directory holds no Lake config")
+                && err.contains(LAKE_MATERIALIZATION_REMEDY)
+                && !err.contains("--mode untrusted"),
+            "{err}"
+        );
+        assert_eq!(fx.lake_calls(), 0, "the refusal comes before Lake runs");
+        fs::remove_dir(&ghost)?;
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_with_trust(&fx.proj, false)?;
+        assert!(
+            cfg.dep_pkgs.iter().any(|p| p.base_name == "recip"),
+            "control: the recipe package resolves"
+        );
+        assert_eq!(fx.lake_calls(), 1, "control: with the directory gone the query runs");
+        Ok(())
+    }
+
+    /// When Lake stops the materialization query at a dependency it would have to fetch (the query
+    /// runs with Git's transports off), the error names the fetch as the remedy. Any other Lake
+    /// failure keeps Lake's text alone.
+    #[test]
+    fn lake_materialization_fetch_failure_names_the_remedy() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("fetch-hint")?;
+        fx.apply_env(&env_guard);
+        let failing_lake = |line: &str| -> Result<String> {
+            let lake = fx.tc_root.join("bin").join("lake");
+            fs::write(
+                &lake,
+                format!("#!/bin/sh\necho call >> '{}'\necho '{line}' >&2\nexit 1\n", fx.lake_log.display()),
+            )?;
+            fs::set_permissions(&lake, fs::Permissions::from_mode(0o755))?;
+            clear_p4_h1_in_process_memos_for_test();
+            match resolve_project_config_with_trust(&fx.proj, false) {
+                Ok(_) => anyhow::bail!("a failed materialization query must fail the resolve"),
+                Err(e) => Ok(format!("{e:#}")),
+            }
+        };
+        let err = failing_lake(&format!("error: recip: {LAKE_FETCH_FAILED}"))?;
+        assert!(
+            err.contains("Lake materialization of `@recip/")
+                && err.contains(LAKE_FETCH_FAILED)
+                && err.contains("the Lake materialization query runs with Git's transports off")
+                && err.contains(LAKE_MATERIALIZATION_REMEDY)
+                && !err.contains("--mode untrusted"),
+            "{err}"
+        );
+        assert_eq!(fx.lake_calls(), 1, "the query ran once");
+        let other = failing_lake("error: recip: simulated build failure")?;
+        assert!(
+            other.contains("Lake materialization of `@recip/")
+                && other.contains("simulated build failure")
+                && !other.contains(LAKE_MATERIALIZATION_REMEDY),
+            "control: another failure gets no remedy line: {other}"
+        );
+        assert_eq!(fx.lake_calls(), 2, "control: the query ran again");
         Ok(())
     }
 
