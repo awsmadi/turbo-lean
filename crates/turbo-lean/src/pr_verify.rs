@@ -5345,7 +5345,7 @@ pub fn run_ci_verify_command(
                 // Never publish or complete a con-leche singleflight lease after falling back to
                 // standard; drop the con-leche lease so only the standard action key is written.
                 if let Some(lease) = lease_opt.take() {
-                    store.remove_singleflight_done(&lease.action_key);
+                    store.remove_singleflight_done(lease.action_key());
                 }
             }
 
@@ -9583,16 +9583,16 @@ fn compile_standalone_statement_modules(
                                 Ok(())
                             })();
                             if pub_res.is_err() {
-                                st.remove_singleflight_done(&lease.action_key);
+                                st.remove_singleflight_done(lease.action_key());
                             }
                         } else {
-                            st.remove_singleflight_done(&lease.action_key);
+                            st.remove_singleflight_done(lease.action_key());
                         }
                     }
                 }
                 Some(Err(e)) => {
                     if let (Some(lease), Some(st)) = (pending_lease.take(), store.as_deref_mut()) {
-                        st.remove_singleflight_done(&lease.action_key);
+                        st.remove_singleflight_done(lease.action_key());
                         drop(lease);
                     }
                     if first_err.is_none() {
@@ -9601,7 +9601,7 @@ fn compile_standalone_statement_modules(
                 }
                 None => {
                     if let (Some(lease), Some(st)) = (pending_lease.take(), store.as_deref_mut()) {
-                        st.remove_singleflight_done(&lease.action_key);
+                        st.remove_singleflight_done(lease.action_key());
                         drop(lease);
                     }
                 }
@@ -11488,7 +11488,7 @@ fn write_cached_json_blob<T: serde::Serialize>(
         .publish_action_with_blob(&lease, &bytes, "stmt_report", rel_path, dur_ms, "trusted")
         .is_err()
     {
-        st.remove_singleflight_done(&lease.action_key);
+        st.remove_singleflight_done(lease.action_key());
     }
 }
 
@@ -13876,10 +13876,10 @@ fn kernel_statement_changes_and_csimp_with_trust(
                                         Ok(())
                                     })();
                                     if pub_res.is_err() {
-                                        pub_store.remove_singleflight_done(&lease.action_key);
+                                        pub_store.remove_singleflight_done(lease.action_key());
                                     }
                                 } else {
-                                    pub_store.remove_singleflight_done(&lease.action_key);
+                                    pub_store.remove_singleflight_done(lease.action_key());
                                 }
                             }
                         }

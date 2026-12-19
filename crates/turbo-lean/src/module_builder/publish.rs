@@ -5350,7 +5350,7 @@ pub(super) fn commit_staged_module_cas_entry(
                 // them (GC owns them), and nothing was published.
                 Ok(None) => Ok(None),
                 Err(e) => {
-                    store.remove_singleflight_done(&lease.action_key);
+                    store.remove_singleflight_done(lease.action_key());
                     drop(lease);
                     Err(e)
                 }

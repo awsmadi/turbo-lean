@@ -1238,7 +1238,7 @@ pub(crate) fn store_csimp_observation_bytes(
         ingest.as_ref().map(|g| (g, &mut lease)),
     )? {
         if let Err(e) = store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
-            store.remove_singleflight_done(&lease.action_key);
+            store.remove_singleflight_done(lease.action_key());
             drop(lease);
             return Err(e);
         }

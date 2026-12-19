@@ -394,13 +394,24 @@ struct UnitStage {
     borrowed: std::collections::HashSet<String>,
 }
 
+/// A leader's lease on one action key. Its key, toolchain and kind are fixed when the
+/// store grants it and are read-only outside the store: the publishers trust a lease's
+/// key as the one `acquire_singleflight` checked, so no caller can point a granted lease
+/// at another key.
 pub struct SingleflightLease {
     unit_stage: Option<UnitStage>,
-    pub action_key: String,
-    pub toolchain: String,
-    pub kind: String,
+    action_key: String,
+    toolchain: String,
+    kind: String,
     pub fencing_token: i64,
     lock_file: File,
+}
+
+impl SingleflightLease {
+    /// The key this lease leads.
+    pub fn action_key(&self) -> &str {
+        &self.action_key
+    }
 }
 
 impl Drop for SingleflightLease {

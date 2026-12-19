@@ -4922,7 +4922,7 @@ pub(super) fn check_single_decl(
         leading @ (SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly { .. }) => {
             let (lease_opt, lease_key) = match leading {
                 SingleflightOutcome::Leader(lease) => {
-                    let key = lease.action_key.clone();
+                    let key = lease.action_key().to_string();
                     (Some(lease), key)
                 }
                 SingleflightOutcome::VerifyOnly { action_key } => (None, action_key),

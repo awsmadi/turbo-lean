@@ -2748,7 +2748,7 @@ pub(crate) fn store_compiled_module_csimp_observation(
     // (unreachable: acquire never mints one): publish nothing, no CAS bytes behind.
     if let Some(entries) = store.stage_blob_batch(&items, trust_domain, 0, ingest.as_ref().map(|g| (g, &mut lease)))? {
         if let Err(e) = store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
-            store.remove_singleflight_done(&lease.action_key);
+            store.remove_singleflight_done(lease.action_key());
             drop(lease);
             return Err(e);
         }
