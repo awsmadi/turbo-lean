@@ -1507,7 +1507,13 @@ pub(super) fn check_single_file(
                     }
                 }
             }
-            if !verified.is_empty() && defer_shard_publish.is_none() && !degraded {
+            // Partial progress persists ONLY on the error path: a clean run reaches the
+            // one gated publish below, so the degrade gate lives in one place per path.
+            if first_err.is_some()
+                && !verified.is_empty()
+                && defer_shard_publish.is_none()
+                && !degraded
+            {
                 let now = db::now_unix();
                 let mut partial_items = Vec::with_capacity(verified.len());
                 for (shard_key, shard, shard_dur_ms) in &verified {
