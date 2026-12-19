@@ -8846,6 +8846,26 @@ pub(super) fn names_meet_import_heads(names: &[String], heads: &HashSet<String>)
     names.iter().any(|n| n.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?'))).any(|p| heads.contains(p)))
 }
 
+/// How many package roots the source-import memo holds before it evicts. Each entry is one root's;
+/// the bound was 64 when an entry held a whole root set, so 1024 holds as much as 64 workspaces of
+/// up to 16 packages each, and a root two workspaces share is held once.
+pub(super) const SOURCE_IMPORTS_MEMO_ROOTS: usize = 1024;
+
+/// Insert `key` into a memo bounded at `cap` entries by evicting entries the current call did not
+/// use (`in_call`), never by clearing: a call over more roots than `cap` keeps every root it
+/// answered, so its next call over the same roots walks none of them again. The memo exceeds `cap`
+/// only while one call's own roots outnumber it, and shrinks back as later calls evict.
+pub(super) fn bounded_memo_insert<V>(memo: &mut HashMap<PathBuf, V>, cap: usize, in_call: &HashSet<PathBuf>, key: PathBuf, value: V) {
+    if !memo.contains_key(&key) {
+        let excess = (memo.len() + 1).saturating_sub(cap);
+        let victims: Vec<PathBuf> = memo.keys().filter(|k| !in_call.contains(*k)).take(excess).cloned().collect();
+        for victim in &victims {
+            memo.remove(victim);
+        }
+    }
+    memo.insert(key, value);
+}
+
 /// The modules the `import`s of some package sources name: exact module paths (`A/B/C`) from each
 /// parsed header and, for a source whose header does not parse, the legacy over-approximation (the
 /// first name component of the 3 identifiers after every `import` token). `read_all` is false if a
@@ -8873,7 +8893,10 @@ impl SourceImports {
         let sig = |p: &Path| fs::metadata(p).ok().map(|m| crate::zygote::OleanFileStatSig::from_meta(&m));
         let memo = MEMO.get_or_init(Default::default);
         let mut out = SourceImports { read_all: true, ..Default::default() };
+        // The roots this call has answered, which its own insertions never evict.
+        let mut in_call: HashSet<PathBuf> = HashSet::new();
         for root in roots {
+            in_call.insert(root.to_path_buf());
             let hit = memo.lock().ok().and_then(|m| m.get(root).cloned()).filter(|(watch, _)| watch.iter().all(|(p, s)| sig(p) == *s));
             let one = match hit {
                 Some((_, one)) => one,
@@ -8897,7 +8920,7 @@ impl SourceImports {
                             && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())).then_some((p, None)),
                     }).collect();
                     if let Some(watch) = watch.filter(|w| one.read_all && w.iter().all(|(_, s)| s.as_ref().is_none_or(|s| crate::module_builder::olean_stat_sig_trusted_at(s, started)))) {
-                        if let Ok(mut m) = memo.lock() { if m.len() >= 64 { m.clear(); } m.insert(root.to_path_buf(), (watch, one.clone())); }
+                        if let Ok(mut m) = memo.lock() { bounded_memo_insert(&mut m, SOURCE_IMPORTS_MEMO_ROOTS, &in_call, root.to_path_buf(), (watch, one.clone())); }
                     }
                     one
                 }
@@ -16819,6 +16842,49 @@ mod tests {
         SourceImports::of_packages([a.as_path(), fresh.as_path()]);
         assert_eq!(walks() - w0, 3, "the aged root is memoized, the fresh one is walked again");
         Ok(())
+    }
+
+    /// One call over more roots than the old 64-entry bound keeps every root it walked, so the
+    /// next call over the same roots walks none of them again.
+    #[test]
+    fn source_imports_memo_keeps_a_call_over_many_roots() -> Result<()> {
+        let base = TempDirGuard(std::env::temp_dir().join(format!("tl-srcimp-many-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        let roots: Vec<PathBuf> = (0..70).map(|k| base.0.join(format!("r{k}"))).collect();
+        for (k, r) in roots.iter().enumerate() {
+            fs::create_dir_all(r)?;
+            fs::write(r.join(format!("M{k}.lean")), "import Foo\n")?;
+        }
+        // Aged, so every walk below is memoized.
+        std::thread::sleep(std::time::Duration::from_millis(2300));
+        let walks = || SOURCE_IMPORT_WALKS_ON_THREAD.with(|c| c.get());
+        let w0 = walks();
+        assert!(SourceImports::of_packages(roots.iter().map(PathBuf::as_path)).read_all);
+        assert_eq!(walks() - w0, 70, "control: the first call walks every root once");
+        SourceImports::of_packages(roots.iter().map(PathBuf::as_path));
+        assert_eq!(walks() - w0, 70, "the second call over the same roots walks none of them");
+        Ok(())
+    }
+
+    /// The bound evicts entries the current call did not use, never the call's own, and shrinks
+    /// back to the cap once a later call inserts.
+    #[test]
+    fn bounded_memo_insert_never_evicts_the_calls_own_roots() {
+        let p = |s: &str| PathBuf::from(format!("/r/{s}"));
+        let mut memo: HashMap<PathBuf, u8> = HashMap::new();
+        let first: HashSet<PathBuf> = ["a", "b", "c", "d", "e"].into_iter().map(p).collect();
+        for k in ["a", "b", "c", "d", "e"] { bounded_memo_insert(&mut memo, 3, &first, p(k), 0); }
+        assert_eq!(memo.len(), 5, "a call over more roots than the cap keeps all of them");
+        let second: HashSet<PathBuf> = [p("f")].into_iter().collect();
+        bounded_memo_insert(&mut memo, 3, &second, p("f"), 1);
+        assert_eq!(memo.len(), 3, "the next call's insertion evicts back to the cap");
+        assert!(memo.contains_key(&p("f")), "and keeps its own root");
+        bounded_memo_insert(&mut memo, 3, &second, p("f"), 2);
+        assert_eq!((memo.len(), memo.get(&p("f"))), (3, Some(&2)), "re-inserting a held key evicts nothing");
+        let mut full: HashMap<PathBuf, u8> = HashMap::new();
+        let only: HashSet<PathBuf> = [p("x")].into_iter().collect();
+        for k in ["g", "h", "i"] { bounded_memo_insert(&mut full, 3, &HashSet::new(), p(k), 0); }
+        bounded_memo_insert(&mut full, 3, &only, p("x"), 0);
+        assert_eq!(full.len(), 3, "a full memo evicts one entry for one insertion, never clears");
     }
 
     /// B02-01: the literal namespace reader returns `None` (fail closed) for any declaration body it
