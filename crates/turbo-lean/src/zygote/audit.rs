@@ -2671,10 +2671,16 @@ pub(crate) fn read_compiled_module_csimp_observation(
 /// Canonical CAS action key for a module's compiled `csimp` observation metadata, keyed strictly
 /// by its `.olean` artifact-set BLAKE3 digest.
 ///
-/// The key is deliberately environment-independent: an observation describes the artifact's
-/// own bytes, so a degraded search environment never reaches this key family, and no
-/// degrade marker is re-prepended here (hashing drops any marker in the input). Persisting
-/// an observation on a degraded run is therefore sound; the observers need no degrade gate.
+/// The key is deliberately environment-independent: it names the artifact by digest only,
+/// and no degrade marker is re-prepended here (hashing drops any marker in the input), so a
+/// key-based degrade gate never fires for this family.
+///
+/// What the key does NOT guarantee: that the stored observation describes that digest's
+/// artifact. The observation is read by MODULE NAME through the caller's search path and
+/// stored under the digest the caller supplies, so a degraded search path that drops the
+/// module's own lib dir and finds a same-named module elsewhere would store the wrong
+/// `.olean`'s observation under the real artifact's digest, where healthy runs trust it.
+/// Nothing here gates that case.
 pub(crate) fn csimp_observation_cache_action_key(olean_digest: &str) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"turbo-lean-csimp-obs-v1\n");
@@ -4406,9 +4412,10 @@ pub(crate) fn audit_compiled_shard_module_with_zygote(
 
 #[cfg(test)]
 mod csimp_observation_key_tests {
-    /// The csimp-observation key is a hex mint that never carries the degrade marker, even
-    /// when its input does: the observers rely on this (they carry no degrade gate), so a
-    /// future re-prepend here would need gates back at both observers.
+    /// Pins the key's SHAPE only: a hex mint that never carries the degrade marker, even when
+    /// its input does, so a key-based degrade gate cannot fire for this family. It does not
+    /// pin that persisting an observation on a degraded run is sound: the key cannot know
+    /// which `.olean` the observation was read from (see `csimp_observation_cache_action_key`).
     #[test]
     fn csimp_observation_key_never_carries_the_degrade_marker() {
         let marked = format!("{}:test_reason:feed", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
