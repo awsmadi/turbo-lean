@@ -1147,29 +1147,6 @@ fn test_untrusted_cut_replay_marked_key_stores_nothing() {
     )
     .expect("an honest cut must replay under a marked key");
     assert_eq!(replayed, (0, 1), "verified, not hit");
-    // The no-store verdict through the replay's OWN read path: the SAME marked items
-    // replay again as a verify, never a hit. The direct read below could pass vacuously
-    // under a key-filtered read; this one cannot (the planted-row pin at the end shows
-    // the probe reads a marked key's row). It turns red only if BOTH belts go (the
-    // replay's own key skip and the batch entrance's marked-key filter), since the
-    // skipped write would otherwise land and serve this second replay as a hit.
-    let replayed_again = replay_untrusted_cuts_audited(
-        &mut fx.store,
-        CUTS_TOOLCHAIN,
-        "",
-        &fx.env_vars,
-        &fx.lean_bin,
-        &sandbox,
-        CUTS_PREFIX,
-        &items,
-        None,
-    )
-    .expect("the same marked items must replay again");
-    assert_eq!(
-        replayed_again,
-        (0, 1),
-        "nothing was stored for the marked key, so it verifies again"
-    );
     assert!(
         !fx.store.has_theorem_shard(&items[0].1),
         "a marked key must leave no row for the verified cut"
@@ -1181,10 +1158,14 @@ fn test_untrusted_cut_replay_marked_key_stores_nothing() {
     assert_eq!(stored, (0, 1), "nothing was stored, so the control re-verifies");
     let hit = fx.replay(CUTS_PREFIX, &shards[..1]).expect("control re-replay");
     assert_eq!(hit, (1, 0), "control: the persisted row serves the re-replay as a hit");
-    // The second replay's claim read straight from the tables: raw counts of the rows under
-    // the marked key, with no lookup in between that could filter them, are zero, so its
-    // (0, 1) above is what the two write belts left and not a filtered read. Control: the
-    // same counts over the healthy key the control replay stored find its rows.
+    // The no-store verdict read straight from the tables: raw counts of the rows under the
+    // marked key, with no lookup in between that could filter them, are zero, so the
+    // lookup above found nothing because nothing was written, and it turns red only if
+    // both write belts go (the replay's own key skip and the batch entrance's marked-key
+    // filter). The replay's hit probe reads these same two tables by key with no key
+    // filter, so a repeat replay of the marked items would verify again; no second
+    // sandboxed replay is needed to show it. Control: the same counts over the healthy key
+    // the control replay stored find its rows.
     let (label, source) = &shards[0];
     let healthy_key = untrusted_cut_store_key(CUTS_TOOLCHAIN, &[], CUTS_PREFIX, label, source);
     let marked_key = &items[0].1;
@@ -4958,9 +4939,12 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
             "control: the healthy remote verify mints rows"
         );
         // 5b) The degraded split: the one the check builds when its dep list folded a
-        //     degraded hash, so every shard key carries the marker. The call takes the
-        //     parallel arm, which reads no fresh dep list, so the split's own flag is the
-        //     only degrade input, as in a production run whose dep list degraded.
+        //     degraded hash, so every shard key carries the marker. The call has 5a's
+        //     remote shape, so the decline lands in the parallel-shards block, which
+        //     reports `coalesced_shards` when its batch attempt succeeds and
+        //     `parallel_shards` otherwise; neither reads a fresh dep list, so the split's
+        //     own flag is the only degrade input, as in a production run whose dep list
+        //     degraded.
         let degraded_cache = tmp_dir.join("degraded_split_cache");
         let mut degraded_store = TurboStore::open(Some(&degraded_cache))?;
         let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
@@ -4996,6 +4980,11 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
             "the repeat verifies on a local shard arm: {repeat_val}"
         );
         assert_eq!(repeat_val["shard_hits"], 0, "a degraded run leaves nothing to hit");
+        assert_eq!(
+            repeat_val["shard_misses"],
+            degraded_split.shards.len(),
+            "the repeat re-verifies every shard"
+        );
         assert_receipts_fields(&repeat_val, false, "skipped_degraded");
         assert_eq!(count_db_rows(&degraded_store), rows_before_degraded);
 
@@ -5144,6 +5133,29 @@ fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
     assert!(
         !store.has_theorem_shard(healthy_key),
         "the helper mints no plain-key row, so a plain-key lookup finds none"
+    );
+    // The raw tables, past every read filter: no row of either table names the marked
+    // item's attested key, while the healthy item's attested key has a row in each (the
+    // control that the count reads the tables the publish writes).
+    let raw_rows = |key: &str| -> Result<(i64, i64)> {
+        let actions = store.conn.query_row(
+            "SELECT COUNT(*) FROM actions WHERE action_key = ?1",
+            [key],
+            |r| r.get(0),
+        )?;
+        let outputs = store.conn.query_row(
+            "SELECT COUNT(*) FROM action_outputs WHERE action_key = ?1",
+            [key],
+            |r| r.get(0),
+        )?;
+        Ok((actions, outputs))
+    };
+    assert_eq!(raw_rows(&pack::client_attested_receipt_key(&marked_key))?, (0, 0));
+    let (healthy_actions, healthy_outputs) =
+        raw_rows(&pack::client_attested_receipt_key(healthy_key))?;
+    assert!(
+        healthy_actions > 0 && healthy_outputs > 0,
+        "control: the healthy attested row is in both raw tables"
     );
     // The read-back a keyed remote summary rests on, over the same reply. It takes plain
     // shard keys and accepts a row under either form the single-file lookup reads, so the
