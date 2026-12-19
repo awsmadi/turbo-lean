@@ -5157,24 +5157,63 @@ fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
         healthy_actions > 0 && healthy_outputs > 0,
         "control: the healthy attested row is in both raw tables"
     );
-    // The read-back a keyed remote summary rests on, over the same reply. It takes plain
-    // shard keys and accepts a row under either form the single-file lookup reads, so the
-    // healthy item counts as stored through its attested row and only the marked one is
-    // missing: that arm notes partial, never stored.
-    let plain: Vec<String> = items.iter().map(|i| i.shard_key.clone()).collect();
-    assert_eq!(keys_without_rows(&store, &plain, &dir), 1);
-    // A read-back that fails (the table it reads is gone) counts every key as missing,
+    // The read-back a keyed remote summary rests on, over the same reply. It applies the
+    // single-file lookup's own test to either key form, so the healthy item counts as
+    // stored through its attested row and only the marked one is missing: that arm notes
+    // partial, never stored.
+    assert_eq!(keys_without_rows(&store, &items, &dir), 1);
+    // A row is not a receipt: a planted plain-key row whose receipt records another kernel
+    // type hash is one the lookup would invalidate and re-verify, so the read-back counts
+    // its item as missing, though the row is there. Controls: the same row read with the
+    // hash it records (rooted or not) serves, and an item with no expected hash never does.
+    let stale_kth = "3".repeat(64);
+    let stale_key = "stale-shard-key";
+    let stale_receipt = make_attested_shard_receipt_bytes(
+        "Off.stale",
+        "",
+        "",
+        "",
+        db::now_unix(),
+        Some(&stale_kth),
+    )?;
+    store.put_theorem_shard(
+        "leanprover/lean4:v4.36.0",
+        stale_key,
+        "Off.stale",
+        &stale_receipt,
+        1,
+    )?;
+    assert!(store.has_theorem_shard(stale_key), "fixture: the planted row is there");
+    let wanted_kth = "4".repeat(64);
+    assert_eq!(
+        keys_without_rows(&store, &[item(stale_key, "_root_.Off.stale", &wanted_kth)], &dir),
+        1,
+        "a row whose receipt records another kernel type hash is not stored"
+    );
+    assert_eq!(
+        keys_without_rows(&store, &[item(stale_key, "_root_.Off.stale", &stale_kth)], &dir),
+        0,
+        "control: the same row read with the hash it records serves"
+    );
+    assert_eq!(
+        keys_without_rows(&store, &[item(stale_key, "Off.stale", &stale_kth)], &dir),
+        0,
+        "control: the decl name compares de-rooted"
+    );
+    let mut no_hash = item(stale_key, "Off.stale", &stale_kth);
+    no_hash.expected_kernel_type_hash = None;
+    assert_eq!(keys_without_rows(&store, &[no_hash], &dir), 1);
+    // A read-back that fails (the table it reads is gone) counts every item as missing,
     // so a verified healthy batch notes partial instead of failing the check.
     let healthy_only = &items[..1];
-    let healthy_keys: Vec<String> = healthy_only.iter().map(|i| i.shard_key.clone()).collect();
     assert_eq!(
-        keys_without_rows(&store, &healthy_keys, &dir),
+        keys_without_rows(&store, healthy_only, &dir),
         0,
         "control: the healthy row reads back before the table is dropped"
     );
     store.conn.execute_batch("DROP TABLE action_outputs")?;
-    let unstored = keys_without_rows(&store, &healthy_keys, &dir);
-    assert_eq!(unstored, healthy_keys.len());
+    let unstored = keys_without_rows(&store, healthy_only, &dir);
+    assert_eq!(unstored, healthy_only.len());
     let mut out = serde_json::json!({});
     assert!(!note_wire_receipts_persisted(
         &mut out,

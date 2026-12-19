@@ -1599,10 +1599,10 @@ fn wire_items_degraded(items: &[crate::pack::CheckShardBatchItem]) -> bool {
 
 /// The persistence note of a KEYED remote arm: the degrade half reads the same wire keys
 /// its publish gate reads ([`wire_items_degraded`]), never the split flag, and the stored
-/// half reads what actually landed: `unstored` is the arm's read-back count of items with
-/// no row under either form the single-file lookup reads ([`keys_without_rows`]), so a
-/// reply that did not attest every item, or a read-back that failed, reads `partial`,
-/// never `stored`.
+/// half reads what actually landed: `unstored` is the arm's read-back count of items the
+/// single-file lookup would not serve under either form it reads ([`keys_without_rows`]),
+/// so a reply that did not attest every item, a stale row the lookup would invalidate, or
+/// a read-back that failed, reads `partial`, never `stored`.
 fn note_wire_receipts_persisted(
     out_json: &mut serde_json::Value,
     items: &[crate::pack::CheckShardBatchItem],
@@ -1626,36 +1626,67 @@ fn note_wire_receipts_persisted(
     note_receipts_persisted(out_json, persisted, state, reason, subject)
 }
 
-/// How many of the shard `keys` have no current trusted row under either form the
-/// single-file lookup reads (the plain key, or its `client-attested-v1:` form), read back
-/// from the store after a publish: the truth a summary reports, rather than a prediction of
-/// what the store's entrance filter or its upsert rule admitted. The keyed remote arms whose
-/// rows a single-file re-check serves both call it with plain shard keys.
+/// How many of the wire `items` a repeat single-file check would NOT serve as a hit, read
+/// back from the store after a publish: the truth a summary reports, rather than a
+/// prediction of what the store's entrance filter or its upsert rule admitted. The keyed
+/// remote arms whose rows a single-file re-check serves both call it with their request
+/// items.
+///
+/// It applies the lookup's own test, not row presence: an item counts as stored only when
+/// the plain key or its `client-attested-v1:` form holds a trusted, completed, intact row
+/// whose receipt names the item's de-rooted decl and its expected kernel type hash under
+/// current verifier versions (`has_attested_decl_receipt`'s body). A row that fails that
+/// test is one the lookup invalidates and re-verifies, so it was never a stored receipt. A
+/// trusted publish replaces the row it lands on (the upsert updates the action and swaps
+/// its outputs), but a row this run did not write keeps whatever receipt it had: a plain
+/// key the offload helper never writes, or an attested key whose item the reply did not
+/// attest. An item with no expected kernel type hash can never pass the lookup, so it
+/// counts as missing.
 ///
 /// The read-back only fills in the summary, and the verdict already stands, so a failed
 /// read (a busy shared store, say) does not fail the check: it warns once, naming
-/// `subject`, and counts every key as missing, which reports the receipts as not persisted.
-/// Under-claiming is the safe direction for a receipt report.
-fn keys_without_rows(store: &TurboStore, keys: &[String], subject: &Path) -> usize {
-    let mut lookup = Vec::with_capacity(keys.len() * 2);
-    lookup.extend(keys.iter().cloned());
-    lookup.extend(keys.iter().map(|k| crate::pack::client_attested_receipt_key(k)));
-    match store.batch_get_theorem_shards_readonly(&lookup, "trusted") {
-        Ok(present) => keys
-            .iter()
-            .filter(|k| {
-                !present.contains_key(*k)
-                    && !present.contains_key(&crate::pack::client_attested_receipt_key(k))
-            })
-            .count(),
-        Err(e) => {
-            eprintln!(
-                "[turbo-lean] warning: could not read back the receipts of `{}` ({e:#}); reporting them as not persisted",
-                subject.display()
-            );
-            keys.len()
+/// `subject`, and counts each item it could not read as missing, which reports the
+/// receipts as not persisted. Under-claiming is the safe direction for a receipt report.
+fn keys_without_rows(
+    store: &TurboStore,
+    items: &[crate::pack::CheckShardBatchItem],
+    subject: &Path,
+) -> usize {
+    let mut first_err: Option<anyhow::Error> = None;
+    let mut missing = 0usize;
+    for item in items {
+        let Some(kth) = item.expected_kernel_type_hash.as_deref() else {
+            missing += 1;
+            continue;
+        };
+        let decl = item
+            .decl_name
+            .strip_prefix("_root_.")
+            .unwrap_or(&item.decl_name);
+        let serves = |key: &str| -> Result<bool> {
+            Ok(store
+                .get_cached_action_no_hit_bump(key, "trusted")?
+                .is_some_and(|entries| {
+                    store.outputs_have_attested_decl_receipt(&entries, decl, kth)
+                }))
+        };
+        let attested_key = crate::pack::client_attested_receipt_key(&item.shard_key);
+        match serves(&item.shard_key).and_then(|plain| Ok(plain || serves(&attested_key)?)) {
+            Ok(true) => {}
+            Ok(false) => missing += 1,
+            Err(e) => {
+                missing += 1;
+                first_err.get_or_insert(e);
+            }
         }
     }
+    if let Some(e) = first_err {
+        eprintln!(
+            "[turbo-lean] warning: could not read back the receipts of `{}` ({e:#}); reporting them as not persisted",
+            subject.display()
+        );
+    }
+    missing
 }
 
 /// The drift belt beside an arm's ONE degrade binding: the split flag and the marker on
