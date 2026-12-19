@@ -3869,6 +3869,22 @@ pub(super) fn decl_strict_first_runs(shard_has_sorry: bool, clean_for_certificat
     !shard_has_sorry && clean_for_certification
 }
 
+/// The `--allow-sorry` decl arm's status, and whether its sorry is unaudited. A decl whose
+/// only run was the modulo-sorry run (no strict check runs in a file not clean for
+/// certification) and that reported no sorry has not been audited for one: the modulo run
+/// can miss a sorry it forgives (a prefix run's dropped list, an auxiliary name), so it may
+/// not claim `theorem_verified`. It reads `verified_modulo_sorry` with `sorry_unaudited`
+/// set, and `used_sorry` stays false: no sorry is known, so none is attributed.
+pub(super) fn allow_sorry_decl_status(used_sorry: bool, strict_first: bool) -> (&'static str, bool) {
+    let sorry_unaudited = !used_sorry && !strict_first;
+    let status = if used_sorry || sorry_unaudited {
+        "verified_modulo_sorry"
+    } else {
+        "theorem_verified"
+    };
+    (status, sorry_unaudited)
+}
+
 /// The budget of the modulo-sorry run that follows the strict one. After a strict refusal
 /// at its verdict the modulo run is a second request with its own budget, so a strict
 /// check that used most of the run's budget cannot leave the status run too little. Any
@@ -4569,16 +4585,13 @@ pub(super) fn check_single_decl(
         let stmt_feats =
             crate::matryoshka::parse_lean_stmt_features(target_decl, &shard.signature_text);
         let tactic_skeleton = crate::matryoshka::extract_tactic_skeleton(&shard.proof_text);
-        let status_str = if used_sorry {
-            "verified_modulo_sorry"
-        } else {
-            "theorem_verified"
-        };
-        let compact_summary = if used_sorry {
+        let (status_str, sorry_unaudited) = allow_sorry_decl_status(used_sorry, strict_first);
+        let compact_summary = if used_sorry || sorry_unaudited {
             format!(
-                "MODULO_SORRY decl={} sorry_count={} ms={} hbs={}",
+                "MODULO_SORRY decl={} sorry_count={}{} ms={} hbs={}",
                 target_decl,
                 sorry_decls.len(),
+                if sorry_unaudited { " unaudited" } else { "" },
                 dur_ms,
                 heartbeats_used
             )
@@ -4599,6 +4612,7 @@ pub(super) fn check_single_decl(
             "status": status_str,
             "allow_sorry": true,
             "used_sorry": used_sorry,
+            "sorry_unaudited": sorry_unaudited,
             "sorry_count": sorry_decls.len(),
             "sorry_decls": sorry_decls,
             "decl": target_decl,
@@ -4657,6 +4671,11 @@ pub(super) fn check_single_decl(
                     sorry_decls.len(),
                     sorry_decls.join(", "),
                     dur_ms
+                );
+            } else if sorry_unaudited {
+                println!(
+                    "[turbo-lean] VERIFIED MODULO SORRY `{}` (no sorry reported, unaudited: a file not clean for certification gets no strict check, {} ms)",
+                    target_decl, dur_ms
                 );
             } else {
                 println!(

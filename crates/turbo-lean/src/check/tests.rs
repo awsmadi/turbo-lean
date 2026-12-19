@@ -6268,6 +6268,18 @@ fn allow_sorry_decl_arm_runs_strict_only_when_storable_and_rebudgets_after_a_ref
     );
 }
 
+/// The `--allow-sorry` decl status: `theorem_verified` only when a strict check ran and no
+/// sorry was found; a decl whose only run was modulo reads `verified_modulo_sorry` with its
+/// sorry unaudited, never a claimed sorry; a found sorry reads `verified_modulo_sorry`.
+#[test]
+fn allow_sorry_decl_status_claims_theorem_verified_only_after_a_strict_check() {
+    use super::single_decl::allow_sorry_decl_status;
+    assert_eq!(allow_sorry_decl_status(false, true), ("theorem_verified", false), "control: strict ran, no sorry");
+    assert_eq!(allow_sorry_decl_status(false, false), ("verified_modulo_sorry", true), "modulo only: unaudited");
+    assert_eq!(allow_sorry_decl_status(true, true), ("verified_modulo_sorry", false), "a found sorry");
+    assert_eq!(allow_sorry_decl_status(true, false), ("verified_modulo_sorry", false), "a found sorry is not unaudited");
+}
+
 /// `check --decl --allow-sorry` stores a receipt only on a STRICT verdict, and reports the
 /// sorry a strict refusal proves. The divergence case: a `partial def` in the target's prefix
 /// whose body reaches an imported sorry. The modulo-sorry check passes it with no sorry
@@ -6309,6 +6321,13 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
     )?;
     let clean_file = proj.join("Mod/Clean.lean");
     fs::write(&clean_file, "theorem clean_thm : 2 + 2 = 4 := rfl\n")?;
+    // A clean decl in a file that is not clean for certification (a sibling holds a
+    // sorry): it gets no strict check, so its sorry is unaudited.
+    let sibling_file = proj.join("Mod/Sibling.lean");
+    fs::write(
+        &sibling_file,
+        "theorem sibling_bad : 1 = 2 := sorry\ntheorem sibling_ok : 2 + 2 = 4 := rfl\n",
+    )?;
 
     let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
     let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
@@ -6382,6 +6401,16 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
             "the strict check reached its verdict, so the miss is policy, not uncertified: {looped}"
         );
         let looped_key = looped["shard_key"].as_str().context("shard_key")?.to_string();
+        let sibling = check(&sibling_file, "sibling_ok")?;
+        assert_eq!(
+            sibling["status"], "verified_modulo_sorry",
+            "a decl whose only run was modulo may not claim theorem_verified: {sibling}"
+        );
+        assert_eq!(sibling["sorry_unaudited"], true, "{sibling}");
+        assert_eq!(clean["sorry_unaudited"], false, "control: a strict pass audited the sorry: {clean}");
+        assert_eq!(sibling["used_sorry"], false, "no sorry is known, so none is claimed: {sibling}");
+        assert_eq!(sibling["sorry_count"], 0, "and none is attributed: {sibling}");
+        assert_eq!(sibling["receipts_persisted"], false, "a file not clean for certification never stores: {sibling}");
         drop(check);
         assert!(
             store.get_cached_action_no_hit_bump(&clean_key, "trusted")?.is_some(),
