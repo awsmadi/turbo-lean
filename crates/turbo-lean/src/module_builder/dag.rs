@@ -16534,6 +16534,12 @@ mod tests {
         assert!(!lean_code_names_soundness_field("roots := #[`A]"), "control: `roots` is outside the set");
         let (plain, marked) = lean_config_refusal("guard-field-plain", &format!("{head}roots := #[`A]\n"), true)?;
         assert!(marked, "control: a field outside the set carries the marker: {plain}");
+        // The field need not share the refused line: a refusal anywhere in the file stops the
+        // parse that would class it.
+        let apart_body = "import Lake\nopen Lake DSL\nmacro \"mk\" : command => cmd\npackage app where\n  precompileImports := true\n";
+        let (apart, marked) = lean_config_refusal("guard-field-apart", apart_body, true)?;
+        assert!(apart.contains("`macro` (line 3)") && !apart.contains("(line 5)"), "the guard lists only the macro: {apart}");
+        assert!(!marked, "a soundness-bearing field on a line the guard accepted stays unmarked: {apart}");
         Ok(())
     }
 
