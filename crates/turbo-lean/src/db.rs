@@ -3045,22 +3045,11 @@ impl TurboStore {
         let _ = self.inflight_staged_shards.borrow_mut().take();
         // The degraded-persist gate, batch half (`key_carries_degrade`'s doc): every batch
         // publish route funnels through this entrance, so a new route must funnel here too.
-        // The receipts were still verified; only the persist is skipped.
-        let filtered: Vec<(String, String, Vec<u8>, i64)>;
-        let items: &[(String, String, Vec<u8>, i64)] = if items
-            .iter()
-            .any(|(k, _, _, _)| crate::lake_build::key_carries_degrade(k))
-        {
-            filtered = items
-                .iter()
-                .filter(|(k, _, _, _)| !crate::lake_build::key_carries_degrade(k))
-                .cloned()
-                .collect();
-            &filtered
-        } else {
-            items
-        };
-        if items.is_empty() {
+        // The receipts were still verified; only the persist is skipped. The filter runs in
+        // place (the staging loop skips marked items), so no receipt payload is cloned, and
+        // an empty or all-marked batch answers before the publication guard is taken.
+        let kept = |t: &(String, String, Vec<u8>, i64)| !crate::lake_build::key_carries_degrade(&t.0);
+        if !items.iter().any(kept) {
             return Ok(InflightBegin::NothingStaged);
         }
         let pub_guard = acquire_cas_publication_guard(&self.root)?;
@@ -3071,7 +3060,7 @@ impl TurboStore {
         let mut seen_prefix = [false; 256];
         let mut created_parents = std::collections::HashSet::new();
 
-        for (action_key, decl_name, receipt_bytes, dur_ms) in items {
+        for (action_key, decl_name, receipt_bytes, dur_ms) in items.iter().filter(|t| kept(t)) {
             let hash = blake3::hash(receipt_bytes).to_hex().to_string();
             let (inode, size) = if let Some(&(ino, sz)) = seen_blobs.get(&hash) {
                 (ino, sz)
@@ -3633,13 +3622,14 @@ impl TurboStore {
         axioms: &[String],
         signature: Option<&str>,
     ) -> Result<()> {
-        let axioms_json = serde_json::to_string(axioms)?;
         // Degraded-persist gate, attestation half: a marked key's action row never
         // exists, so an attestation for it would be an orphan that can never be
-        // read back with its action.
+        // read back with its action. Ahead of the serialization: a refused key does
+        // no work.
         if crate::lake_build::key_carries_degrade(action_key) {
             return Ok(());
         }
+        let axioms_json = serde_json::to_string(axioms)?;
         let now = now_unix();
         self.upsert(
             "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
@@ -8449,6 +8439,12 @@ pub fn prestage_theorem_shard_blobs_at(
     if items.is_empty() {
         return Ok(());
     }
+    // An all-marked batch stages nothing (the per-item gate below skips each item), so
+    // it answers before the publication guard, like the batch entrance does: a no-op
+    // must not take the shared lock or create its file on a fresh store.
+    if items.iter().all(|(k, ..)| crate::lake_build::key_carries_degrade(k)) {
+        return Ok(());
+    }
     let _pub_guard = acquire_cas_publication_guard(store_root)?;
     let mut seen_blobs = std::collections::HashSet::with_capacity(items.len());
     let mut seen_prefix = [false; 256];
@@ -9187,6 +9183,72 @@ mod tests {
         assert_eq!(
             outputs_of(&store, "conflict_pawb")?,
             vec![blake3::hash(b"trusted-bytes").to_hex().to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn degrade_marked_key(tail: &str) -> String {
+        format!("{}:test_reason:{tail}", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX)
+    }
+
+    /// The prestage writer skips every marked item, so an all-marked batch is a no-op —
+    /// and a no-op takes no publication guard: on a fresh store `locks/gc_publish.lock`
+    /// must not appear. The clean control takes the guard and stages its blob.
+    #[test]
+    fn all_marked_prestage_takes_no_publication_guard() -> Result<()> {
+        let (dir, store) = tmp_store("prestage_all_marked")?;
+        let guard_lock = store.root.join("locks").join("gc_publish.lock");
+        assert!(!guard_lock.exists(), "precondition: a fresh store has no publication-guard file");
+        let marked_receipt = b"marked-prestage-receipt".to_vec();
+        let marked_blob = store.blob_path(&blake3::hash(&marked_receipt).to_hex().to_string());
+        let marked_item = (degrade_marked_key("prestage"), "d".to_string(), marked_receipt, 1i64);
+        store.prestage_theorem_shard_blobs(std::slice::from_ref(&marked_item))?;
+        assert!(!guard_lock.exists(), "an all-marked prestage must take no publication guard");
+        assert!(!marked_blob.exists(), "an all-marked prestage must stage no blob");
+        let clean_receipt = b"clean-prestage-receipt".to_vec();
+        let clean_blob = store.blob_path(&blake3::hash(&clean_receipt).to_hex().to_string());
+        store.prestage_theorem_shard_blobs(&[
+            marked_item,
+            ("clean_prestage_key".to_string(), "d".to_string(), clean_receipt, 1),
+        ])?;
+        assert!(guard_lock.exists(), "control: a batch with a clean item takes the guard");
+        assert!(clean_blob.exists() && !marked_blob.exists(), "control: only the clean blob is staged");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The batch entrance filters marked keys IN PLACE and answers before the
+    /// publication guard: an all-marked begin stages nothing and creates no guard file
+    /// on a fresh store; a mixed batch stages exactly its clean member.
+    #[test]
+    fn batch_entrance_filters_marked_keys_before_the_guard() -> Result<()> {
+        let (dir, store) = tmp_store("entrance_marked")?;
+        let guard_lock = store.root.join("locks").join("gc_publish.lock");
+        assert!(!guard_lock.exists(), "precondition: a fresh store has no publication-guard file");
+        let marked = degrade_marked_key("entrance");
+        let item = |key: &str, receipt: &[u8]| (key.to_string(), "same".to_string(), receipt.to_vec(), 1i64);
+        let begin = store.begin_inflight_publish_theorem_shards(
+            "tc",
+            "trusted",
+            &[item(&marked, b"marked-receipt"), item(&format!("{marked}:again"), b"marked-receipt-2")],
+        )?;
+        assert_eq!(begin, InflightBegin::NothingStaged, "an all-marked begin stages nothing");
+        assert!(!guard_lock.exists(), "an all-marked begin must answer before the publication guard");
+        store.commit_inflight_publish()?;
+        let begin = store.begin_inflight_publish_theorem_shards(
+            "tc",
+            "trusted",
+            &[item(&marked, b"marked-receipt"), item("clean_entrance_key", b"clean-receipt")],
+        )?;
+        assert_eq!(begin, InflightBegin::Staged, "control: a mixed batch stages its clean member");
+        store.commit_inflight_publish()?;
+        assert!(store.has_theorem_shard("clean_entrance_key") && !store.has_theorem_shard(&marked));
+        let rows: i64 = store.conn.query_row("SELECT count(*) FROM actions", [], |r| r.get(0))?;
+        assert_eq!(rows, 1, "exactly the clean row lands");
+        assert!(
+            !store.blob_path(&blake3::hash(b"marked-receipt").to_hex().to_string()).exists(),
+            "the marked member's receipt is never staged"
         );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
