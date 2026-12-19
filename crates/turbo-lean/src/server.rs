@@ -3079,7 +3079,7 @@ mod toolchain_lean_path_tests {
             .expect_err("a `:`-carrying toolchain dir was appended to LEAN_PATH");
         let msg = format!("{err:#}");
         let needle = crate::module_builder::LakeEnvEntryError::Separator(':')
-            .describe(&bad_dir, "LEAN_PATH");
+            .describe(&bad_dir, crate::module_builder::SearchPathVar::LeanPath);
         assert!(
             msg.contains(&needle) && msg.contains(&format!("`{bad_dir}` cannot be a LEAN_PATH entry")),
             "{msg}"

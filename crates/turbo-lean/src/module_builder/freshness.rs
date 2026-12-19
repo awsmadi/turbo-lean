@@ -853,8 +853,8 @@ pub(crate) fn checked_lean_path_entry(dir: &Path) -> Result<Option<String>> {
     if s.is_empty() {
         return Ok(None);
     }
-    if let Some(err) = lake_env_entry_error(&s, "LEAN_PATH") {
-        return Err(anyhow::anyhow!("{}", err.describe(&s, "LEAN_PATH"))
+    if let Some(err) = lake_env_entry_error(&s, SearchPathVar::LeanPath) {
+        return Err(anyhow::anyhow!("{}", err.describe(&s, SearchPathVar::LeanPath))
             .context(format!("`{}` cannot be a LEAN_PATH entry", dir.display())));
     }
     Ok(Some(s))
@@ -875,8 +875,8 @@ pub(crate) fn canonicalized_checked_lean_path_entry(anchored: std::path::PathBuf
     let norm_pb = std::fs::canonicalize(&anchored).unwrap_or(anchored);
     let s = path_to_utf8_lean_path_entry(&norm_pb)
         .with_context(|| format!("`{}` cannot be a LEAN_PATH entry", norm_pb.display()))?;
-    if let Some(err) = lake_env_entry_error(&s, "LEAN_PATH") {
-        return Err(anyhow::anyhow!("{}", err.describe(&s, "LEAN_PATH"))
+    if let Some(err) = lake_env_entry_error(&s, SearchPathVar::LeanPath) {
+        return Err(anyhow::anyhow!("{}", err.describe(&s, SearchPathVar::LeanPath))
             .context(format!("`{}` cannot be a LEAN_PATH entry", norm_pb.display())));
     }
     Ok(s)
@@ -889,7 +889,7 @@ pub(crate) fn canonicalized_checked_lean_path_entry(anchored: std::path::PathBuf
 /// build over the one variable whose own rule drops. An empty conversion is nothing to
 /// drop. Returns the entry to push, or `None` when it was dropped or empty.
 pub(crate) fn checked_ld_dir_entry(dir: &Path, builder: &str) -> Option<String> {
-    let s = match path_to_utf8_env_entry(dir, "LD_LIBRARY_PATH") {
+    let s = match path_to_utf8_env_entry(dir, SearchPathVar::LdLibraryPath) {
         Ok(s) => s,
         Err(e) => {
             warn_dropped_ld_entry_once(dir, &format!("{e:#}"), builder);
@@ -947,21 +947,65 @@ pub(crate) fn path_to_utf8_lean_path_entry(p: &Path) -> Result<String> {
 /// checker's extra steps guard Lean's own path handling. The message names the path, not only
 /// the variable: the cause is a dir on disk, not something the user set. Inherited values are
 /// not vetted this way; see `split_inherited_utf8_env_entries`.
-pub(crate) fn path_to_utf8_env_entry(p: &Path, var: &str) -> Result<String> {
-    p.to_str()
-        .map(str::to_owned)
-        .with_context(|| format!("non-UTF8 path cannot be put on {var}: {}", p.display()))
+pub(crate) fn path_to_utf8_env_entry(p: &Path, var: SearchPathVar) -> Result<String> {
+    p.to_str().map(str::to_owned).with_context(|| {
+        format!("non-UTF8 path cannot be put on {}: {}", var.as_str(), p.display())
+    })
 }
 
-/// The separators that fragment an entry of `var` at consumption time: Lean splits
-/// `LEAN_PATH` (and `LEAN_SRC_PATH`) on `:`; the dynamic loader splits `LD_LIBRARY_PATH` on
-/// `:` AND `;` (glibc's ld.so treats both as separators). The first element is always `:`,
-/// the separator every consumer shares.
-pub(crate) fn path_list_separators(var: &str) -> &'static [char] {
-    if var == "LD_LIBRARY_PATH" {
-        &[':', ';']
-    } else {
-        &[':']
+/// The three search-path variables the lake-entry rule governs. The rule's semantics hang
+/// off the VARIANT, so a misspelled or new variable name cannot silently inherit
+/// `LEAN_PATH`'s semantics (no `;` split, no loader-token exemption) the way a raw string
+/// could: a new variable is a compile-visible decision at every site that matches on it.
+/// Env-map KEYS stay strings (`as_str`); this types the rule's parameter only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SearchPathVar {
+    LeanPath,
+    LeanSrcPath,
+    LdLibraryPath,
+}
+
+impl SearchPathVar {
+    /// Every variable, in the order the cache-form check walks them.
+    pub(crate) const ALL: [SearchPathVar; 3] = [
+        SearchPathVar::LeanPath,
+        SearchPathVar::LeanSrcPath,
+        SearchPathVar::LdLibraryPath,
+    ];
+
+    /// The variable's name, as an env-map key and in messages.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SearchPathVar::LeanPath => "LEAN_PATH",
+            SearchPathVar::LeanSrcPath => "LEAN_SRC_PATH",
+            SearchPathVar::LdLibraryPath => "LD_LIBRARY_PATH",
+        }
+    }
+
+    /// The separators that fragment an entry of this variable at consumption time: Lean
+    /// splits `LEAN_PATH` and `LEAN_SRC_PATH` on `:`; the dynamic loader splits
+    /// `LD_LIBRARY_PATH` on `:` AND `;` (glibc's ld.so treats both as separators). The
+    /// first element is always `:`, the separator every consumer shares.
+    pub(crate) fn separators(self) -> &'static [char] {
+        match self {
+            SearchPathVar::LdLibraryPath => &[':', ';'],
+            SearchPathVar::LeanPath | SearchPathVar::LeanSrcPath => &[':'],
+        }
+    }
+
+    /// Whether an `$ORIGIN` loader-token entry counts as absolute (`is_loader_token_entry`):
+    /// only to ld.so; to Lean's module search it is a relative dir named `$ORIGIN...`.
+    pub(crate) fn admits_loader_tokens(self) -> bool {
+        matches!(self, SearchPathVar::LdLibraryPath)
+    }
+
+    /// The cache-form check's empty rule (`check_cache_form`): a present, empty
+    /// `LD_LIBRARY_PATH` is a legitimate spawn product, since its entries are
+    /// drop-with-warning (`checked_ld_dir_entry`) and a project whose every candidate dir
+    /// drops spawns one. `LEAN_PATH` hard-fails before its join and `LEAN_SRC_PATH` carries
+    /// a literal `:`, so empty in either is corruption.
+    pub(crate) fn may_be_empty_in_cache_form(self) -> bool {
+        matches!(self, SearchPathVar::LdLibraryPath)
     }
 }
 
@@ -998,9 +1042,10 @@ pub(crate) enum LakeEnvEntryError {
 }
 
 impl LakeEnvEntryError {
-    pub(crate) fn describe(&self, entry: &str, var: &str) -> String {
+    pub(crate) fn describe(&self, entry: &str, var: SearchPathVar) -> String {
         // Neutral wording: the same rule runs in the Lake-env spawn AND the module-compile
         // builder, and the callers' own contexts name the source.
+        let var = var.as_str();
         match self {
             Self::Empty => format!("{var} entry is empty"),
             Self::Nul => format!("{var} entry contains a NUL byte"),
@@ -1014,9 +1059,10 @@ impl LakeEnvEntryError {
 
 /// THE lake-entry rule, in one place so no two sites can disagree: an entry of `var` is
 /// usable when it is non-empty, carries no NUL byte, carries none of `var`'s own list
-/// separators (`path_list_separators`), and is an absolute path — or, on `LD_LIBRARY_PATH`
-/// only, an `$ORIGIN` loader-token entry (`is_loader_token_entry`; the token means nothing
-/// to Lean's module search, so on `LEAN_PATH` it is a relative dir named `$ORIGIN...`).
+/// separators (`SearchPathVar::separators`), and is an absolute path — or, on
+/// `LD_LIBRARY_PATH` only (`SearchPathVar::admits_loader_tokens`), an `$ORIGIN`
+/// loader-token entry (`is_loader_token_entry`; the token means nothing to Lean's module
+/// search, so on `LEAN_PATH` it is a relative dir named `$ORIGIN...`).
 /// The callers: the spawn's declared pushes and final backstop, the cache-form validator,
 /// the `.lake/packages` scan skips, the module-compile builder's pushes, the per-entry
 /// `LEAN_PATH` anchor (`anchor_lean_path_entry_with_base`, which every anchoring site
@@ -1031,18 +1077,18 @@ impl LakeEnvEntryError {
 /// loader reads an empty `LD_LIBRARY_PATH` entry as the cwd the same way). The splitter
 /// alone drops an inherited empty SILENTLY (a trailing `:` in an exported value is routine,
 /// not a defect to warn about); every other site treats empty as invalid.
-pub(crate) fn lake_env_entry_error(entry: &str, var: &str) -> Option<LakeEnvEntryError> {
+pub(crate) fn lake_env_entry_error(entry: &str, var: SearchPathVar) -> Option<LakeEnvEntryError> {
     if entry.is_empty() {
         return Some(LakeEnvEntryError::Empty);
     }
     if entry.contains('\0') {
         return Some(LakeEnvEntryError::Nul);
     }
-    if let Some(sep) = entry.chars().find(|c| path_list_separators(var).contains(c)) {
+    if let Some(sep) = entry.chars().find(|c| var.separators().contains(c)) {
         return Some(LakeEnvEntryError::Separator(sep));
     }
     if !Path::new(entry).is_absolute()
-        && !(var == "LD_LIBRARY_PATH" && is_loader_token_entry(entry))
+        && !(var.admits_loader_tokens() && is_loader_token_entry(entry))
     {
         return Some(LakeEnvEntryError::Relative);
     }
@@ -1058,10 +1104,10 @@ pub(crate) fn lake_env_entry_error(entry: &str, var: &str) -> Option<LakeEnvEntr
 /// `builder` names which of the two dropped the entry in the warning, so a reader of the
 /// line knows whether a resolve or a module compile lost it.
 pub(crate) fn checked_declared_ld_entry(s: String, dir: &Path, builder: &str) -> Option<String> {
-    match lake_env_entry_error(&s, "LD_LIBRARY_PATH") {
+    match lake_env_entry_error(&s, SearchPathVar::LdLibraryPath) {
         None => Some(s),
         Some(e) => {
-            warn_dropped_ld_entry_once(dir, &e.describe(&s, "LD_LIBRARY_PATH"), builder);
+            warn_dropped_ld_entry_once(dir, &e.describe(&s, SearchPathVar::LdLibraryPath), builder);
             None
         }
     }
@@ -1154,7 +1200,7 @@ pub(crate) fn warn_dropped_ld_entry_once(dir: &Path, reason: &str, builder: &str
 /// alone: its valid neighbors are kept, and the warning names only that piece.
 pub(crate) fn split_inherited_utf8_env_entries(
     value: &std::ffi::OsStr,
-    var: &str,
+    var: SearchPathVar,
 ) -> Vec<String> {
     // BOUNDED (`WarnOnce`): the value can be a daemon client's carried library path, so
     // ever-new bad entries must not grow the set without limit. Keyed per (variable,
@@ -1162,6 +1208,7 @@ pub(crate) fn split_inherited_utf8_env_entries(
     // spelling is one-to-one with the bytes.
     static WARNED: WarnOnce = WarnOnce::new();
     let (parts, dropped) = classify_inherited_env_entries(value, var);
+    let var = var.as_str();
     for (reason, bytes) in dropped {
         if WARNED.first_time(
             format!("{var}\u{0}{}", bytes.escape_ascii()),
@@ -1182,16 +1229,16 @@ pub(crate) fn split_inherited_utf8_env_entries(
 /// of reach.
 pub(crate) fn classify_inherited_env_entries(
     value: &std::ffi::OsStr,
-    var: &str,
+    var: SearchPathVar,
 ) -> (Vec<String>, Vec<(&'static str, Vec<u8>)>) {
     // `split_paths` handles `:`, the separator every consumer shares; the variable's EXTRA
     // separators (the loader's `;`; none for LEAN_PATH, where `;` is a literal) split here.
-    let extra: &[char] = match path_list_separators(var) {
+    let extra: &[char] = match var.separators() {
         [_, rest @ ..] => rest,
         [] => &[],
     };
     // The byte split below compares single bytes, which is exact only for ASCII separators
-    // (every one `path_list_separators` names).
+    // (every one `SearchPathVar::separators` names).
     debug_assert!(extra.iter().all(char::is_ascii), "list separators must be ASCII");
     let (mut parts, mut dropped) = (Vec::new(), Vec::new());
     for p in std::env::split_paths(value) {
@@ -1280,7 +1327,7 @@ pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Pat
         norm.push(".");
     }
     let s = path_to_utf8_lean_path_entry(&norm)?;
-    if let Some(err) = lake_env_entry_error(&s, "LEAN_PATH") {
+    if let Some(err) = lake_env_entry_error(&s, SearchPathVar::LeanPath) {
         let introduced = raw_entry.to_str().is_some_and(|raw| !raw.contains(':'));
         let hint = if matches!(err, LakeEnvEntryError::Separator(_)) && introduced {
             format!(
@@ -1290,7 +1337,7 @@ pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Pat
         } else {
             String::new()
         };
-        anyhow::bail!("{}{hint}", err.describe(&s, "LEAN_PATH"));
+        anyhow::bail!("{}{hint}", err.describe(&s, SearchPathVar::LeanPath));
     }
     Ok(norm)
 }

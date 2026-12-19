@@ -882,11 +882,12 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
             // Fail closed on a resolved form the lake-entry rule rejects, as
             // `anchor_lean_path_str` does: the key joins on `:`, so a `:` would alias two
             // dir lists onto one key.
-            if let Some(err) = crate::module_builder::lake_env_entry_error(&s, "LEAN_PATH") {
+            let lean_path = crate::module_builder::SearchPathVar::LeanPath;
+            if let Some(err) = crate::module_builder::lake_env_entry_error(&s, lean_path) {
                 anyhow::bail!(
                     "caller LEAN_PATH entry `{}`: {}",
                     pb.display(),
-                    err.describe(&s, "LEAN_PATH")
+                    err.describe(&s, lean_path)
                 );
             }
             search_dirs.push((pb, s));

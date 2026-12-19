@@ -4094,7 +4094,7 @@ mod cow_pool_lean_path_tests {
             .expect_err("a `:`-carrying toolchain lib dir was joined into LEAN_PATH");
         let msg = format!("{err:#}");
         let needle = crate::module_builder::LakeEnvEntryError::Separator(':')
-            .describe(&bad_tc, "LEAN_PATH");
+            .describe(&bad_tc, crate::module_builder::SearchPathVar::LeanPath);
         assert!(
             msg.contains(&needle) && msg.contains(&format!("`{bad_tc}` cannot be a LEAN_PATH entry")),
             "{msg}"

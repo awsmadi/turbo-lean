@@ -1688,7 +1688,7 @@ end Consumer
         };
         let colon_s = colon.display().to_string();
         let sep = crate::module_builder::LakeEnvEntryError::Separator(':')
-            .describe(&colon_s, "LEAN_PATH");
+            .describe(&colon_s, crate::module_builder::SearchPathVar::LeanPath);
         for is_untrusted in [true, false] {
             let msg = refusal(is_untrusted, &colon);
             assert!(
@@ -1745,7 +1745,8 @@ end Consumer
     #[test]
     fn readers_check_the_scratch_and_toolchain_dirs_they_join() {
         let sep = |entry: &str| {
-            crate::module_builder::LakeEnvEntryError::Separator(':').describe(entry, "LEAN_PATH")
+            crate::module_builder::LakeEnvEntryError::Separator(':')
+                .describe(entry, crate::module_builder::SearchPathVar::LeanPath)
         };
         let scratch = Path::new("/s/scratch");
         // Control: clean dirs join in order, with the served value in place.

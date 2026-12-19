@@ -15978,7 +15978,7 @@ root = "Main"
         value.extend_from_slice(b"/bad_\xff");
         let parts = split_inherited_utf8_env_entries(
             std::ffi::OsStr::from_bytes(&value),
-            "LD_LIBRARY_PATH",
+            SearchPathVar::LdLibraryPath,
         );
         assert_eq!(
             parts,
@@ -15993,8 +15993,10 @@ root = "Main"
             ],
             "kept set mismatch"
         );
-        let lean_parts =
-            split_inherited_utf8_env_entries(std::ffi::OsStr::from_bytes(&value), "LEAN_PATH");
+        let lean_parts = split_inherited_utf8_env_entries(
+            std::ffi::OsStr::from_bytes(&value),
+            SearchPathVar::LeanPath,
+        );
         assert_eq!(
             lean_parts,
             ["/abs/keep", "/abs/semi;rel", "/abs/semi2;"],
@@ -16011,11 +16013,15 @@ root = "Main"
     fn split_inherited_env_keeps_valid_neighbors_of_a_non_utf8_piece() {
         use std::os::unix::ffi::OsStrExt;
         let value = b"/opt/good;/bad\xff:/x;rel;/y";
-        let parts =
-            split_inherited_utf8_env_entries(std::ffi::OsStr::from_bytes(value), "LD_LIBRARY_PATH");
+        let parts = split_inherited_utf8_env_entries(
+            std::ffi::OsStr::from_bytes(value),
+            SearchPathVar::LdLibraryPath,
+        );
         assert_eq!(parts, ["/opt/good", "/x", "/y"], "a non-UTF-8 piece took its neighbors");
-        let lean_parts =
-            split_inherited_utf8_env_entries(std::ffi::OsStr::from_bytes(value), "LEAN_PATH");
+        let lean_parts = split_inherited_utf8_env_entries(
+            std::ffi::OsStr::from_bytes(value),
+            SearchPathVar::LeanPath,
+        );
         assert_eq!(lean_parts, ["/x;rel;/y"], "LEAN_PATH kept set mismatch");
     }
 
@@ -16027,14 +16033,44 @@ root = "Main"
     fn split_inherited_env_names_only_the_dropped_piece() {
         use std::os::unix::ffi::OsStrExt;
         let value = b"/opt/good;/bad\xff:/x;rel";
-        let (kept, dropped) =
-            classify_inherited_env_entries(std::ffi::OsStr::from_bytes(value), "LD_LIBRARY_PATH");
+        let (kept, dropped) = classify_inherited_env_entries(
+            std::ffi::OsStr::from_bytes(value),
+            SearchPathVar::LdLibraryPath,
+        );
         assert_eq!(kept, ["/opt/good", "/x"]);
         assert_eq!(
             dropped,
             [("non-UTF8", b"/bad\xff".to_vec()), ("relative", b"rel".to_vec())],
             "the dropped pieces must be named one by one"
         );
+    }
+
+    /// The rule's semantics hang off the variable, so the mapping is pinned per variant:
+    /// only `LD_LIBRARY_PATH` splits on `;`, exempts `$ORIGIN` loader tokens and may sit
+    /// empty in the cache form; every variable round-trips its own name. The compiler
+    /// enforces totality; these cells pin which variant carries which rule.
+    #[test]
+    fn search_path_var_rule_semantics_per_variant() {
+        let names: Vec<&str> = SearchPathVar::ALL.iter().map(|v| v.as_str()).collect();
+        assert_eq!(names, ["LEAN_PATH", "LEAN_SRC_PATH", "LD_LIBRARY_PATH"]);
+        for var in SearchPathVar::ALL {
+            let ld = var == SearchPathVar::LdLibraryPath;
+            let expected: &[char] = if ld { &[':', ';'] } else { &[':'] };
+            assert_eq!(var.separators(), expected, "{var:?} separators");
+            assert_eq!(var.admits_loader_tokens(), ld, "{var:?} loader tokens");
+            assert_eq!(var.may_be_empty_in_cache_form(), ld, "{var:?} empty in cache form");
+            // The rule reads the variant: `;` and `$ORIGIN` are LD-only clauses.
+            assert_eq!(
+                lake_env_entry_error("/a;b", var).is_some(),
+                ld,
+                "{var:?}: `;` is a separator only for the loader"
+            );
+            assert_eq!(
+                lake_env_entry_error("$ORIGIN/lib", var).is_none(),
+                ld,
+                "{var:?}: `$ORIGIN` is absolute only to the loader"
+            );
+        }
     }
 
     /// The per-entry anchor applies the lake-entry rule ITSELF, so a direct caller (the
@@ -16048,7 +16084,8 @@ root = "Main"
         let err = anchor_lean_path_entry_with_base(PathBuf::from("rel"), Some(base))
             .expect_err("a `:`-carrying anchored entry was accepted");
         let msg = format!("{err:#}");
-        let needle = LakeEnvEntryError::Separator(':').describe("/base:colon/rel", "LEAN_PATH");
+        let needle = LakeEnvEntryError::Separator(':')
+            .describe("/base:colon/rel", SearchPathVar::LeanPath);
         assert!(
             msg.contains(&needle) && msg.contains("the anchored or resolved form of `rel`"),
             "{msg}"
@@ -16081,7 +16118,9 @@ root = "Main"
                 .expect_err("an entry carrying its own `:` was accepted")
         );
         assert!(
-            raw.contains(&LakeEnvEntryError::Separator(':').describe("/abs:x", "LEAN_PATH"))
+            raw.contains(
+                &LakeEnvEntryError::Separator(':').describe("/abs:x", SearchPathVar::LeanPath)
+            )
                 && !raw.contains(hint),
             "{raw}"
         );
@@ -16111,7 +16150,10 @@ root = "Main"
         );
         let spelled_entry = spelled.join("deps").display().to_string();
         assert!(
-            msg.contains(&LakeEnvEntryError::Separator(':').describe(&spelled_entry, "LEAN_PATH")),
+            msg.contains(
+                &LakeEnvEntryError::Separator(':')
+                    .describe(&spelled_entry, SearchPathVar::LeanPath)
+            ),
             "{msg}"
         );
         // Control: the clean target itself anchors.

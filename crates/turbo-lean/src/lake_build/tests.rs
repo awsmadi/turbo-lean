@@ -1186,7 +1186,7 @@ mod check_ownership {
 
     /// An LD entry the LOADER would re-split on `;` heals too: ld.so treats `;` as a
     /// separator like `:`, so `/abs;rel` is two loader entries (one relative) and the
-    /// cache-form check splits the way the consumer does (`path_list_separators`).
+    /// cache-form check splits the way the consumer does (`SearchPathVar::separators`).
     #[cfg(unix)]
     #[test]
     fn cached_lake_env_heals_a_semicolon_ld_entry() -> Result<()> {

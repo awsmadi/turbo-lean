@@ -2278,8 +2278,11 @@ pub(crate) fn forward_mcp_request(
     // set) carries None for both, as `caller_lean_path_utf8` above drops `LEAN_PATH`.
     let caller_ld_library_path = crate::module_builder::inherited_ld_library_path()
         .map(|v| {
-            crate::module_builder::split_inherited_utf8_env_entries(&v, "LD_LIBRARY_PATH")
-                .join(":")
+            crate::module_builder::split_inherited_utf8_env_entries(
+                &v,
+                crate::module_builder::SearchPathVar::LdLibraryPath,
+            )
+            .join(":")
         })
         .filter(|s| !s.is_empty());
     // Validate the carried override in the FORWARDER, through the one chokepoint rule,

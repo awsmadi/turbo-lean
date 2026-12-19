@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::db::TurboStore;
+use crate::module_builder::SearchPathVar;
 use crate::splitter;
 
 use super::*;
@@ -279,7 +280,7 @@ fn spawn_lake_env_with_pairs(canon_proj: &ProjectDir) -> Result<SpawnedLakeEnv> 
     // fails here with the toolchain dir named.
     lean_path_parts.push(
         crate::module_builder::path_to_utf8_lean_path_entry(&tc_lib_lean)
-            .and_then(|s| checked_entry(s, "LEAN_PATH"))
+            .and_then(|s| checked_entry(s, SearchPathVar::LeanPath))
             .with_context(|| {
                 format!(
                     "toolchain directory `{}` cannot be a LEAN_PATH entry",
@@ -310,8 +311,8 @@ fn spawn_lake_env_with_pairs(canon_proj: &ProjectDir) -> Result<SpawnedLakeEnv> 
             .to_str()
             .map(str::to_owned)
             .ok_or_else(|| anyhow::anyhow!("non-UTF8 LEAN_PATH is unsupported"))?;
-        if let Some(e) = crate::module_builder::lake_env_entry_error(&s, "LEAN_PATH") {
-            anyhow::bail!("{}", e.describe(&s, "LEAN_PATH"));
+        if let Some(e) = crate::module_builder::lake_env_entry_error(&s, SearchPathVar::LeanPath) {
+            anyhow::bail!("{}", e.describe(&s, SearchPathVar::LeanPath));
         }
         pairs.push((p, s));
     }
@@ -845,7 +846,7 @@ fn append_inherited_ld_library_path(env_map: &mut HashMap<String, String>) {
         return;
     };
     let inherited =
-        crate::module_builder::split_inherited_utf8_env_entries(&orig, "LD_LIBRARY_PATH");
+        crate::module_builder::split_inherited_utf8_env_entries(&orig, SearchPathVar::LdLibraryPath);
     if inherited.is_empty() {
         return;
     }
@@ -1065,26 +1066,24 @@ fn check_cache_form(map: &HashMap<String, String>) -> Result<()> {
             anyhow::bail!("cached Lake env carries `{k}`, which no spawn of this cache form produces");
         }
     }
-    for var in ["LEAN_PATH", "LEAN_SRC_PATH", "LD_LIBRARY_PATH"] {
-        let v = map.get(var).with_context(|| {
-            format!("Lake env cache form is missing `{var}`, which every spawn inserts")
+    for var in SearchPathVar::ALL {
+        let name = var.as_str();
+        let v = map.get(name).with_context(|| {
+            format!("Lake env cache form is missing `{name}`, which every spawn inserts")
         })?;
         if v.is_empty() {
-            // A present, empty `LD_LIBRARY_PATH` is a legitimate spawn product: its entries
-            // are drop-with-warning (`checked_ld_dir_entry`), so a project whose every
-            // candidate dir drops spawns one. `LEAN_PATH` hard-fails before its join and
-            // `LEAN_SRC_PATH` carries a literal `:`, so empty in either is corruption.
-            if var == "LD_LIBRARY_PATH" {
+            // Only `LD_LIBRARY_PATH` may spawn empty (`may_be_empty_in_cache_form`).
+            if var.may_be_empty_in_cache_form() {
                 continue;
             }
-            anyhow::bail!("cached Lake env `{var}` is empty, which no spawn of this variable produces");
+            anyhow::bail!("cached Lake env `{name}` is empty, which no spawn of this variable produces");
         }
-        // Split the way the variable's CONSUMER does (`path_list_separators`) and hold every
-        // element to the lake-entry rule, EMPTIES INCLUDED: the spawn joins validated
+        // Split the way the variable's CONSUMER does (`SearchPathVar::separators`) and hold
+        // every element to the lake-entry rule, EMPTIES INCLUDED: the spawn joins validated
         // non-empty entries, so an empty element in a row is corruption — and Lean's own
         // search-path parse keeps one, turning a module lookup through it into a relative
         // path against the cwd (the loader reads an empty entry the same way).
-        for e in v.split(crate::module_builder::path_list_separators(var)) {
+        for e in v.split(var.separators()) {
             if let Some(err) = crate::module_builder::lake_env_entry_error(e, var) {
                 anyhow::bail!("{}", err.describe(e, var));
             }
@@ -1355,7 +1354,7 @@ pub(crate) fn collect_project_lean_lib_dirs_with_skips(
 /// The lake-entry rule (`lake_env_entry_error`) as a `Result`, for sites that compose it
 /// with the UTF-8 conversion: a rejected entry becomes an error in the rule's own wording,
 /// and each site decides the disposition (fail hard, warn and skip).
-fn checked_entry(s: String, var: &str) -> Result<String> {
+fn checked_entry(s: String, var: SearchPathVar) -> Result<String> {
     match crate::module_builder::lake_env_entry_error(&s, var) {
         None => Ok(s),
         Some(e) => Err(anyhow::anyhow!("{}", e.describe(&s, var))),
@@ -1377,7 +1376,7 @@ fn push_declared_lean(
     // (existence-filtering consumers drop it themselves). Only an absent dir whose name
     // fails the rule is skipped, with a warning.
     let conv = crate::module_builder::path_to_utf8_lean_path_entry(&p)
-        .and_then(|s| checked_entry(s, "LEAN_PATH"));
+        .and_then(|s| checked_entry(s, SearchPathVar::LeanPath));
     let s = match conv {
         Ok(s) => s,
         Err(e) if !p.is_dir() => {
@@ -1446,7 +1445,7 @@ fn push_scanned_lean(dirs: &mut Vec<(PathBuf, String)>, lib: PathBuf) {
         return;
     }
     match crate::module_builder::path_to_utf8_lean_path_entry(&lib)
-        .and_then(|s| checked_entry(s, "LEAN_PATH"))
+        .and_then(|s| checked_entry(s, SearchPathVar::LeanPath))
     {
         Ok(s) => dirs.push((lib, s)),
         Err(e) => warn_scan_skip_once(&lib, &e),

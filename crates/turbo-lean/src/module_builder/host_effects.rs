@@ -1144,7 +1144,7 @@ pub(crate) fn try_build_lean_search_path(
         // path of the caller being served and never the one of whichever client started the
         // daemon (the serve-time append reads the same decision).
         if let Some(orig_ld) = crate::module_builder::inherited_ld_library_path() {
-            ld_parts.extend(split_inherited_utf8_env_entries(&orig_ld, "LD_LIBRARY_PATH"));
+            ld_parts.extend(split_inherited_utf8_env_entries(&orig_ld, SearchPathVar::LdLibraryPath));
         }
     }
     Ok((lp_parts.join(":"), ld_parts.join(":")))
