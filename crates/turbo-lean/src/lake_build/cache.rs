@@ -2485,7 +2485,7 @@ pub(crate) fn load_and_split_files_with_hashes_cached(
         // shadows the healthy write a later run would make.
         let carries_degrade = compacts
             .iter()
-            .any(|c| split_row_degraded(&c.dep_hashes, c.split.deps_degraded));
+            .any(|c| split_row_degraded(&c.dep_hashes, c.split.deps_degraded()));
         if !carries_degrade {
             if let Ok(bytes) = serde_json::to_vec(&compacts) {
                 let _ = crate::shm_cache::atomic_write_shm(&p, &bytes);
@@ -2615,7 +2615,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
     // project would grow /dev/shm and SQLite without bound. These caches sit outside the
     // store's own gates, so the skip belongs here.
     let degraded_at = |idx: usize, sp: &splitter::SplitResult| {
-        split_row_degraded(&file_deps[idx], sp.deps_degraded)
+        split_row_degraded(&file_deps[idx], sp.deps_degraded())
     };
     let mut miss_indices = Vec::new();
     if !db_miss_indices.is_empty() {
@@ -2731,7 +2731,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             // The slice degrade skip, as at the batch loader's slice write above.
             let carries_degrade = compacts
                 .iter()
-                .any(|c| split_row_degraded(&c.dep_hashes, c.split.deps_degraded));
+                .any(|c| split_row_degraded(&c.dep_hashes, c.split.deps_degraded()));
             if compacts.len() == files.len() && !carries_degrade {
                 if let Ok(bytes) = serde_json::to_vec(&compacts) {
                     let _ = crate::shm_cache::atomic_write_shm(&stat_p, &bytes);

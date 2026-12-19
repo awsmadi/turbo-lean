@@ -1962,6 +1962,57 @@ mod check_ownership {
         assert!(split_row_degraded(&clean, true), "control: the split flag alone gates");
     }
 
+    /// The split records the reason of the dep list it folds, and its degraded flag derives
+    /// from that record: a known tag names itself, a foreign tag names the explicit unknown,
+    /// and a clean list records nothing.
+    #[test]
+    fn split_records_the_degrade_reason_at_fold() {
+        let src = "import App\ndef x : Nat := 1\n";
+        let known = format!("{INVALID_SEARCH_DIRS_PREFIX}:invalid_project_lib_dirs:feed-1:call0");
+        let split = crate::splitter::split_lean_source(src, std::slice::from_ref(&known));
+        assert_eq!(split.deps_degrade_reason.as_deref(), Some("invalid_project_lib_dirs"));
+        assert!(split.deps_degraded());
+        let foreign = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-1:call0");
+        let split = crate::splitter::split_lean_source(src, std::slice::from_ref(&foreign));
+        assert_eq!(split.deps_degrade_reason.as_deref(), Some(UNKNOWN_DEGRADE_REASON));
+        assert!(split.deps_degraded());
+        let split = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
+        assert_eq!(split.deps_degrade_reason, None);
+        assert!(!split.deps_degraded());
+    }
+
+    /// A split's serde form keeps old rows readable and healthy rows byte-stable: a row an
+    /// older binary wrote with only the flag still reads degraded, a healthy split writes
+    /// neither the flag nor the reason, and a recorded reason round-trips while the old flag
+    /// is never written.
+    #[test]
+    fn split_result_serde_keeps_the_legacy_flag_and_the_bytes() -> Result<()> {
+        let src = "import App\ndef x : Nat := 1\n";
+        let healthy = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
+        let healthy_json = serde_json::to_string(&healthy)?;
+        assert!(
+            !healthy_json.contains("\"deps_degraded\"")
+                && !healthy_json.contains("\"deps_degrade_reason\""),
+            "a healthy split must serialize neither field: {healthy_json}"
+        );
+        let mut legacy = serde_json::to_value(&healthy)?;
+        legacy["deps_degraded"] = serde_json::Value::Bool(true);
+        let legacy: crate::splitter::SplitResult = serde_json::from_value(legacy)?;
+        assert!(legacy.deps_degraded(), "an old flag-only degraded row must not read healthy");
+        assert_eq!(legacy.deps_degrade_reason, None);
+        let known = format!("{INVALID_SEARCH_DIRS_PREFIX}:invalid_project_lib_dirs:feed-1:call0");
+        let degraded = crate::splitter::split_lean_source(src, std::slice::from_ref(&known));
+        let degraded_json = serde_json::to_string(&degraded)?;
+        assert!(
+            !degraded_json.contains("\"deps_degraded\""),
+            "the old flag is never written: {degraded_json}"
+        );
+        let back: crate::splitter::SplitResult = serde_json::from_str(&degraded_json)?;
+        assert_eq!(back.deps_degrade_reason.as_deref(), Some("invalid_project_lib_dirs"));
+        assert!(back.deps_degraded());
+        Ok(())
+    }
+
     /// The degrade reason spellings are wire and store format, so they are pinned here as
     /// hand-written literals, never read back from the enum or the array: adding or
     /// renaming a variant fails this test until a human extends the list on purpose. The
@@ -2273,7 +2324,7 @@ mod check_ownership {
         let (parsed, deg_hits) = split_and_audit_with_hashes_cached(&store, &deg)?;
         assert_eq!(deg_hits, 0);
         assert!(
-            parsed[0].3.deps_degraded,
+            parsed[0].3.deps_degraded(),
             "control on the mechanism: the planted env must degrade this computation, or \
              every absence assert below is vacuous"
         );
@@ -2403,11 +2454,11 @@ mod check_ownership {
         let degraded_split =
             crate::splitter::split_lean_source(src, std::slice::from_ref(&degraded));
         assert!(
-            degraded_split.deps_degraded,
+            degraded_split.deps_degraded(),
             "the split must record the degrade at fold time"
         );
         let clean_split = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
-        assert!(!clean_split.deps_degraded);
+        assert!(!clean_split.deps_degraded());
         let st_list = dir.join("st_list.json");
         crate::check::write_shm_cached_split(
             &st_list,
@@ -2516,7 +2567,7 @@ mod check_ownership {
         let src = "theorem same : True := True.intro\n";
         let marked_split =
             crate::splitter::split_lean_source(src, std::slice::from_ref(&degraded));
-        assert!(marked_split.deps_degraded);
+        assert!(marked_split.deps_degraded());
         let marked_shard = marked_split
             .shards
             .first()

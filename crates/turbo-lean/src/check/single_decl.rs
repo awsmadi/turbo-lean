@@ -4411,7 +4411,7 @@ pub(super) fn check_single_decl(
             && !shard_has_sorry
             && sorry_decls.is_empty()
             && split.hygiene.is_clean_for_certification();
-        let degraded = super::split_keys_degraded(split.deps_degraded, [shard_key.as_str()]);
+        let degraded = super::split_keys_degraded(split.deps_degraded(), [shard_key.as_str()]);
         if storable && !degraded {
             let receipt = make_attested_shard_receipt_bytes(
                 target_decl,
@@ -4549,7 +4549,7 @@ pub(super) fn check_single_decl(
         // fail-closed and reports the skip. The remote arm's ONE degrade binding: this
         // gate, its publish gate and its summary read it.
         let remote_degraded =
-            super::split_keys_degraded(split.deps_degraded, [shard_key.as_str()]);
+            super::split_keys_degraded(split.deps_degraded(), [shard_key.as_str()]);
         // The shared entrance: the degrade declines, with its stderr line. (A kernel a remote
         // verify cannot stand for was declined before this arm ran, so `remote_http` is
         // already `None` under one.)
@@ -4853,7 +4853,7 @@ pub(super) fn check_single_decl(
     // subshard publish, the fission seeds) and the summary read it, and it fails closed on
     // the key's marker as well as the split flag, so the store's refusal of a marked key
     // and this report always name the same condition.
-    let degraded = super::split_keys_degraded(split.deps_degraded, [shard_key.as_str()]);
+    let degraded = super::split_keys_degraded(split.deps_degraded(), [shard_key.as_str()]);
 
     let local_client_hit = !shard_has_sorry
         && db_warm_on_open

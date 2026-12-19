@@ -1273,24 +1273,45 @@ pub struct SplitResult {
     pub imports_header: String,
     pub skeleton_source: String,
     pub interface_hash: String,
-    /// True when the dep-hash list this split folded carried a degraded-computation
-    /// entry (the marker anywhere in an entry, `lake_build::degrade_reason_in`). The entry
-    /// is unique to its one
-    /// call, and the dep list feeds each shard's `prefix_env_hash` — the input every
-    /// persist key starts from — so those keys can never match another computation's.
-    /// `cone_env_hash` hashes the same dep list but keys NO store row (both persist forms
-    /// clear it before writing), and `interface_hash` is fed only the module's own spans;
-    /// neither carries the marker. Persist sites read this flag to skip storing rows no
-    /// later run could use. Recorded AT SPLIT TIME because the fold is one-way: a marker
-    /// in the dep list is invisible once hashed, which is also why the split re-prepends
-    /// the marker onto each shard's folded `prefix_env_hash` (that field's own doc)
-    /// instead of trusting the fold to carry it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub deps_degraded: bool,
+    /// The degrade reason of the dep-hash list this split folded, recorded AT SPLIT TIME by
+    /// the one marker reader (`lake_build::degrade_reason_in` over the dep list), `None`
+    /// for a healthy fold. `is_some()` is exactly "the list carried a marked entry" (the
+    /// reader never returns None for a marked string), so the degraded flag is DERIVED
+    /// ([`SplitResult::deps_degraded`]), never stored beside the reason, and the two
+    /// cannot disagree. The value is a known tag spelling or `unknown_degrade_reason`; it
+    /// is a record for reporting, while store enforcement stays on the KEY's marker (each
+    /// shard's `prefix_env_hash`, which the split marks), the thing the store's gates read.
+    ///
+    /// The marked entry is unique to its one call, and the dep list feeds each shard's
+    /// `prefix_env_hash` (the input every persist key starts from), so those keys can never
+    /// match another computation's. `cone_env_hash` hashes the same dep list but keys NO
+    /// store row (both persist forms clear it before writing), and `interface_hash` is fed
+    /// only the module's own spans; neither carries the marker. Recorded at split time
+    /// because the fold is one-way: a marker in the dep list is invisible once hashed,
+    /// which is also why the split re-prepends the marker onto each shard's folded
+    /// `prefix_env_hash` (that field's own doc) instead of trusting the fold to carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps_degrade_reason: Option<String>,
+    /// The flag rows written by older binaries carried in place of the reason
+    /// (`"deps_degraded": true`; false was never written). Read-only: this binary never
+    /// writes it and no code sets it, so its only writer is the deserialization of an old
+    /// row, which [`SplitResult::deps_degraded`] folds in. Without it, an old degraded row
+    /// would deserialize healthy.
+    #[serde(default, rename = "deps_degraded", skip_serializing)]
+    legacy_deps_degraded: bool,
     pub shards: Vec<TheoremShard>,
     pub hygiene: HygieneReport,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attribute_targets: Vec<String>,
+}
+
+impl SplitResult {
+    /// True when the dep list this split folded carried a degraded entry: derived from the
+    /// recorded reason (and an old row's flag), never stored beside it. Persist sites read
+    /// it to skip storing rows no later run could use.
+    pub fn deps_degraded(&self) -> bool {
+        self.deps_degrade_reason.is_some() || self.legacy_deps_degraded
+    }
 }
 
 #[allow(dead_code)]
@@ -9466,7 +9487,6 @@ fn split_lean_source_inner(
     let degrade_reason = dep_interface_hashes
         .iter()
         .find_map(|h| crate::lake_build::degrade_reason_in(h));
-    let deps_degraded = degrade_reason.is_some();
     if let Some(reason) = degrade_reason {
         // The degraded marker rides IN the shard identity (`key_carries_degrade`: THE KEY
         // IS THE CARRIER), so lookups under it can only miss and nothing marked is stored.
@@ -9489,7 +9509,8 @@ fn split_lean_source_inner(
         imports_header: import_lines.join("\n"),
         skeleton_source,
         interface_hash,
-        deps_degraded,
+        deps_degrade_reason: degrade_reason.map(str::to_owned),
+        legacy_deps_degraded: false,
         shards,
         hygiene,
         attribute_targets,

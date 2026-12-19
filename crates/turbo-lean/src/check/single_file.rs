@@ -75,7 +75,7 @@ pub(super) fn strict_reply_unfinished(reply: &crate::zygote::ZygoteEvalReply) ->
 
 /// Gate the whole-file fresh read's compare on the cached and fresh DEGRADE STATES
 /// AGREEING. The relaxed arm (dep-independent fields only) is legal ONLY when the CACHED
-/// split was degraded too: the shard-publish gate keys on `split.deps_degraded`, so a
+/// split was degraded too: the shard-publish gate keys on `split.deps_degraded()`, so a
 /// fresh-degraded read over a healthy cached split would skip the interface and
 /// prefix-env compares and then publish under the old split's unmarked healthy keys —
 /// receipts minted for a prefix this source may no longer have. The mismatch bails in
@@ -338,7 +338,7 @@ pub(super) fn check_single_file(
             // batch entrance, so no receipt is even built for one; `clean_verified`
             // counts the clean verifies either way, which is what the run OWED.
             let degraded = super::split_keys_degraded(
-                split.deps_degraded,
+                split.deps_degraded(),
                 uncached_shards.iter().map(|(k, _)| k.as_str()),
             );
             let mut clean_verified = 0usize;
@@ -821,7 +821,7 @@ pub(super) fn check_single_file(
             &mut out_json,
             misses > 0,
             false,
-            split.deps_degraded,
+            split.deps_degraded(),
             None,
             file,
         );
@@ -938,7 +938,7 @@ pub(super) fn check_single_file(
     // gates and their summaries); its drift belt runs once, per key, before the gate reads
     // the keys.
     let wire_degraded = super::split_keys_degraded(
-        split.deps_degraded,
+        split.deps_degraded(),
         uncached_shards.iter().map(|(k, _)| k.as_str()),
     );
     let remote_shape =
@@ -1744,7 +1744,7 @@ pub(super) fn check_single_file(
             // source did not change must still verify under a degraded env, exactly
             // like a small one whose cached hash matched.
             // ONE predicate on BOTH sides, by construction: the cached side's
-            // `split.deps_degraded` was folded by the splitter through
+            // `split.deps_degraded()` derives from the reason the splitter recorded through
             // `degrade_reason_in` over its dep list, so the fresh side calls the SAME
             // reader over its own: two separately spelled readers here could diverge and
             // bail on a clean, unchanged file. The reason rides along for the error text.
@@ -1754,7 +1754,7 @@ pub(super) fn check_single_file(
             // The agreement gate runs as soon as both degrade states are known: on a
             // mismatch nothing after it is usable, so the split, the hygiene scan and the
             // ambiguous-scope identity probe below would be wasted work.
-            ensure_fresh_read_degrade_states_agree(file, split.deps_degraded, degraded_reason)?;
+            ensure_fresh_read_degrade_states_agree(file, split.deps_degraded(), degraded_reason)?;
             let mut actual_split = split_lean_source(src, &actual_deps);
             if split.has_ambiguous_scope {
                 super::identity::resolve_scope_identities(

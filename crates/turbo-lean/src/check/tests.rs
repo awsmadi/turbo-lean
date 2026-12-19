@@ -149,6 +149,31 @@ fn note_receipts_persisted_refuses_a_reason_without_the_skip() {
     );
 }
 
+/// A row an older binary wrote carries only the degraded flag and no recorded reason; the
+/// summary still names the cause, off the shards' marked keys (the store-enforced carrier).
+/// A split this binary builds records its reason, and the field and the keys agree.
+#[test]
+fn split_degrade_reason_reads_a_legacy_flag_only_row_off_its_keys() -> Result<()> {
+    let src = "theorem a : True := trivial\ntheorem b : True := trivial\n";
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    let fresh = split_lean_source(src, &[marked_test_key(reason)]);
+    assert!(!fresh.shards.is_empty(), "fixture: the source must split into shards");
+    assert_eq!(split_degrade_reason(&fresh), Some(reason), "control: a fresh split");
+    let mut row = serde_json::to_value(&fresh)?;
+    let obj = row.as_object_mut().expect("a split serializes as an object");
+    obj.remove("deps_degrade_reason");
+    obj.insert("deps_degraded".to_string(), serde_json::Value::Bool(true));
+    let legacy: splitter::SplitResult = serde_json::from_value(row)?;
+    assert!(legacy.deps_degraded(), "a flag-only row still reads degraded");
+    assert_eq!(legacy.deps_degrade_reason, None, "fixture: no recorded reason");
+    assert_eq!(
+        split_degrade_reason(&legacy),
+        Some(reason),
+        "a flag-only row must still name its cause off its marked keys"
+    );
+    Ok(())
+}
+
 /// The single-class owed-first rule, all eight cells, with the arm each stands for:
 /// nothing owed reads true whatever the env; a policy gate dominates a degrade (a hygiene
 /// deferral, the kernel-audit arm, a sorry-bearing `--decl`), and reads false because the
@@ -4960,7 +4985,7 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
         let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
         let degraded_split = split_lean_source(src, &[marked_test_key(reason)]);
         assert!(
-            degraded_split.deps_degraded,
+            degraded_split.deps_degraded(),
             "fixture: a marked dep hash degrades the split"
         );
         let rows_before_degraded = count_db_rows(&degraded_store);

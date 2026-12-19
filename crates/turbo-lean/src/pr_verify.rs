@@ -715,7 +715,7 @@ pub(crate) fn head_tree_entry_unless_degraded(
     dep_hashes: Vec<String>,
     file_lean_args: &[String],
 ) -> Option<CachedHeadFileEntry> {
-    if crate::lake_build::split_row_degraded(&dep_hashes, sp.deps_degraded) {
+    if crate::lake_build::split_row_degraded(&dep_hashes, sp.deps_degraded()) {
         return None;
     }
     Some(build_cached_head_file_entry(
@@ -18195,7 +18195,7 @@ allow = [
         let src = "theorem kept : True := by trivial\n";
         let tc = "leanprover/lean4:v4.36.0";
         let healthy = split_lean_source(src, &[]);
-        assert!(!healthy.deps_degraded, "fixture: no dep hash, no degrade");
+        assert!(!healthy.deps_degraded(), "fixture: no dep hash, no degrade");
         assert!(
             head_tree_entry_unless_degraded(src, &healthy, tc, None, Vec::new(), &[]).is_some(),
             "control: a healthy row builds"
@@ -18211,7 +18211,7 @@ allow = [
             "a marked dep list is left out even beside an unmarked split"
         );
         let degraded = split_lean_source(src, std::slice::from_ref(&marked));
-        assert!(degraded.deps_degraded, "fixture: a marked dep hash degrades the split");
+        assert!(degraded.deps_degraded(), "fixture: a marked dep hash degrades the split");
         assert!(
             head_tree_entry_unless_degraded(src, &degraded, tc, None, Vec::new(), &[]).is_none(),
             "a degraded split is left out even beside an unmarked dep list"

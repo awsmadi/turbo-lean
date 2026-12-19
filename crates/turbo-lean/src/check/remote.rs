@@ -643,7 +643,7 @@ fn try_stateless_remote_single_decl_check(
     let mut store = TurboStore::open(Some(cache_root))?;
     // The belt behind the entrance (a degraded dep list never reaches here): the publish
     // and the summary read the same binding.
-    let publish_ok = !split.deps_degraded;
+    let publish_ok = !split.deps_degraded();
     if publish_ok {
         store.batch_publish_theorem_shards(
             &toolchain,

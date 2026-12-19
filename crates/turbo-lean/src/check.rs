@@ -219,7 +219,7 @@ pub(super) fn write_shm_cached_split(
     // a row stamped with it can never match a later read, only crowds the cache, and
     // shadows the healthy write a later run would make at the same key. The check that
     // produced the split still runs fail-closed; only its persist is skipped.
-    if crate::lake_build::split_row_degraded(&dep_hashes, split.deps_degraded) {
+    if crate::lake_build::split_row_degraded(&dep_hashes, split.deps_degraded()) {
         return;
     }
     let entry = ShmCachedFileSplit {
@@ -1845,13 +1845,18 @@ where
 }
 
 /// The degrade reason a split carries on its marked shards (the split writes
-/// `<PREFIX>:<reason>:<hex>` onto each), for the summary helper above. Read through
-/// [`crate::lake_build::degrade_reason_in`], the one marker reader.
+/// `<PREFIX>:<reason>:<hex>` onto each), for the summary helper above: the reason the split
+/// recorded at fold time, and for an old row that carried only the flag, the reason off the
+/// shards' marked keys (the store-enforced carrier) through
+/// [`crate::lake_build::degrade_reason_in`], the one marker reader. For a split this binary
+/// built the two agree, since the split marks its shards with the reason it records.
 fn split_degrade_reason(split: &splitter::SplitResult) -> Option<&str> {
-    split
-        .shards
-        .iter()
-        .find_map(|s| crate::lake_build::degrade_reason_in(&s.prefix_env_hash))
+    split.deps_degrade_reason.as_deref().or_else(|| {
+        split
+            .shards
+            .iter()
+            .find_map(|s| crate::lake_build::degrade_reason_in(&s.prefix_env_hash))
+    })
 }
 
 /// ONE derivation of a remote check request's `LEAN_PATH`, shared by the file arm and
