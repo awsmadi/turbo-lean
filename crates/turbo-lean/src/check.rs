@@ -1055,116 +1055,100 @@ pub(crate) fn run_check_command_inner(
                         olean_path.display()
                     );
                 }
-                // The deferral's promise, tracked: the verifier reported its receipts as
-                // persisted on the promise that THIS caller publishes the deferred shards,
-                // so every engine arm below that takes the vec marks it consumed. The
-                // chain has no else arm, so an engine it does not know would otherwise
-                // drop the vec silently under a persisted claim.
-                let mut deferred_consumed = deferred_shards.is_empty();
-                if matches!(
-                    kernel_prov.kernel_engine,
+                // The deferral's promise: the verifier reported its receipts as persisted on
+                // the promise that THIS caller publishes the deferred shards, so the match
+                // names every engine and has no wildcard. An engine added later fails to
+                // compile here until its arm says how its deferred shards publish.
+                match kernel_prov.kernel_engine {
                     crate::kernel::ResolvedKernelEngine::ConLeche
-                        | crate::kernel::ResolvedKernelEngine::Both
-                ) {
-                    let (lp, _ldp) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
-                    let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .collect();
-                    let ctx_label = format!("`--emit-olean` module `{}`", mod_spec.module_name);
-                    match crate::kernel::verify_and_run_con_leche_olean(
-                        &kernel_prov,
-                        &search_paths,
-                        std::slice::from_ref(&mod_spec.module_name),
-                        &[],
-                        None,
-                        None,
-                        &ctx_label,
-                    )? {
-                        crate::kernel::ConLecheExecutionOutcome::Accepted(_) => {
-                            if !deferred_shards.is_empty() {
-                                let batch_items: Vec<(String, String, Vec<u8>, i64)> =
-                                    std::mem::take(&mut deferred_shards)
-                                        .into_iter()
-                                        .map(|d| (d.engine_key, d.decl_name, d.receipt, d.dur_ms))
-                                        .collect();
-                                store.batch_publish_theorem_shards(
-                                    &toolchain,
-                                    "trusted",
-                                    &batch_items,
-                                )?;
+                    | crate::kernel::ResolvedKernelEngine::Both => {
+                        let (lp, _ldp) =
+                            crate::module_builder::try_build_lean_search_path(&cfg, false)?;
+                        let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .collect();
+                        let ctx_label =
+                            format!("`--emit-olean` module `{}`", mod_spec.module_name);
+                        match crate::kernel::verify_and_run_con_leche_olean(
+                            &kernel_prov,
+                            &search_paths,
+                            std::slice::from_ref(&mod_spec.module_name),
+                            &[],
+                            None,
+                            None,
+                            &ctx_label,
+                        )? {
+                            crate::kernel::ConLecheExecutionOutcome::Accepted(_) => {
+                                if !deferred_shards.is_empty() {
+                                    let batch_items: Vec<(String, String, Vec<u8>, i64)> =
+                                        std::mem::take(&mut deferred_shards)
+                                            .into_iter()
+                                            .map(|d| {
+                                                (d.engine_key, d.decl_name, d.receipt, d.dur_ms)
+                                            })
+                                            .collect();
+                                    store.batch_publish_theorem_shards(
+                                        &toolchain,
+                                        "trusted",
+                                        &batch_items,
+                                    )?;
+                                }
                             }
-                            deferred_consumed = true;
-                        }
-                        crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
-                            downgraded,
-                            ..
-                        } => {
-                            // Standard Lean kernel already built and verified the emitted `.olean`.
-                            // Publish deferred shards ONLY under their `Standard` keys (`digest = None`),
-                            // never under the declined `con-leche` key (kills M7).
-                            kernel_prov = downgraded;
-                            kernel_prov.insert_json_fields(&mut out_json);
-                            if !deferred_shards.is_empty() {
-                                let batch_items: Vec<(String, String, Vec<u8>, i64)> =
-                                    std::mem::take(&mut deferred_shards)
-                                        .into_iter()
-                                        .map(|d| (d.standard_key, d.decl_name, d.receipt, d.dur_ms))
-                                        .collect();
-                                store.batch_publish_theorem_shards(
-                                    &toolchain,
-                                    "trusted",
-                                    &batch_items,
-                                )?;
+                            crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
+                                downgraded,
+                                ..
+                            } => {
+                                // Standard Lean kernel already built and verified the emitted
+                                // `.olean`. Publish deferred shards ONLY under their `Standard`
+                                // keys (`digest = None`), never under the declined `con-leche`
+                                // key (kills M7).
+                                kernel_prov = downgraded;
+                                kernel_prov.insert_json_fields(&mut out_json);
+                                if !deferred_shards.is_empty() {
+                                    let batch_items: Vec<(String, String, Vec<u8>, i64)> =
+                                        std::mem::take(&mut deferred_shards)
+                                            .into_iter()
+                                            .map(|d| {
+                                                (d.standard_key, d.decl_name, d.receipt, d.dur_ms)
+                                            })
+                                            .collect();
+                                    store.batch_publish_theorem_shards(
+                                        &toolchain,
+                                        "trusted",
+                                        &batch_items,
+                                    )?;
+                                }
                             }
-                            deferred_consumed = true;
                         }
                     }
-                } else if matches!(
-                    kernel_prov.kernel_engine,
-                    crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien
-                ) {
-                    let (lp, _) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
-                    let search_paths: Vec<PathBuf> = std::env::split_paths(&lp).collect();
-                    crate::kernel::verify_and_run_alien_olean(
-                        &mut kernel_prov, Some(&canon_dir), &search_paths, std::slice::from_ref(&mod_spec.module_name),
-                        None, &format!("`--emit-olean` module `{}`", mod_spec.module_name),
-                    )?;
-                    // The deferral's promise, kept: under an alien engine the deferred
-                    // shards' keys were computed with the alien engine digest (the
-                    // deferral's `engine_key` field holds whichever engine digest keyed
-                    // the run), so they publish as-is once the alien verifier accepted
-                    // the emitted module. No downgrade shape exists on this path
-                    // (the verifier errors instead), so one publish is the whole arm.
-                    // `crate::kernel::verify_and_run_alien_olean` returns `Ok` only after
-                    // the alien verifier accepted the module, and any other outcome is an
-                    // `Err`. It takes the provenance mutably but writes only its `export`
-                    // field, which `KernelProvenance::insert_json_fields` does not read, so
-                    // the provenance fields the summary already carries stay true (the
-                    // ConLeche arm above re-inserts them because its downgrade replaces the
-                    // provenance whole).
-                    if !deferred_shards.is_empty() {
-                        let batch_items: Vec<(String, String, Vec<u8>, i64)> =
-                            std::mem::take(&mut deferred_shards)
-                                .into_iter()
-                                .map(|d| (d.engine_key, d.decl_name, d.receipt, d.dur_ms))
-                                .collect();
-                        store.batch_publish_theorem_shards(&toolchain, "trusted", &batch_items)?;
+                    crate::kernel::ResolvedKernelEngine::Alien
+                    | crate::kernel::ResolvedKernelEngine::BothAlien => {
+                        let (lp, _) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
+                        let search_paths: Vec<PathBuf> = std::env::split_paths(&lp).collect();
+                        let verdict = verify_emitted_alien_olean(
+                            &mut kernel_prov,
+                            &canon_dir,
+                            &search_paths,
+                            &mod_spec.module_name,
+                        );
+                        // The verifier takes the provenance mutably but writes only its
+                        // `export` field, which `KernelProvenance::insert_json_fields` does
+                        // not read, so the provenance fields the summary already carries stay
+                        // true (the ConLeche arm above re-inserts them because its downgrade
+                        // replaces the provenance whole).
+                        publish_deferred_after_alien_verdict(
+                            store,
+                            &toolchain,
+                            &mut deferred_shards,
+                            verdict,
+                        )?;
                     }
-                    deferred_consumed = true;
-                }
-                if !deferred_consumed {
-                    // A digest-bearing engine this chain does not know deferred shards and
-                    // then forgot them. Fail the arm in tests; in release, tell the truth:
-                    // verified shards were left with no row a repeat run reads (`partial`),
-                    // which is neither a policy choice nor an environment degrade.
-                    debug_assert!(false, "an engine arm left deferred shards unpublished");
-                    note_receipts_persisted(
-                        &mut out_json,
-                        false,
-                        ReceiptsPersistence::Partial,
-                        None,
-                        &file,
-                    );
+                    crate::kernel::ResolvedKernelEngine::Standard => {
+                        // Standard provenance carries no shard digest (`shard_cache_digest()`
+                        // is `None` for it, which kernel.rs's own tests pin), and the
+                        // deferral above is taken only when a digest exists, so a Standard
+                        // run deferred nothing.
+                    }
                 }
                 let total_ms = t0.elapsed().as_millis() as i64;
                 if let Some(obj) = out_json.as_object_mut() {
@@ -1347,6 +1331,61 @@ pub(crate) struct UntrustedCutsVerdict {
     pub(crate) original_kernel_type_hash: String,
 }
 
+/// The alien verifier's answer for an `--emit-olean` module, as a type, so the arm that
+/// publishes the deferred shards matches on it the way the ConLeche arm matches on
+/// `ConLecheExecutionOutcome`: a downgrade shape added later is a new variant, and a
+/// compile error at that match, rather than a publish under the alien key by convention.
+/// `crate::kernel::verify_and_run_alien_olean` returns `Ok` only after the alien verifier
+/// accepted every root module, and any other outcome (a rejection, a missing exporter) is
+/// an `Err`, so `Accepted` is the only variant today.
+#[derive(Debug, PartialEq, Eq)]
+enum AlienEmitOutcome {
+    Accepted,
+}
+
+fn verify_emitted_alien_olean(
+    kernel_prov: &mut crate::kernel::KernelProvenance,
+    canon_dir: &Path,
+    search_paths: &[PathBuf],
+    module_name: &str,
+) -> Result<AlienEmitOutcome> {
+    crate::kernel::verify_and_run_alien_olean(
+        kernel_prov,
+        Some(canon_dir),
+        search_paths,
+        &[module_name.to_string()],
+        None,
+        &format!("`--emit-olean` module `{module_name}`"),
+    )?;
+    Ok(AlienEmitOutcome::Accepted)
+}
+
+/// The alien arm's publish of the deferred shards: under an alien engine their keys were
+/// computed with the alien engine digest (`engine_key` holds whichever engine digest keyed
+/// the run), so they publish as-is, and only on an `Accepted` verdict. A verdict that is
+/// an `Err` returns before any publish, so a module the alien verifier did not accept
+/// leaves no row under the alien engine key, and the error fails the check.
+fn publish_deferred_after_alien_verdict(
+    store: &mut TurboStore,
+    toolchain: &str,
+    deferred_shards: &mut Vec<single_file::DeferredShardPublish>,
+    verdict: Result<AlienEmitOutcome>,
+) -> Result<()> {
+    match verdict? {
+        AlienEmitOutcome::Accepted => {
+            if !deferred_shards.is_empty() {
+                let batch_items: Vec<(String, String, Vec<u8>, i64)> =
+                    std::mem::take(deferred_shards)
+                        .into_iter()
+                        .map(|d| (d.engine_key, d.decl_name, d.receipt, d.dur_ms))
+                        .collect();
+                store.batch_publish_theorem_shards(toolchain, "trusted", &batch_items)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What a run did about persisting receipts, beside the bool the JSON has always carried
 /// (`receipts_persistence`). The states partition on the PERSIST GATE, and the bool reads
 /// true only when the next run of the same input finds every verify it made:
@@ -1364,10 +1403,9 @@ pub(crate) struct UntrustedCutsVerdict {
 ///   reply did not attest every item (the offload helper mints a row only for an attested
 ///   item; the arm reads its rows back to know); a directory's remote cross-file verify,
 ///   whose rows are all client-attested while the directory's lookup reads plain keys
-///   (`remote_unmirrored` names the count); and two release-only fallbacks for an arm that
-///   broke its contract (an `--emit-olean` engine arm that left deferred shards
-///   unpublished, and a directory sub-run summary the fold could not read). Always reads
-///   false.
+///   (`remote_unmirrored` names the count); and one release-only fallback for a sub-run
+///   that broke its contract (a directory sub-run summary the fold could not read). Always
+///   reads false.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ReceiptsPersistence {
     Stored,

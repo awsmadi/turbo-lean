@@ -5553,3 +5553,72 @@ fn sharded_plain_line_counts_policy_verifies_beside_clean_ones() {
         }
     }
 }
+
+/// The alien `--emit-olean` arm publishes the deferred shards only on an accepted verdict:
+/// a verdict that is an error (the alien verifier did not accept the module) fails the arm
+/// and leaves no row under the alien engine key or the standard key, and an accepted one
+/// publishes under the engine key alone, the control that the publish path is live. No
+/// Lean toolchain or exporter is involved.
+#[test]
+fn alien_emit_publishes_deferred_shards_only_on_an_accepted_verdict() -> Result<()> {
+    // The session root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_alien_emit_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let deferral = |engine_key: &str,
+                    standard_key: &str|
+     -> Result<single_file::DeferredShardPublish> {
+        Ok(single_file::DeferredShardPublish {
+            engine_key: engine_key.to_string(),
+            standard_key: standard_key.to_string(),
+            decl_name: "Alien.thm".to_string(),
+            receipt: make_attested_shard_receipt_bytes(
+                "Alien.thm",
+                "prefix",
+                "stmt",
+                "proof",
+                db::now_unix(),
+                None,
+            )?,
+            dur_ms: 1,
+        })
+    };
+
+    let mut rejected = vec![deferral("alien-key-rejected", "standard-key-rejected")?];
+    let err = publish_deferred_after_alien_verdict(
+        &mut store,
+        toolchain,
+        &mut rejected,
+        Err(anyhow::anyhow!("planted: the alien verifier did not accept the module")),
+    )
+    .expect_err("a verdict that is an error fails the arm");
+    assert!(format!("{err:#}").contains("planted"), "{err:#}");
+    assert!(!store.has_theorem_shard("alien-key-rejected"));
+    assert!(!store.has_theorem_shard("standard-key-rejected"));
+
+    let mut accepted = vec![deferral("alien-key-accepted", "standard-key-accepted")?];
+    publish_deferred_after_alien_verdict(
+        &mut store,
+        toolchain,
+        &mut accepted,
+        Ok(AlienEmitOutcome::Accepted),
+    )?;
+    assert!(
+        store.has_theorem_shard("alien-key-accepted"),
+        "control: an accepted verdict publishes under the engine key"
+    );
+    assert!(!store.has_theorem_shard("standard-key-accepted"));
+    assert!(accepted.is_empty(), "the publish takes the deferral");
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
