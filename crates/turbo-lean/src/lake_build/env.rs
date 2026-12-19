@@ -865,7 +865,7 @@ fn append_inherited_ld_library_path(env_map: &mut HashMap<String, String>) {
 
 /// A Lake env whose `pairs` were produced by validating its own `map`, the tie the serve
 /// half depends on. Only the two validation producers construct one
-/// (`validated_cache_form`, `SpawnedLakeEnv::into_validated`) and the fields are private,
+/// (`validated_lake_env`, `SpawnedLakeEnv::into_validated`) and the fields are private,
 /// so a serve of an unvalidated or mismatched pair does not compile.
 pub(crate) struct ValidatedLakeEnv {
     map: HashMap<String, String>,
@@ -1125,15 +1125,14 @@ pub(crate) fn lake_env_shm_path(store: &TurboStore, key: &LakeEnvKey) -> PathBuf
 }
 
 /// One validated read for both cached tiers, and their `ValidatedLakeEnv` producer: the
-/// cheap string rule first (`CacheFormLakeEnv::checked`), then the canonicalizing
-/// `LEAN_PATH` walk, whose pairs come back tied to the map. Both tiers accept or discard
-/// on the same checks; the shm tier persists the returned copy, the SQLite tier drops it.
-fn validated_cache_form(
-    map: HashMap<String, String>,
-) -> Result<(ValidatedLakeEnv, CacheFormLakeEnv)> {
-    let cache_copy = CacheFormLakeEnv::checked(&map)?;
+/// cheap string rule first (`check_cache_form`), then the canonicalizing `LEAN_PATH` walk,
+/// whose pairs come back tied to the map. Both tiers accept or discard on the same checks,
+/// and nothing is copied here: only the shm tier, which persists what it serves, takes a
+/// cache-form copy of its own.
+fn validated_lake_env(map: HashMap<String, String>) -> Result<ValidatedLakeEnv> {
+    check_cache_form(&map)?;
     let pairs = validate_project_lean_path_entries(&map)?;
-    Ok((ValidatedLakeEnv { map, pairs }, cache_copy))
+    Ok(ValidatedLakeEnv { map, pairs })
 }
 
 /// The three-tier resolve both public resolvers share: the SQLite `lake_env_cache` row, the
@@ -1158,8 +1157,8 @@ fn resolve_env_tiers(
             map: cached,
             raw_json,
         } = row;
-        match validated_cache_form(cached) {
-            Ok((mut venv, _)) => {
+        match validated_lake_env(cached) {
+            Ok(mut venv) => {
                 venv.sanitize_toolchain(canon_dir)?;
                 return Ok((venv.into_served(caller_lp)?, true));
             }
@@ -1183,7 +1182,12 @@ fn resolve_env_tiers(
             if !env_map.is_empty() {
                 // Validated before the SQLite copy, so a bad shm file never becomes a row.
                 // The nofollow staging read never follows a symlink planted at the shm name.
-                match validated_cache_form(env_map) {
+                // The copy is inherent here: it persists while the map serves.
+                let promoted = validated_lake_env(env_map).and_then(|venv| {
+                    let cache_copy = CacheFormLakeEnv::checked(&venv.map)?;
+                    Ok((venv, cache_copy))
+                });
+                match promoted {
                     Ok((mut venv, cache_copy)) => {
                         let _ = store.put_lake_env(key, &cache_copy);
                         venv.sanitize_toolchain(canon_dir)?;
@@ -1205,11 +1209,15 @@ fn resolve_env_tiers(
     }
 
     // A spawn failure is final: it is the floor the healing above falls back to. The
-    // cache-form re-check gates both persists, so nothing reaches either store unvalidated.
+    // cache-form re-check runs on EVERY spawn, persisted or not, so a spawn that breaks the
+    // form fails outright instead of serving; it also gates both persists, so nothing
+    // reaches either store unvalidated.
     let spawned = spawn_lake_env_with_pairs(canon_dir)?;
-    let cache_copy = CacheFormLakeEnv::checked(&spawned.map)?;
-    // Served but never persisted when uncacheable (`SpawnedLakeEnv::cacheable`).
+    check_cache_form(&spawned.map)?;
+    // Served but never persisted when uncacheable (`SpawnedLakeEnv::cacheable`), so only a
+    // cacheable spawn pays for the copy it persists.
     if spawned.cacheable {
+        let cache_copy = CacheFormLakeEnv::checked(&spawned.map)?;
         if let Ok(bytes) = serde_json::to_vec(cache_copy.as_map()) {
             let _ = crate::shm_cache::atomic_write_shm(&shm_env_path, &bytes);
         }
