@@ -1675,7 +1675,11 @@ pub(super) fn check_single_file(
                 );
             }
         }
-        if !fast_verified_batch && remote_http.is_none() && !crate::zygote::daemon_disabled() {
+        // This arm verified locally: a run that sent its request returned from the remote
+        // arm above, so none reaches here. A configured remote that was declined (a degrade
+        // or an unresolved search path) or never applied is a local run, and the next run
+        // of the same file declines the same way, so the local daemon is warmed for it.
+        if !fast_verified_batch && !crate::zygote::daemon_disabled() {
             let ev = if env_vars.is_empty() {
                 resolve_lake_env(store, canon_dir)
                     .map(|(m, _)| m)
@@ -2098,7 +2102,8 @@ pub(super) fn check_single_file(
                 );
             }
         }
-        if remote_http.is_none() && !verified_via_zygote_eval && !crate::zygote::daemon_disabled() {
+        // A local run, as in the arm above: a run that went remote returned before here.
+        if !verified_via_zygote_eval && !crate::zygote::daemon_disabled() {
             pack::warm_local_zygote_daemon_nonblocking(store, &env_vars);
         }
         crate::phase_timing::record_active_span_since("elaboration", elab_started);

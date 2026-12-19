@@ -691,6 +691,10 @@ pub(super) fn check_directory(
     let mut cross_verified_items: Option<Vec<(String, String, Vec<u8>, i64)>> = None;
     let mut cross_zygote_err: Option<anyhow::Error> = None;
     let mut cross_verify_mode = "cross_file_coalesced_shards";
+    // Whether this run's own batch went to the remote. Only then is the local daemon left
+    // cold afterwards: a declined or unconfigured remote verifies locally, and so does the
+    // next run.
+    let mut went_remote = false;
     let lean_path_str = if proj_build_verified
         && remote_http.is_none()
         && cross_eligible.len() == uncached_files.len()
@@ -755,6 +759,7 @@ pub(super) fn check_directory(
                     // a repeat directory check takes these shards to the server again,
                     // whose store keeps its own.
                     cross_verify_mode = "remote_cross_file_coalesced_shards";
+                    went_remote = true;
                     cross_verified_items = Some(Vec::new());
                     remote_unmirrored = req_items.len();
                 }
@@ -1150,7 +1155,7 @@ pub(super) fn check_directory(
             );
         }
     }
-    if remote_http.is_none() && !crate::zygote::daemon_disabled() {
+    if !went_remote && !crate::zygote::daemon_disabled() {
         let ev = if !env_vars.is_empty() {
             env_vars
         } else if canon_dir.join(".lake/build/lib/lean").exists()

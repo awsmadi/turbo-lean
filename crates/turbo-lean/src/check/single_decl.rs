@@ -5973,10 +5973,10 @@ pub(super) fn check_single_decl(
                     );
                 }
             }
-            if remote_http.is_none()
-                && fast_local_zygote_url.is_none()
-                && !crate::zygote::daemon_disabled()
-            {
+            // This path verified locally: a decl whose request was sent returned from the
+            // remote arm, so a configured remote reaching here was declined or never
+            // applied, and the next run declines the same way.
+            if fast_local_zygote_url.is_none() && !crate::zygote::daemon_disabled() {
                 let ev = if !env_vars.is_empty() {
                     env_vars
                 } else if fast_lib_dir.exists() || has_pkg_lib_dir {

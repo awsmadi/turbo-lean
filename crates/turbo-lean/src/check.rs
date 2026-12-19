@@ -1578,12 +1578,12 @@ fn note_remote_declined_for_degrade(subject: &Path, degrade_reason: Option<&str>
 /// The one stderr line a remote-configured arm prints when the remote request's search
 /// path does not resolve (the resolver's sentinel answer) and the arm verifies locally
 /// instead. The resolver's own warning names the cause; this line says the remote was
-/// skipped, which the summary shows only through its `mode`, and that the local arms'
-/// post-verify warm of the local zygote daemon does not run (it is gated on no remote
-/// being configured), so a later local run starts cold.
+/// skipped, which the summary shows only through its `mode`. The local arms' post-verify
+/// warm of the local zygote daemon runs as for any local run: it is gated on whether the
+/// request went out, not on whether a remote is configured.
 fn note_remote_declined_for_search_path(subject: &Path) {
     eprintln!(
-        "[turbo-lean] warning: remote check declined for `{}`: the remote request's search path did not resolve (see the warning above), so it verifies locally, and the local zygote daemon is not warmed afterwards because a remote is configured",
+        "[turbo-lean] warning: remote check declined for `{}`: the remote request's search path did not resolve (see the warning above), so it verifies locally",
         subject.display()
     );
 }
