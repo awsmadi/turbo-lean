@@ -2681,12 +2681,12 @@ pub(crate) fn read_compiled_module_csimp_observation(
 /// observers key by the digest of the module artifact set they read through their audit
 /// closure, and the dependency-cone install by the digest of the `.olean` it installs. So a
 /// degraded search path cannot pair one module's observation with another's digest on those
-/// routes. The one reader that resolves the module by NAME through a caller's search path
-/// and stores under a digest the caller passes, `load_or_read_compiled_module_csimp_observation`,
-/// has no callers. A caller for it must pass the digest of the artifact that search path
-/// resolves: a degraded path that drops the module's own lib dir and finds a same-named
-/// module elsewhere would otherwise store the wrong `.olean`'s observation under the real
-/// artifact's digest, where healthy runs trust it.
+/// routes. There is no writer that resolves the module by NAME through a caller's search
+/// path and stores under a digest the caller passes (the one that did had no callers and is
+/// gone). A writer of that shape would have to store under the digest of the artifact its
+/// search path resolved: a degraded path that drops the module's own lib dir and finds a
+/// same-named module elsewhere would otherwise store the wrong `.olean`'s observation under
+/// the real artifact's digest, where healthy runs trust it.
 pub(crate) fn csimp_observation_cache_action_key(olean_digest: &str) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"turbo-lean-csimp-obs-v1\n");
@@ -2765,48 +2765,6 @@ pub(crate) fn store_compiled_module_csimp_observation(
             return Err(e);
         }
     }
-    Ok(obs)
-}
-
-/// Load a module's compiled `csimp` observation from CAS by `olean_digest` (failing closed on
-/// tampered/malformed metadata!), or read it live via `--public-sig` and cache it when absent.
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn load_or_read_compiled_module_csimp_observation(
-    store: &mut TurboStore,
-    cfg: &crate::module_builder::ProjectConfig,
-    mod_name: &str,
-    olean_digest: &str,
-    lean_path_env: &str,
-    extra_ro_binds: &[PathBuf],
-    trust_domain: &str,
-    is_untrusted: bool,
-) -> Result<crate::kernel::CompiledModuleCsimpObservation> {
-    let action_key = csimp_observation_cache_action_key(olean_digest);
-    if let Some(outputs) = store.get_cached_action(&action_key, trust_domain)? {
-        let Some(obs) = read_cached_csimp_posture_blob(store, &outputs)? else {
-            anyhow::bail!(
-                "[TurboLean.KernelGate] cached csimp observation for `{mod_name}` missing `thm:csimp_posture` blob (fail-closed)"
-            );
-        };
-        return Ok(obs);
-    }
-    let (obs, raw_entries) = read_compiled_module_csimp_observation(
-        &store.root,
-        cfg,
-        mod_name,
-        lean_path_env,
-        extra_ro_binds,
-        is_untrusted,
-    )?;
-    let _ = store_compiled_module_csimp_observation(
-        store,
-        &cfg.toolchain,
-        olean_digest,
-        &obs.imports,
-        &raw_entries,
-        trust_domain,
-    );
     Ok(obs)
 }
 
