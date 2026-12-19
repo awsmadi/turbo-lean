@@ -5073,6 +5073,14 @@ fn spawn_one_reply_server(
 /// live. It also pins what the directory's remote claim rests on: the helper mints no row
 /// under a PLAIN key, the only form the directory lookup reads. No Lean toolchain is
 /// involved.
+///
+/// The read-back half calls `items_lookup_would_not_serve` directly, with names drawn from
+/// real namespaced shards the way the keyed arms draw them (the item carries the rooted
+/// name, the pair carries `decl_name()`). It is a pin of the read-back's and the helper's
+/// behavior on those names, not a red-first proof of how the arms build their pairs: it
+/// never runs the arms, and the arms' pairing is one-to-one by construction, so no input
+/// seen from outside tells it from a pairing that zipped two lists built from the same
+/// shards in the same order.
 #[test]
 fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
     // The session root binds before the env lock: its first use takes the lock.
