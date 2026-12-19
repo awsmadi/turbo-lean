@@ -1449,19 +1449,27 @@ fn warn_declared_absent_skip_once(dir: &Path, e: &anyhow::Error) {
 }
 
 /// A dir found only by scanning `.lake/packages` is skipped with a warning when it fails the
-/// spawn's entry check (`path_to_utf8_lean_path_entry`, then the lake-entry rule): a leftover
-/// folder is not necessarily a dependency, so one stray must not break every resolve. The
-/// validated entry string is kept with the dir.
+/// scan's entry check (`scanned_lean_dir_entry`): a leftover folder is not necessarily a
+/// dependency, so one stray must not break every resolve. The validated entry string is
+/// kept with the dir.
 fn push_scanned_lean(dirs: &mut Vec<(PathBuf, String)>, lib: PathBuf) {
     if dirs.iter().any(|(d, _)| *d == lib) {
         return;
     }
-    match crate::module_builder::path_to_utf8_lean_path_entry(&lib)
-        .and_then(|s| checked_entry(s, SearchPathVar::LeanPath))
-    {
+    match scanned_lean_dir_entry(&lib) {
         Ok(s) => dirs.push((lib, s)),
         Err(e) => warn_scan_skip_once(&lib, &e),
     }
+}
+
+/// The check a dir found only by scanning `.lake/packages` passes to be a LEAN_PATH entry,
+/// on its SPELLED text: the ancestor-chasing UTF-8 conversion, then the lake-entry rule, so
+/// a spelled `:` is refused even when a symlink target is clean (the anchor's stricter
+/// reading). Every reader of that scan runs it first, the zygote pool's included, so a
+/// folder that is a stray to one reader is a stray to all of them.
+pub(crate) fn scanned_lean_dir_entry(lib: &Path) -> Result<String> {
+    crate::module_builder::path_to_utf8_lean_path_entry(lib)
+        .and_then(|s| checked_entry(s, SearchPathVar::LeanPath))
 }
 
 pub(crate) fn try_resolve_remote_lean_path(
