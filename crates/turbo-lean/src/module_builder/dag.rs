@@ -12502,13 +12502,16 @@ pub(crate) fn build_module_dag_for_cone_export(
 /// through an import or a requested target. Paths compare canonically as well as as spelled, so a
 /// symlinked spelling of the package is still that package.
 fn ensure_no_deferred_recipe_nodes(cfg: &ProjectConfig, dag: &ModuleDag) -> Result<()> {
-    // A prebuilt import resolves through its directory (each one once, memoized), or through the
-    // file itself when that is a symlink.
-    let canon_file = |p: &Path| -> Option<PathBuf> {
-        if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) { return fs::canonicalize(p).ok(); }
-        Some(canonicalize_dir_cached(p.parent()?)?.join(p.file_name()?))
+    // A prebuilt import resolves through its directory (each one once, memoized), and also through
+    // the file itself when that is a symlink: either form inside the package reaches it, so a
+    // symlink out of the package spelled through an alias of it still counts.
+    let canon_forms = |p: &Path| -> Vec<PathBuf> {
+        let mut forms = Vec::with_capacity(2);
+        if let (Some(dir), Some(name)) = (p.parent().and_then(canonicalize_dir_cached), p.file_name()) { forms.push(dir.join(name)); }
+        if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) { forms.extend(fs::canonicalize(p).ok()); }
+        forms
     };
-    let mut canon_externals: HashMap<&Path, Option<PathBuf>> = HashMap::new();
+    let mut canon_externals: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
     for pkg in cfg.dep_pkgs.iter().filter(|p| p.recipes_deferred.is_some()) {
         let root = canonicalize_dir_cached(&pkg.pkg_root);
         let is_pkg_root = |r: &Path| r == pkg.pkg_root || (root.is_some() && canonicalize_dir_cached(r) == root);
@@ -12516,7 +12519,7 @@ fn ensure_no_deferred_recipe_nodes(cfg: &ProjectConfig, dag: &ModuleDag) -> Resu
             dag.nodes.values().flat_map(|n| n.external_olean_deps.iter()).find(|(_, p)| {
                 p.starts_with(&pkg.pkg_root)
                     || root.as_ref().is_some_and(|r| {
-                        canon_externals.entry(p.as_path()).or_insert_with(|| canon_file(p)).as_ref().is_some_and(|c| c.starts_with(r))
+                        canon_externals.entry(p.as_path()).or_insert_with(|| canon_forms(p)).iter().any(|c| c.starts_with(r))
                     })
             }).map(|(m, _)| m.clone())
         });
@@ -16787,6 +16790,34 @@ mod tests {
         dag.nodes.get_mut("App").context("App")?.external_olean_deps.push(("Sqlite".to_string(), spelled));
         let err = format!("{:#}", ensure_no_deferred_recipe_nodes(&cfg, &dag).expect_err("a symlinked spelling must still reach the package"));
         assert!(err.contains("(module `Sqlite` needs it): fail-closed static Lake config gate"), "{err}");
+        Ok(())
+    }
+
+    /// H-B10's backstop matches a prebuilt import by either canonical form: a deferred package's
+    /// `.olean` that is itself a symlink to a file outside the package, spelled through an alias of
+    /// the package, sits inside it by its directory though its target does not.
+    #[test]
+    fn deferred_recipe_backstop_reaches_a_symlinked_olean_spelled_through_an_alias_hb10() -> Result<()> {
+        let (dir, cfg) = deferred_recipe_fixture("hb10-symolean")?;
+        let sql = cfg.dep_pkgs.iter().find(|p| p.name == "leansqlite").context("leansqlite")?;
+        let mut dag = build_module_dag_inner(&cfg, &[], false, false, false)?;
+        let outside = dir.0.join("elsewhere");
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("Sqlite.olean"), b"")?;
+        let lib = sql.pkg_root.join(".lake/build/lib/lean");
+        fs::create_dir_all(&lib)?;
+        std::os::unix::fs::symlink(outside.join("Sqlite.olean"), lib.join("Sqlite.olean"))?;
+        let alias = dir.0.join("sql-alias");
+        std::os::unix::fs::symlink(&sql.pkg_root, &alias)?;
+        let spelled = alias.join(".lake/build/lib/lean/Sqlite.olean");
+        let root = canonicalize_dir_cached(&sql.pkg_root).context("package root")?;
+        assert!(
+            spelled.is_file() && !spelled.starts_with(&sql.pkg_root) && !fs::canonicalize(&spelled)?.starts_with(&root),
+            "control: neither the spelling nor the symlink's target is inside the package"
+        );
+        dag.nodes.get_mut("App").context("App")?.external_olean_deps.push(("Sqlite".to_string(), spelled));
+        let err = format!("{:#}", ensure_no_deferred_recipe_nodes(&cfg, &dag).expect_err("the olean sits inside the deferred package by its directory"));
+        assert!(err.contains("were not materialized") && err.contains("`Sqlite`"), "{err}");
         Ok(())
     }
 }
