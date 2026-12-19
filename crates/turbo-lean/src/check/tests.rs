@@ -567,7 +567,11 @@ fn directory_fold_reads_an_unreadable_summary_as_partial_without_a_reason() {
 
 /// The release-build path through `absorb` itself (its debug belts compiled out): an empty
 /// summary, the bare shape a broken arm would emit, folds as a contract violation and the
-/// note reads (false, partial) with no reason, never a degrade skip.
+/// note reads (false, partial) with no reason, never a degrade skip. It runs where the
+/// tests are built without debug assertions: the CI test legs (`scripts/ci_rust_tests.py`
+/// runs `cargo test --release`, and the release profile keeps Cargo's default of no debug
+/// assertions). A default `cargo test` skips it; the two debug-only tests above cover the
+/// same summaries there, as the panics the belts raise.
 #[cfg(not(debug_assertions))]
 #[test]
 fn directory_fold_absorbs_an_empty_summary_in_release_as_a_contract_violation() {
