@@ -4483,10 +4483,10 @@ pub fn evaluate_agent_step_value(
                 );
                 let sp = crate::splitter::split_lean_source(&src_text, &dep_hashes);
                 if let Some(ref st_path) = st_path_opt {
-                    // Through the ONE shm-split persist gate (`write_shm_cached_split`): a
+                    // Through the shm-split persist gate's single-row entrance: a
                     // degraded row would overwrite a healthy `st_` row with an entry the
                     // validating re-read above can never match.
-                    crate::check::write_shm_cached_split(
+                    crate::lake_build::write_shm_cached_split(
                         st_path,
                         crate::db::TurboStore::compute_file_split_key_from_src_hash(&src_b3),
                         src_b3,

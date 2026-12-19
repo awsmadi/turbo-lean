@@ -720,6 +720,8 @@ fn invalid_search_dirs_key(reason: DegradeReason) -> String {
 /// key at its lease gate (`acquire_singleflight`) and its batch publish entrance. A new
 /// hashed key derivation must re-prepend the marker; split-persist writers, which hold no
 /// key yet, read [`split_row_degraded`].
+/// The file-split content key (`compute_file_split_key_with_deps`) is the one deliberate
+/// exception, with its reason written there.
 pub(crate) fn key_carries_degrade(key: &str) -> bool {
     degrade_reason_in(key).is_some()
 }
@@ -1986,6 +1988,96 @@ pub(crate) fn shm_file_splits_dir(store: &TurboStore) -> PathBuf {
     dir
 }
 
+// The shm-split persist gate. Every shm-split write goes through one of the four entrances
+// below: `write_shm_cached_split` (one `st_` row), `write_shm_split_slice` (a v11 stat
+// slice), `write_shm_split_fk` (one `fk_` file) and `write_shm_project_split_slice` (a
+// v12 project slice). Each tests `split_row_degraded` before it serializes anything. A
+// degraded dep list's belt entry is unique to its call, so a row stamped with it can never
+// match a later read; it only crowds the cache (a looped degraded project would grow
+// `/dev/shm` without bound) and shadows the healthy write a later run would make at the
+// same name. The check that produced the split still ran fail-closed; only its persist is
+// skipped. The bool the three slice and `fk_` entrances answer is that gate's verdict ("this
+// row set may persist"), not whether the best-effort write succeeded: callers key the
+// store put on it, and a serialization failure must not change what the store holds.
+
+/// One `st_` row, through the shm-split persist gate (see the block comment above).
+pub(crate) fn write_shm_cached_split(
+    st_path: &Path,
+    split_key: String,
+    src_blake3: String,
+    split: &splitter::SplitResult,
+    prefix_src: String,
+    known_modified: bool,
+    dep_hashes: Vec<String>,
+) {
+    if split_row_degraded(&dep_hashes, split.deps_degraded()) {
+        return;
+    }
+    let entry = ShmCachedFileSplit {
+        split_key,
+        src_blake3,
+        split: compact_split_for_shm_cache(split),
+        prefix_src,
+        known_modified,
+        dep_hashes,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        let _ = crate::shm_cache::atomic_write_shm(st_path, &bytes);
+    }
+}
+
+/// A v11 stat slice, one `(src_blake3, split, dep_hashes)` row per file in the caller's
+/// order, through the shm-split persist gate. One degraded member makes the whole slice
+/// unmatchable on re-read, so the slice persists only when none is. Compaction runs after
+/// the gate, so a degraded split is never serialized.
+pub(crate) fn write_shm_split_slice(path: &Path, rows: &[(&str, &splitter::SplitResult, &[String])]) -> bool {
+    if rows.iter().any(|(_, sp, deps)| split_row_degraded(deps, sp.deps_degraded())) {
+        return false;
+    }
+    let compacts: Vec<ShmCachedFileSplit> = rows
+        .iter()
+        .map(|(src_blake3, sp, deps)| ShmCachedFileSplit {
+            src_blake3: src_blake3.to_string(),
+            split_key: String::new(),
+            split: compact_split_for_shm_cache(sp),
+            prefix_src: String::new(),
+            known_modified: false,
+            dep_hashes: deps.to_vec(),
+        })
+        .collect();
+    if let Ok(bytes) = serde_json::to_vec(&compacts) {
+        let _ = crate::shm_cache::atomic_write_shm(path, &bytes);
+    }
+    true
+}
+
+/// One `fk_` file for the content key `fk`, through the shm-split persist gate. This is the
+/// one place the write side spells the `fk_` name.
+pub(crate) fn write_shm_split_fk(splits_dir: &Path, fk: &str, split: &splitter::SplitResult, dep_hashes: &[String]) -> bool {
+    if split_row_degraded(dep_hashes, split.deps_degraded()) {
+        return false;
+    }
+    let fk_path = splits_dir.join(format!("fk_{}.json", &fk[..24]));
+    if let Ok(bytes) = serde_json::to_vec(&compact_split_for_shm_cache(split)) {
+        let _ = crate::shm_cache::atomic_write_shm(&fk_path, &bytes);
+    }
+    true
+}
+
+/// A v12 project slice, one `(split, dep_hashes)` row per file in the caller's order,
+/// through the shm-split persist gate. Its key embeds every member's content key, so a
+/// degraded member means a fresh unreadable name per run, never a hit.
+pub(crate) fn write_shm_project_split_slice(path: &Path, rows: &[(&splitter::SplitResult, &[String])]) -> bool {
+    if rows.iter().any(|(sp, deps)| split_row_degraded(deps, sp.deps_degraded())) {
+        return false;
+    }
+    let compacts: Vec<splitter::SplitResult> = rows.iter().map(|(sp, _)| compact_split_for_shm_cache(sp)).collect();
+    if let Ok(bytes) = serde_json::to_vec(&compacts) {
+        let _ = crate::shm_cache::atomic_write_shm(path, &bytes);
+    }
+    true
+}
+
 pub(crate) fn compute_single_stat_hash(pk: &str, ms: i64, mn: i64, sz: i64) -> String {
     let mut h = blake3::Hasher::new();
     // v9 invalidates declaration scopes computed before lossless dotted-component canonicalization.
@@ -2515,9 +2607,9 @@ pub(crate) fn load_and_split_files_with_hashes_cached(
             if let Some((ref pk, ms, mn, sz)) = file_stats[orig_idx] {
                 let st_hash = compute_single_stat_hash(pk, ms, mn, sz);
                 let st_path = splits_dir.join(format!("st_{}.json", &st_hash[..24]));
-                // Through the ONE shm-split persist gate: a degraded dep list's row can
-                // never validate on re-read and would overwrite a healthy `st_` row.
-                crate::check::write_shm_cached_split(
+                // Through the shm-split persist gate: a degraded dep list's row can never
+                // validate on re-read and would overwrite a healthy `st_` row.
+                write_shm_cached_split(
                     &st_path,
                     String::new(),
                     src_blake3.clone(),
@@ -2536,28 +2628,13 @@ pub(crate) fn load_and_split_files_with_hashes_cached(
         .map(|r| r.expect("all file splits resolved"))
         .collect();
     if let Some(p) = shm_stat_path {
-        let compacts: Vec<ShmCachedFileSplit> = resolved_all
+        // Through the shm-split persist gate, slice form: one degraded member skips the
+        // whole slice.
+        let rows: Vec<(&str, &splitter::SplitResult, &[String])> = resolved_all
             .iter()
-            .map(|(_, sb, _, sp, dep_hashes)| ShmCachedFileSplit {
-                src_blake3: sb.clone(),
-                split_key: String::new(),
-                split: compact_split_for_shm_cache(sp),
-                prefix_src: String::new(),
-                known_modified: false,
-                dep_hashes: dep_hashes.clone(),
-            })
+            .map(|(_, sb, _, sp, dep_hashes)| (sb.as_str(), sp, dep_hashes.as_slice()))
             .collect();
-        // The SLICE form of the shm-split degrade skip: one degraded member's belt entry
-        // makes the whole slice unmatchable on re-read, and a dead slice at this key
-        // shadows the healthy write a later run would make.
-        let carries_degrade = compacts
-            .iter()
-            .any(|c| split_row_degraded(&c.dep_hashes, c.split.deps_degraded()));
-        if !carries_degrade {
-            if let Ok(bytes) = serde_json::to_vec(&compacts) {
-                let _ = crate::shm_cache::atomic_write_shm(&p, &bytes);
-            }
-        }
+        write_shm_split_slice(&p, &rows);
     }
     let final_results: Vec<(PathBuf, String, String, splitter::SplitResult)> = resolved_all
         .into_iter()
@@ -2585,6 +2662,14 @@ pub(crate) fn load_and_split_files_cached(
     Ok((out, hits))
 }
 
+/// The content key of a file split: blake3 of the source hash and its dep hashes, wrapped
+/// by `compute_file_split_key_from_src_hash`. This derivation hashes a degraded dep list's
+/// marker away ON PURPOSE, the one exception to the re-prepend convention for hashed
+/// derivations (see `key_carries_degrade`). Do not re-prepend the marker here: every `fk_`
+/// name takes the key's first 24 bytes, which a 31-byte marker prefix would make one name
+/// shared by every degraded file, and the v12 slice key hashes these keys again. The
+/// persist gate for this key's consumers lives in the shm-split write helpers, not in the
+/// key.
 pub(crate) fn compute_file_split_key_with_deps(src_blake3: &str, dep_hashes: &[String]) -> String {
     if dep_hashes.is_empty() {
         return TurboStore::compute_file_split_key_from_src_hash(src_blake3);
@@ -2677,10 +2762,11 @@ pub(crate) fn split_and_audit_with_hashes_cached(
         db_miss_hashes.push(fk.clone());
     }
 
-    // The degrade gate for every writer below: a degraded split's fk key embeds the
-    // per-call belt entry, so its file or row is never read back, and a looped degraded
-    // project would grow /dev/shm and SQLite without bound. These caches sit outside the
-    // store's own gates, so the skip belongs here.
+    // Every shm write below goes through the shm-split persist gate (the helpers beside
+    // `shm_file_splits_dir`); the split rows reach the store only when that gate passed,
+    // and the stat-row skip further down reads the same predicate. A degraded split's fk
+    // key embeds the per-call belt entry, so its file or row is never read back, and a
+    // looped degraded project would grow /dev/shm and SQLite without bound.
     let degraded_at = |idx: usize, sp: &splitter::SplitResult| {
         split_row_degraded(&file_deps[idx], sp.deps_degraded())
     };
@@ -2691,12 +2777,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             let fk = &file_keys[idx].1;
             if let Some(split) = cached_map.get(fk).cloned() {
                 hits += 1;
-                if !degraded_at(idx, &split) {
-                    let fk_path = splits_dir.join(format!("fk_{}.json", &fk[..24]));
-                    if let Ok(bytes) = serde_json::to_vec(&compact_split_for_shm_cache(&split)) {
-                        let _ = crate::shm_cache::atomic_write_shm(&fk_path, &bytes);
-                    }
-                }
+                write_shm_split_fk(&splits_dir, fk, &split, &file_deps[idx]);
                 results[idx] = Some(split);
             } else {
                 miss_indices.push(idx);
@@ -2717,12 +2798,9 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             });
 
         for (file_idx, split) in computed_misses {
-            if !degraded_at(file_idx, &split) {
-                let fk = &file_keys[file_idx].1;
-                let fk_path = splits_dir.join(format!("fk_{}.json", &fk[..24]));
-                if let Ok(bytes) = serde_json::to_vec(&compact_split_for_shm_cache(&split)) {
-                    let _ = crate::shm_cache::atomic_write_shm(&fk_path, &bytes);
-                }
+            let fk = &file_keys[file_idx].1;
+            // The store put follows the gate's verdict, not the shm write's success.
+            if write_shm_split_fk(&splits_dir, fk, &split, &file_deps[file_idx]) {
                 new_splits.push((fk.clone(), split.clone()));
             }
             results[file_idx] = Some(split);
@@ -2747,9 +2825,9 @@ pub(crate) fn split_and_audit_with_hashes_cached(
                 let st_hash = compute_single_stat_hash(&pk, ms, mn, sz);
                 let st_path = splits_dir.join(format!("st_{}.json", &st_hash[..24]));
                 if !crate::shm_cache::staging_exists_nofollow(&st_path) || !new_splits.is_empty() {
-                    // Through the one shm-split persist gate, which carries the degrade
-                    // skip, like every other writer.
-                    crate::check::write_shm_cached_split(
+                    // Through the shm-split persist gate, which carries the degrade skip,
+                    // like every other writer.
+                    write_shm_cached_split(
                         &st_path,
                         String::new(),
                         file_keys[idx].0.clone(),
@@ -2781,28 +2859,15 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             .fast_staging_dir()
             .join(format!("project_stat_splits_v11_{}.json", &stat_hash[..24]));
         if !crate::shm_cache::staging_exists_nofollow(&stat_p) || !new_splits.is_empty() {
-            let compacts: Vec<ShmCachedFileSplit> = results
+            let rows: Vec<(&str, &splitter::SplitResult, &[String])> = results
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, r)| {
-                    r.as_ref().map(|sp| ShmCachedFileSplit {
-                        src_blake3: file_keys[idx].0.clone(),
-                        split_key: String::new(),
-                        split: compact_split_for_shm_cache(sp),
-                        prefix_src: String::new(),
-                        known_modified: false,
-                        dep_hashes: file_deps[idx].clone(),
-                    })
-                })
+                .filter_map(|(idx, r)| r.as_ref().map(|sp| (file_keys[idx].0.as_str(), sp, file_deps[idx].as_slice())))
                 .collect();
-            // The slice degrade skip, as at the batch loader's slice write above.
-            let carries_degrade = compacts
-                .iter()
-                .any(|c| split_row_degraded(&c.dep_hashes, c.split.deps_degraded()));
-            if compacts.len() == files.len() && !carries_degrade {
-                if let Ok(bytes) = serde_json::to_vec(&compacts) {
-                    let _ = crate::shm_cache::atomic_write_shm(&stat_p, &bytes);
-                }
+            // Through the shm-split persist gate, slice form, as at the batch loader's slice
+            // write above.
+            if rows.len() == files.len() {
+                write_shm_split_slice(&stat_p, &rows);
             }
         }
     }
@@ -2821,25 +2886,16 @@ pub(crate) fn split_and_audit_with_hashes_cached(
         .collect();
 
     if let Some(p) = shm_proj_path {
-        // The v12 project slice takes the same degrade gate as the v11 stat slice: its
-        // key embeds every fk, so a degraded member means a fresh unreadable file per
-        // run, never a hit.
-        let carries_degrade = final_results
-            .iter()
-            .enumerate()
-            .any(|(idx, (_, _, _, sp))| degraded_at(idx, sp));
         // Only a slice the read above could not use gets here (absent, not a regular file,
         // unparsable, the wrong length: a usable one returned early), so the write replaces
         // whatever holds the name, without an existence probe that would keep a bad one forever.
-        if !carries_degrade {
-            let compacts: Vec<splitter::SplitResult> = final_results
-                .iter()
-                .map(|(_, _, _, sp)| compact_split_for_shm_cache(sp))
-                .collect();
-            if let Ok(bytes) = serde_json::to_vec(&compacts) {
-                let _ = crate::shm_cache::atomic_write_shm(&p, &bytes);
-            }
-        }
+        // Through the shm-split persist gate, v12 form.
+        let rows: Vec<(&splitter::SplitResult, &[String])> = final_results
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, _, _, sp))| (sp, file_deps[idx].as_slice()))
+            .collect();
+        write_shm_project_split_slice(&p, &rows);
     }
 
     Ok((final_results, hits))

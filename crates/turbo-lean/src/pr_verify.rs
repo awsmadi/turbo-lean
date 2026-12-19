@@ -712,6 +712,9 @@ impl PrClassificationAccum {
 /// riding beside a fresh list) passes that dep check, and its prefix re-split matches, so
 /// the read path would serve it; only this skip keeps it out. And the stat refresh keeps
 /// entries rather than rebuilding them, so a map that held one would carry it indefinitely.
+/// It filters entries instead of writing files, so it reads the predicate itself; the
+/// predicate's other users are the shm-split write helpers beside
+/// `lake_build::shm_file_splits_dir`.
 fn head_tree_entry_unless_degraded(
     base_src: &str,
     sp: &splitter::SplitResult,

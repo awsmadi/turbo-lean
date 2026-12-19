@@ -22,8 +22,8 @@ use std::time::Instant;
 use crate::db;
 use crate::db::TurboStore;
 use crate::lake_build::{
-    collect_lean_files, compact_split_for_shm_cache, compute_imported_olean_interface_hashes,
-    compute_single_stat_hash, detect_toolchain, shm_file_splits_dir, split_and_audit_cached,
+    collect_lean_files, compute_imported_olean_interface_hashes, compute_single_stat_hash,
+    detect_toolchain, shm_file_splits_dir, split_and_audit_cached, write_shm_cached_split,
     ShmCachedFileSplit,
 };
 use crate::pr_verify::{try_fast_split_single_file, try_fast_split_single_file_from_path};
@@ -202,37 +202,6 @@ pub(crate) fn make_attested_shard_receipt_bytes(
         obj["kernel_type_hash"] = serde_json::Value::String(kth.to_string());
     }
     Ok(serde_json::to_vec(&obj)?)
-}
-
-pub(super) fn write_shm_cached_split(
-    st_path: &Path,
-    split_key: String,
-    src_blake3: String,
-    split: &splitter::SplitResult,
-    prefix_src: String,
-    known_modified: bool,
-    dep_hashes: Vec<String>,
-) {
-    // The ONE shm-split persist gate: every single-row writer funnels here, and the
-    // slice writers (`Vec<ShmCachedFileSplit>` rows in `lake_build::cache`) apply the
-    // same predicate inline. A degraded dep list's belt entry is unique to its call, so
-    // a row stamped with it can never match a later read, only crowds the cache, and
-    // shadows the healthy write a later run would make at the same key. The check that
-    // produced the split still runs fail-closed; only its persist is skipped.
-    if crate::lake_build::split_row_degraded(&dep_hashes, split.deps_degraded()) {
-        return;
-    }
-    let entry = ShmCachedFileSplit {
-        split_key,
-        src_blake3,
-        split: compact_split_for_shm_cache(split),
-        prefix_src,
-        known_modified,
-        dep_hashes,
-    };
-    if let Ok(bytes) = serde_json::to_vec(&entry) {
-        let _ = crate::shm_cache::atomic_write_shm(st_path, &bytes);
-    }
 }
 
 pub(super) fn cache_shm_stat_split_with_prefix(
@@ -792,7 +761,7 @@ pub(crate) fn run_check_command_inner(
     {
         known_modified_vs_head = true;
         if let Some((ref st_path, _)) = st_paths_opt {
-            // Through the ONE shm-split persist gate (`write_shm_cached_split`).
+            // Through the shm-split persist gate's single-row entrance.
             write_shm_cached_split(
                 st_path,
                 String::new(),

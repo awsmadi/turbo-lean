@@ -2536,7 +2536,7 @@ mod check_ownership {
         let clean_split = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
         assert!(!clean_split.deps_degraded());
         let st_list = dir.join("st_list.json");
-        crate::check::write_shm_cached_split(
+        write_shm_cached_split(
             &st_list,
             "k".into(),
             "b3".into(),
@@ -2550,7 +2550,7 @@ mod check_ownership {
             "a degraded dep list must not persist a shm split"
         );
         let st_flag = dir.join("st_flag.json");
-        crate::check::write_shm_cached_split(
+        write_shm_cached_split(
             &st_flag,
             "k".into(),
             "b3".into(),
@@ -2564,7 +2564,7 @@ mod check_ownership {
             "a degraded split must not persist a shm split"
         );
         let st_clean = dir.join("st_clean.json");
-        crate::check::write_shm_cached_split(
+        write_shm_cached_split(
             &st_clean,
             "k".into(),
             "b3".into(),
@@ -2593,7 +2593,7 @@ mod check_ownership {
         let src = "import App\ndef x : Nat := 1\n";
         let clean_split = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
         let st_mid = dir.join("st_mid.json");
-        crate::check::write_shm_cached_split(
+        write_shm_cached_split(
             &st_mid,
             "k".into(),
             "b3".into(),
@@ -2607,7 +2607,7 @@ mod check_ownership {
             "a dep list whose marker sits mid-entry must not persist a shm split"
         );
         let st_clean = dir.join("st_clean.json");
-        crate::check::write_shm_cached_split(
+        write_shm_cached_split(
             &st_clean,
             "k".into(),
             "b3".into(),
@@ -2620,6 +2620,60 @@ mod check_ownership {
             st_clean.exists(),
             "control: a clean list and split still persist"
         );
+        Ok(())
+    }
+
+    /// The slice, `fk_` and v12 entrances of the shm-split persist gate skip a row set with
+    /// any degraded member, through either signal (a degraded dep list or a degraded
+    /// split), write nothing and answer false; a clean row set is written and answers true
+    /// (the control, so each absence could have been a presence).
+    #[test]
+    fn shm_split_slice_fk_and_project_entrances_skip_degraded_rows() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("degraded-entrances-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let degraded = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-2:call0");
+        let src = "import App\ndef x : Nat := 1\n";
+        let degraded_split = crate::splitter::split_lean_source(src, std::slice::from_ref(&degraded));
+        assert!(degraded_split.deps_degraded(), "control: the split records the degrade");
+        let clean_deps = vec!["abc123".to_string()];
+        let degraded_deps = vec![degraded.clone()];
+        let clean_split = crate::splitter::split_lean_source(src, &clean_deps);
+        assert!(!clean_split.deps_degraded());
+        // Each cell: (label, a row set with one degraded member, through which signal).
+        let cells: [(&str, &crate::splitter::SplitResult, &[String]); 2] = [
+            ("a degraded dep list", &clean_split, degraded_deps.as_slice()),
+            ("a degraded split", &degraded_split, clean_deps.as_slice()),
+        ];
+        for (i, (label, bad_split, bad_deps)) in cells.iter().enumerate() {
+            let v11 = dir.join(format!("v11_{i}.json"));
+            let rows = [("b3", &clean_split, clean_deps.as_slice()), ("b3", *bad_split, *bad_deps)];
+            assert!(!write_shm_split_slice(&v11, &rows), "a v11 slice with {label} answers false");
+            assert!(!v11.exists(), "a v11 slice with {label} writes nothing");
+            let fk_dir = dir.join(format!("fk_{i}"));
+            fs::create_dir_all(&fk_dir)?;
+            let fk = "f".repeat(64);
+            assert!(!write_shm_split_fk(&fk_dir, &fk, bad_split, bad_deps), "an fk_ row with {label} answers false");
+            assert_eq!(fs::read_dir(&fk_dir)?.count(), 0, "an fk_ row with {label} writes nothing");
+            let v12 = dir.join(format!("v12_{i}.json"));
+            let prows = [(&clean_split, clean_deps.as_slice()), (*bad_split, *bad_deps)];
+            assert!(!write_shm_project_split_slice(&v12, &prows), "a v12 slice with {label} answers false");
+            assert!(!v12.exists(), "a v12 slice with {label} writes nothing");
+        }
+        let v11 = dir.join("v11_clean.json");
+        assert!(write_shm_split_slice(&v11, &[("b3", &clean_split, clean_deps.as_slice())]), "control: a clean v11 slice answers true");
+        let read_v11: Vec<ShmCachedFileSplit> = serde_json::from_slice(&fs::read(&v11)?)?;
+        assert_eq!(read_v11.len(), 1, "control: a clean v11 slice is written whole");
+        let fk_dir = dir.join("fk_clean");
+        fs::create_dir_all(&fk_dir)?;
+        let fk = "e".repeat(64);
+        assert!(write_shm_split_fk(&fk_dir, &fk, &clean_split, &clean_deps), "control: a clean fk_ row answers true");
+        assert!(fk_dir.join(format!("fk_{}.json", &fk[..24])).exists(), "control: a clean fk_ row is written under its name");
+        let v12 = dir.join("v12_clean.json");
+        assert!(write_shm_project_split_slice(&v12, &[(&clean_split, clean_deps.as_slice())]), "control: a clean v12 slice answers true");
+        let read_v12: Vec<crate::splitter::SplitResult> = serde_json::from_slice(&fs::read(&v12)?)?;
+        assert_eq!(read_v12.len(), 1, "control: a clean v12 slice is written whole");
         Ok(())
     }
 

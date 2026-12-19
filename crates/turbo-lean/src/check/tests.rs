@@ -4,7 +4,8 @@ use crate::check::identity::{
 };
 use crate::check::single_decl::extract_decl_source_from_file;
 use crate::lake_build::{
-    compute_shard_key, compute_shard_key_with_args, resolve_lean_bin, resolve_remote_lean_path,
+    compact_split_for_shm_cache, compute_shard_key, compute_shard_key_with_args, resolve_lean_bin,
+    resolve_remote_lean_path,
 };
 use crate::pack;
 use crate::pack::tests::session_fixture_root;
