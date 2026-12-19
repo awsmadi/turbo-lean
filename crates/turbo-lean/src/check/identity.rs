@@ -538,12 +538,15 @@ fn untrusted_reader_lean_path(
 /// `lean --print-prefix` printed: the search path is the frozen scratch dir, the checked
 /// extras, the served value and the toolchain's `lib/lean`; the library path is the
 /// toolchain's `lib/lean` and `lib`. Every dir this function joins takes the rule its
-/// variable's builders share. The scratch and `lib/lean` dirs take the hard LEAN_PATH arm
-/// (`checked_lean_path_entry`): a `:`-carrying prefix fails with the dir named instead of
-/// splitting the search path into a relative piece that would resolve against the
-/// reader's cwd. The two library dirs take the best-effort arm (`checked_ld_dir_entry`),
-/// which drops a dir the loader would split (a `;` in it) with its warning. A non-UTF-8
-/// prefix is refused outright: a lossy read would name no dir at all.
+/// variable's builders share. The scratch dir takes the hard LEAN_PATH arm
+/// (`checked_lean_path_entry`), and the toolchain's dirs go through
+/// `checked_toolchain_search_entries`, the shape every site that appends a toolchain
+/// shares: `lib/lean` takes the same hard arm, so a `:`-carrying prefix fails with the dir
+/// named instead of splitting the search path into a relative piece that would resolve
+/// against the reader's cwd, and the two library dirs take the best-effort arm
+/// (`checked_ld_dir_entry`), which drops a dir the loader would split (a `;` in it) with
+/// its warning. A non-UTF-8 prefix is refused outright: a lossy read would name no dir at
+/// all.
 fn trusted_reader_search_paths(
     scratch: &Path,
     extras: &[CheckedExtraDir],
@@ -554,20 +557,20 @@ fn trusted_reader_search_paths(
         .context("`lean --print-prefix` printed a non-UTF-8 toolchain prefix")?
         .trim();
     let prefix = Path::new(prefix);
-    let tc_lib_lean = prefix.join("lib/lean");
+    let scratch_entry = crate::module_builder::checked_lean_path_entry(scratch)?;
+    let (tc_lean_path, tc_ld) = crate::module_builder::checked_toolchain_search_entries(
+        &prefix.join("lib/lean"),
+        &prefix.join("lib"),
+        "the identity reader",
+    )?;
     let lean_path = identity_reader_lean_path(
-        crate::module_builder::checked_lean_path_entry(scratch)?
+        scratch_entry
             .into_iter()
             .chain(extras.iter().map(|(_, s)| s.clone()))
             .chain(served_lean_path.map(str::to_owned))
-            .chain(crate::module_builder::checked_lean_path_entry(&tc_lib_lean)?),
+            .chain(tc_lean_path),
     );
-    let ld_library_path = [tc_lib_lean.clone(), prefix.join("lib")]
-        .iter()
-        .filter_map(|d| crate::module_builder::checked_ld_dir_entry(d, "the identity reader"))
-        .collect::<Vec<_>>()
-        .join(":");
-    Ok((lean_path, ld_library_path))
+    Ok((lean_path, tc_ld.join(":")))
 }
 
 /// Build the local zygote on the local miss path while preserving the caller's command start `t0`
