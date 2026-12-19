@@ -1414,7 +1414,9 @@ fn publish_deferred_after_alien_verdict(
 ///   whose rows are all client-attested while the directory's lookup reads plain keys
 ///   (`remote_unmirrored` names the count); a sharded modulo-sorry run with a verify the
 ///   strict check never finished (`uncertified_verified`); an `--emit-olean` deferral still
-///   unpublished after the engine match (a belt no arm reaches today); and one
+///   unpublished after the engine match (a belt no arm reaches today); a gate-expected
+///   store whose publish left no row (`receipts_outcome_after_publish`, another belt no
+///   arm reaches today); and one
 ///   release-only fallback for a sub-run that broke its contract (a directory sub-run
 ///   summary the fold could not read). Always reads false.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1538,6 +1540,25 @@ fn receipts_outcome(
     degraded: bool,
 ) -> (bool, ReceiptsPersistence) {
     receipts_outcome_by_class(owed && policy_stores, owed && !policy_stores, degraded)
+}
+
+/// [`receipts_outcome`] for an arm that reads its own publishes back. `left_unpublished`
+/// is set when a verify the gate expected to store left no row: no lease was granted for
+/// its key, or the lease-backed write wrote nothing. That turns a gate's `stored` into
+/// `partial`; every other state stands, since it already claims no store. Today no arm
+/// sets the flag: only a degrade-marked key goes without a lease and only a marked lease
+/// writes nothing, and both arms skip their publishes on a degrade. So this is a belt
+/// for a later cause of either.
+fn receipts_outcome_after_publish(
+    owed: bool,
+    policy_stores: bool,
+    degraded: bool,
+    left_unpublished: bool,
+) -> (bool, ReceiptsPersistence) {
+    match receipts_outcome(owed, policy_stores, degraded) {
+        (true, ReceiptsPersistence::Stored) if left_unpublished => (false, ReceiptsPersistence::Partial),
+        outcome => outcome,
+    }
 }
 
 /// [`note_receipts_persisted`] for an outcome one of the rules above computed: the reason

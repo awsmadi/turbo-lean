@@ -2048,6 +2048,10 @@ pub(super) fn check_single_file(
         // fail-closed binding over these same keys.
         let owed = !uncached_shards.is_empty();
         let degraded = wire_degraded;
+        // Set when a shard the gate below publishes leaves no row: no lease for its key, or
+        // a lease-backed write that wrote nothing. The summary reads it, so it reports the
+        // publishes that happened, not the ones the gate expected.
+        let mut left_unpublished = false;
         // A degraded split pre-skips the shard publishes (economy): its marked keys
         // would be refused at the store's lease and batch gates anyway.
         if owed && actual_hygiene_strictly_clean && !degraded {
@@ -2083,9 +2087,15 @@ pub(super) fn check_single_file(
                     let lease =
                         match store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")? {
                             SingleflightOutcome::Leader(lease) => lease,
-                            // A hit already holds the receipt; a degrade-marked key's
-                            // `VerifyOnly` persists nothing.
-                            SingleflightOutcome::CacheHit { .. } | SingleflightOutcome::VerifyOnly => continue,
+                            // A hit already holds the receipt.
+                            SingleflightOutcome::CacheHit { .. } => continue,
+                            // Only a degrade-marked key answers `VerifyOnly`, and a degraded
+                            // split never reaches this loop, so no shard here should; one
+                            // that does persists nothing and the summary says so.
+                            SingleflightOutcome::VerifyOnly => {
+                                left_unpublished = true;
+                                continue;
+                            }
                         };
                     let kth_opt = attested_kths
                         .get(&shard_key)
@@ -2100,14 +2110,17 @@ pub(super) fn check_single_file(
                         kth_opt,
                     )?;
                     let rel_path = format!("thm:{}", shard.decl_name());
-                    store.publish_action_with_blob(
-                        &lease,
-                        &receipt,
-                        "expr_shard",
-                        &rel_path,
-                        dur_ms,
-                        "trusted",
-                    )?;
+                    let wrote = store
+                        .publish_action_with_blob(
+                            &lease,
+                            &receipt,
+                            "expr_shard",
+                            &rel_path,
+                            dur_ms,
+                            "trusted",
+                        )?
+                        .is_some();
+                    left_unpublished |= !wrote;
                 }
             }
         }
@@ -2126,11 +2139,9 @@ pub(super) fn check_single_file(
         report_target(&mut out_json, false);
         insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut out_json);
-        let persisted = super::note_receipts_outcome(
+        let persisted = super::note_receipts_state(
             &mut out_json,
-            owed,
-            actual_hygiene_strictly_clean,
-            degraded,
+            super::receipts_outcome_after_publish(owed, actual_hygiene_strictly_clean, degraded, left_unpublished),
             super::split_degrade_reason(split),
             file,
         );

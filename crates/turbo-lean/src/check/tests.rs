@@ -267,6 +267,49 @@ fn receipts_outcome_by_class_lets_a_degrade_blame_only_the_storable_class() {
     }
 }
 
+/// The read-back rule both lease-publishing arms (the whole-file shard loop and the
+/// `--decl` CAS path) report by, all sixteen cells: a publish that left no row turns only
+/// the gate's `stored` into `partial`, and leaves every state that already claims no store
+/// as it was. This is coverage of the predicate alone. No current input reaches the
+/// flag end to end (only a degrade-marked key goes without a lease or writes nothing,
+/// and both arms skip their publishes on a degrade), so the cells are green by design and
+/// make no red-first claim; `receipts_outcome_after_publish`'s doc names the belt.
+#[test]
+fn receipts_outcome_after_publish_turns_only_an_unbacked_store_into_partial() {
+    for owed in [false, true] {
+        for policy_stores in [false, true] {
+            for degraded in [false, true] {
+                let gate = receipts_outcome(owed, policy_stores, degraded);
+                assert_eq!(
+                    receipts_outcome_after_publish(owed, policy_stores, degraded, false),
+                    gate,
+                    "every publish landed: the gate's state stands (owed={owed} policy_stores={policy_stores} degraded={degraded})"
+                );
+                let want = if gate == (true, ReceiptsPersistence::Stored) {
+                    (false, ReceiptsPersistence::Partial)
+                } else {
+                    gate
+                };
+                assert_eq!(
+                    receipts_outcome_after_publish(owed, policy_stores, degraded, true),
+                    want,
+                    "a publish left no row (owed={owed} policy_stores={policy_stores} degraded={degraded})"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        receipts_outcome_after_publish(true, true, false, true),
+        (false, ReceiptsPersistence::Partial),
+        "the one cell the flag moves, spelled out"
+    );
+    assert_eq!(
+        receipts_outcome_after_publish(true, true, true, true),
+        (false, ReceiptsPersistence::SkippedDegraded),
+        "a degrade still decides first, spelled out"
+    );
+}
+
 /// The reason rides the skip only: a supplied reason reaches the JSON, the unknown-tag
 /// belt fills in when the arm has none, and a policy gate over a degraded env names no
 /// reason.

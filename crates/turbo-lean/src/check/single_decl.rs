@@ -5006,9 +5006,8 @@ pub(super) fn check_single_decl(
         // receipt publish below needs the lease.
         leading @ (SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly) => {
             // `leading` is one of these two, and both answer for `shard_key`, the key
-            // acquired above, so the lease-backed calls below name that key.
+            // acquired above; the lease-backed calls below take their key from the lease.
             let lease_opt = if let SingleflightOutcome::Leader(lease) = leading { Some(lease) } else { None };
-            let lease_key = shard_key.as_str();
             let elab_started = Instant::now();
             let same_as_initial = active_file == resolved_file;
             let canon_file = if same_as_initial {
@@ -5965,25 +5964,32 @@ pub(super) fn check_single_decl(
             }
             insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
             kernel_prov.insert_json_fields(&mut out_json);
-            // The publishes below ride this key's lease, and a degrade-marked key's acquire
-            // answers VerifyOnly, so no lease exists for one; this summary reads the CAS
-            // path's fail-closed binding above (the split flag or that same marker), so it
-            // reports what the gates did.
-            super::note_receipts_outcome(
-                &mut out_json,
-                true,
-                true,
-                degraded,
-                super::split_degrade_reason(split),
-                file,
-            );
-            if inflight_tx_open {
-                store.commit_inflight_publish_for_lease(&lease_key)?;
+            // The publishes below ride this key's lease. A degrade-marked key's acquire
+            // answers VerifyOnly, so no lease exists for one, and `degraded` (the CAS
+            // path's fail-closed binding above: the split flag or that same marker) skips
+            // the publish. `wrote` records whether a lease-backed write landed, and the
+            // summary after it reads that, so it reports what happened.
+            let wrote = if inflight_tx_open {
+                match &lease_opt {
+                    Some(lease) => {
+                        store.commit_inflight_publish_for_lease(lease.action_key())?;
+                        true
+                    }
+                    // The staged batch opens only on an unmarked key, which leads, so a
+                    // batch with no lease to commit it is dropped as the reply-failure
+                    // path above drops one.
+                    None => {
+                        store.rollback_inflight_publish();
+                        store.remove_singleflight_done(&shard_key);
+                        false
+                    }
+                }
             } else if degraded {
                 // Verified fail-closed above, but a receipt keyed on this computation's
                 // degraded `prefix_env_hash` (the split flag, or the marker on its key)
                 // can never match a later read: skip the persist, keep the verdict. The
-                // skip reads the same binding as the summary above.
+                // skip reads the same binding as the summary below.
+                false
             } else if let Some(lease) = &lease_opt {
                 let receipt = make_attested_shard_receipt_bytes(
                     target_decl,
@@ -5993,16 +5999,26 @@ pub(super) fn check_single_decl(
                     db::now_unix(),
                     Some(&attested.kernel_type_hash),
                 )?;
-                store.publish_action_with_blob(
-                    lease,
-                    &receipt,
-                    "expr_shard",
-                    &format!("thm:{}", target_decl),
-                    dur_ms,
-                    "trusted",
-                )?;
-            }
+                store
+                    .publish_action_with_blob(
+                        lease,
+                        &receipt,
+                        "expr_shard",
+                        &format!("thm:{}", target_decl),
+                        dur_ms,
+                        "trusted",
+                    )?
+                    .is_some()
+            } else {
+                false
+            };
             drop(lease_opt);
+            super::note_receipts_state(
+                &mut out_json,
+                super::receipts_outcome_after_publish(true, true, degraded, !degraded && !wrote),
+                super::split_degrade_reason(split),
+                file,
+            );
 
             if db_warm_on_open
                 // Fission seeds persist under the same degraded-keyed hashes as the
