@@ -734,7 +734,7 @@ mod check_ownership {
     struct HealFixture {
         dir: PathBuf,
         store: TurboStore,
-        key: String,
+        key: LakeEnvKey,
         shm_env_path: PathBuf,
         seeded: HashMap<String, String>,
         lib: PathBuf,
@@ -819,9 +819,8 @@ mod check_ownership {
                  otherwise): {}",
                 seeded["LEAN_PATH"]
             );
-            let env_key = LakeEnvKey::for_dir(&absolute_project_dir(&dir)?);
-            let shm_env_path = lake_env_shm_path(&store, &env_key);
-            let key = env_key.as_str().to_owned();
+            let key = LakeEnvKey::for_dir(&absolute_project_dir(&dir)?);
+            let shm_env_path = lake_env_shm_path(&store, &key);
             let shm_cleanup = crate::pack::tests::RemoveFileOnDrop(shm_env_path.clone());
             Ok(Some(Self {
                 dir,
@@ -847,7 +846,18 @@ mod check_ownership {
         fn plant(&self, map: HashMap<String, String>) -> Result<()> {
             let _ = fs::remove_file(&self.shm_env_path);
             self.store
-                .put_lake_env(&self.key, &CacheFormLakeEnv::from_raw_for_tests(map))
+                .put_lake_env(self.key.as_str(), &CacheFormLakeEnv::from_raw_for_tests(map))
+        }
+
+        /// The checked read behind every "a valid row exists" assert: the resolvers' row
+        /// read (an unreadable row heals to a miss) and then the cache-form check every tier
+        /// serves by (`cache_form_lean_path` runs it). A row the next resolve would heal away
+        /// reads as `None` here, where the store's pure read would call it a hit. Absence
+        /// asserts keep the store's read (`get_lake_env(..).is_miss()`), which no heal can
+        /// satisfy.
+        fn read_checked(&self) -> Result<Option<CachedLakeEnvRow>> {
+            let row = read_lake_env_row(&self.store, &self.key, &absolute_project_dir(&self.dir)?)?;
+            Ok(row.filter(|r| r.cache_form_lean_path().is_some()))
         }
 
         /// Re-derive the cache key and staging path from the project as it now is: the key
@@ -886,10 +896,8 @@ mod check_ownership {
             served["LEAN_PATH"]
         );
         let row = fx
-            .store
-            .get_lake_env(&fx.key)?
-            .into_hit()
-            .expect("the resolve cached a row");
+            .read_checked()?
+            .expect("the resolve cached a row that passes the cache-form check");
         assert!(
             row.cache_form_map()["LEAN_PATH"]
                 .split(':')
@@ -993,7 +1001,7 @@ mod check_ownership {
         let msg = format!("{err:#}");
         assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
         assert!(
-            fx.store.get_lake_env(&fx.key)?.is_miss(),
+            fx.store.get_lake_env(fx.key.as_str())?.is_miss(),
             "the invalid cached row must be discarded by the failed resolve"
         );
         // With a caller LEAN_PATH: the same rejection on a bad HIT. The bad row is
@@ -1009,7 +1017,7 @@ mod check_ownership {
             "{err:#}"
         );
         assert!(
-            fx.store.get_lake_env(&fx.key)?.is_miss(),
+            fx.store.get_lake_env(fx.key.as_str())?.is_miss(),
             "the caller-set heal must also discard the invalid row"
         );
         Ok(())
@@ -1037,9 +1045,7 @@ mod check_ownership {
             healed["LEAN_PATH"]
         );
         let row = fx
-            .store
-            .get_lake_env(&fx.key)?
-            .into_hit()
+            .read_checked()?
             .expect("the heal must re-seed the cache from the fresh spawn");
         assert!(
             std::env::split_paths(&row.cache_form_map()["LEAN_PATH"]).all(|p| p.is_absolute()),
@@ -1175,9 +1181,7 @@ mod check_ownership {
             "a relative cached LD_LIBRARY_PATH entry must heal to a fresh spawn, not serve as a hit"
         );
         let row = fx
-            .store
-            .get_lake_env(&fx.key)?
-            .into_hit()
+            .read_checked()?
             .expect("the LD heal must re-seed the cache from the fresh spawn");
         assert!(
             std::env::split_paths(&row.cache_form_map()["LD_LIBRARY_PATH"])
@@ -1226,9 +1230,7 @@ mod check_ownership {
             "a cached row missing LEAN_PATH must heal to a fresh spawn, not serve as a hit"
         );
         let row = fx
-            .store
-            .get_lake_env(&fx.key)?
-            .into_hit()
+            .read_checked()?
             .expect("the keyless heal must re-seed the cache from the fresh spawn");
         for var in ["LEAN_PATH", "LEAN_SRC_PATH", "LD_LIBRARY_PATH"] {
             assert!(
@@ -1525,7 +1527,7 @@ mod check_ownership {
         let Some(fx) = HealFixture::with_extra_unsets("rawput", &["LEAN_STACK_SIZE_KB"])? else {
             return Ok(());
         };
-        let (store, key, dir) = (&fx.store, &fx.key, &fx.dir);
+        let (store, key, dir) = (&fx.store, fx.key.as_str(), &fx.dir);
         let canon = absolute_project_dir(dir)?;
         let caller_dir = dir.join("caller/ext");
         // No resolve has run yet, so neither store holds anything; the remove is a belt.
@@ -1542,10 +1544,9 @@ mod check_ownership {
             "fixture: the caller entry must be merged into the served env: {}",
             served["LEAN_PATH"]
         );
-        let row = store
-            .get_lake_env(key)?
-            .into_hit()
-            .expect("the fresh resolve must store the raw env");
+        let row = fx
+            .read_checked()?
+            .expect("the fresh resolve must store the raw env, in a form the next read serves");
         assert!(
             !std::env::split_paths(&row.cache_form_map()["LEAN_PATH"]).any(|p| p == caller_dir),
             "the stored env must not carry the caller entry: {}",
@@ -1604,9 +1605,8 @@ mod check_ownership {
             Some("999999"),
             "the healed serve carries this process's override, never the planted value"
         );
-        let reseeded = store
-            .get_lake_env(key)?
-            .into_hit()
+        let reseeded = fx
+            .read_checked()?
             .expect("the heal must re-seed the cache from the fresh spawn");
         assert!(
             !reseeded.cache_form_map().contains_key("LEAN_STACK_SIZE_KB"),
@@ -1633,13 +1633,14 @@ mod check_ownership {
         // row back.
         let _ = fs::remove_file(&fx.shm_env_path);
         assert!(
-            fx.store.get_lake_env(&fx.key)?.is_miss(),
+            fx.store.get_lake_env(fx.key.as_str())?.is_miss(),
             "fixture: the cache must start empty"
         );
         resolve_and_warm_after_build(&mut fx.store, &fx.dir);
         assert!(
-            fx.store.get_lake_env(&fx.key)?.into_hit().is_some(),
-            "a daemon-disabled build must still leave the env row for the store-backed readers"
+            fx.read_checked()?.is_some(),
+            "a daemon-disabled build must still leave the env row for the store-backed readers, \
+             in a form those readers serve"
         );
         Ok(())
     }
@@ -1796,8 +1797,10 @@ mod check_ownership {
 
     /// An explicit lean path carrying the NUL sentinel mints the remote-sentinel degrade (its
     /// own reason, never the caller's `LEAN_PATH`), in the search key and in the hash list a
-    /// split records its reason from. Control: a NUL-free relative non-dir entry still drops
-    /// without degrading.
+    /// split records its reason from. Both halves read the same inputs, with an empty project
+    /// dir (the healthy no-project state, pinned by the sibling below), so the sentinel is the
+    /// only cause either degrade can have. Control: a NUL-free relative non-dir entry still
+    /// drops without degrading.
     #[test]
     fn explicit_sentinel_lean_path_mints_the_remote_sentinel_degrade() {
         let _env_guard = crate::pack::tests::env_test_lock()
@@ -1821,7 +1824,7 @@ mod check_ownership {
         assert!(dirs.is_empty(), "a degraded resolve serves no dirs: {dirs:?}");
         let hashes = compute_imported_olean_interface_hashes(
             "import App\n",
-            Path::new("/nonexistent-sentinel-project"),
+            Path::new(""),
             Some(sentinel),
         );
         assert_eq!(
@@ -1863,6 +1866,19 @@ mod check_ownership {
         );
         assert_eq!(key, entry, "the key must be the caller entry alone");
         assert!(tc.is_none(), "an empty project dir resolves no toolchain");
+        // The hash list is what the split and shard keys fold, so the cacheable claim is
+        // read there too, against the refused dir as the must-flag control.
+        let hashes = compute_imported_olean_interface_hashes("import App\n", Path::new(""), Some(entry));
+        assert!(
+            !split_row_degraded(&hashes, false),
+            "the hash list of a run with no project must stay healthy: {hashes:?}"
+        );
+        let bad_hashes =
+            compute_imported_olean_interface_hashes("import App\n", &base.join("we:ird"), Some(entry));
+        assert!(
+            split_row_degraded(&bad_hashes, false),
+            "control: the hash list under a refused project dir must carry the degrade: {bad_hashes:?}"
+        );
         let (bad_dirs, bad_key, _) =
             resolve_olean_search_dirs_and_tc(&base.join("we:ird"), Some(entry));
         assert_eq!(
@@ -1879,10 +1895,19 @@ mod check_ownership {
     /// NUL sentinel (its cause printed once), never an error or a served path.
     #[test]
     fn remote_store_read_on_an_empty_dir_answers_the_named_sentinel() -> Result<()> {
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
         let fixture_root = crate::pack::tests::session_fixture_root();
         let dir = fixture_root.join(format!("empty-remote-{}", crate::pack::next_tmp_id()));
         fs::create_dir_all(&dir)?;
         let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        // The same preamble as the sibling resolver tests: the read below shares its
+        // function with the deleted-cwd test, so it holds the env lock and clears the two
+        // variables a sibling could leave set, and a cwd-sensitive change fails every run.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
         let store = TurboStore::open(Some(&dir.join("store")))?;
         let (hit, path) = remote_lean_path_from_store(&store, Path::new(""), true)?;
         assert!(!hit, "an empty project dir must not count as a cache hit");
@@ -3111,8 +3136,6 @@ mod check_ownership {
         fs::create_dir_all(&dir)?;
         let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
         fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
-        // Canonicalized BEFORE the key is computed: the resolves below canonicalize too, and
-        // a key cut from the un-canonicalized spelling would never be the one they read.
         let dir = dir.canonicalize()?;
         let _env_guard = crate::pack::tests::env_test_lock()
             .lock()
@@ -3120,7 +3143,9 @@ mod check_ownership {
         let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
         let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
         let store = TurboStore::open(Some(&dir.join("store")))?;
-        let key = TurboStore::compute_lake_env_key(&dir);
+        // Cut through the resolvers' own derivation (`LakeEnvKey::for_dir` over the minted
+        // dir), so the planted row is the one both resolves below read.
+        let key = LakeEnvKey::for_dir(&absolute_project_dir(&dir)?);
         let poisoned = HashMap::from([
             (
                 "PATH".into(),
@@ -3145,11 +3170,14 @@ mod check_ownership {
                 dir.join(".lake/build/lib").to_string_lossy().into_owned(),
             ),
         ]);
-        store.put_lake_env(&key, &CacheFormLakeEnv::from_raw_for_tests(poisoned))?;
+        store.put_lake_env(key.as_str(), &CacheFormLakeEnv::from_raw_for_tests(poisoned))?;
         let tools =
             crate::module_builder::ToolchainExecutables::resolve(&dir, &detect_toolchain(&dir))?;
         let (cached, hit) = resolve_lake_env(&store, &dir)?;
-        assert!(hit);
+        assert!(
+            hit,
+            "fixture: the planted row must serve as a hit, or the sanitize asserts below read a fresh spawn"
+        );
         let shared = resolve_lake_env_for_dir(&store, &absolute_project_dir(&dir)?)?;
         for env in [cached, shared] {
             assert_eq!(env["PATH"], tools.path());
@@ -3491,7 +3519,7 @@ mod check_ownership {
         // the key and staging path (`HealFixture::current_key`).
         let (key, shm_env_path) = fx.current_key();
         assert_ne!(
-            key, fx.key,
+            key, fx.key.as_str(),
             "fixture: the manifest write must move the cache key"
         );
         let _post_write_shm_cleanup = crate::pack::tests::RemoveFileOnDrop(shm_env_path.clone());
@@ -3565,7 +3593,7 @@ mod check_ownership {
         // the key this resolve really uses.
         let (key, shm_env_path) = fx.current_key();
         assert_ne!(
-            key, fx.key,
+            key, fx.key.as_str(),
             "fixture: the manifest write must move the cache key"
         );
         let _post_write_shm_cleanup = crate::pack::tests::RemoveFileOnDrop(shm_env_path.clone());
@@ -3660,11 +3688,18 @@ mod check_ownership {
             assert!(!cached, "fixture must miss both environment caches");
             // The shared resolve cuts the dir's own key, so drop the row and the staging
             // copy the first resolve wrote: the shared resolve then takes the fresh spawn
-            // too, and both answers below come from a spawn.
+            // too, and both answers below come from a spawn. The row must exist under the
+            // derived key and be gone after the delete; otherwise the shared resolve could
+            // hit the first resolve's row and every check below would still pass.
             let key = LakeEnvKey::for_dir(&canon);
-            if let Some(bytes) = store.lake_env_row_bytes_for_tests(key.as_str())? {
-                store.delete_lake_env(key.as_str(), &bytes)?;
-            }
+            let bytes = store
+                .lake_env_row_bytes_for_tests(key.as_str())?
+                .expect("the first resolve persisted its row under the derived key");
+            store.delete_lake_env(key.as_str(), &bytes)?;
+            assert!(
+                store.get_lake_env(key.as_str())?.is_miss(),
+                "the derived key's row must be gone before the shared resolve"
+            );
             let _ = fs::remove_file(lake_env_shm_path(&store, &key));
             let shared = resolve_lake_env_for_dir(&store, &canon)?;
             let prefix = fs::read_to_string(root.join("prefix"))?;
