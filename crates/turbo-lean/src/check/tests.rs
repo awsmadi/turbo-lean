@@ -6057,6 +6057,18 @@ fn directory_remote_declines_the_search_path_sentinel() {
     );
 }
 
+/// The one invalid-search-path test every remote decline reads, covered with no toolchain:
+/// the resolver's sentinel and any value carrying it read invalid, and a real search path
+/// (empty included, a project with no lib dir) does not.
+#[test]
+fn is_invalid_lean_path_reads_the_sentinel_and_any_value_carrying_it() {
+    let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+    assert!(crate::module_builder::is_invalid_lean_path(sentinel));
+    assert!(crate::module_builder::is_invalid_lean_path(&format!("/a/lib/lean:{sentinel}")));
+    assert!(!crate::module_builder::is_invalid_lean_path("/a/lib/lean:/b/lib/lean"));
+    assert!(!crate::module_builder::is_invalid_lean_path(""));
+}
+
 /// A search path that carries the sentinel inside a longer value (concatenated with real
 /// entries) still declines: the decision reads the one invalid-path test, not equality with
 /// the bare sentinel. Control: a resolved path with no NUL still sends.

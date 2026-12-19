@@ -680,8 +680,16 @@ mod sentinel_tests {
 
     /// A remote search path that resolves to the NUL sentinel never reaches the stateless
     /// remote init, so no request either stateless arm builds carries it. The plant is a
-    /// non-UTF-8 caller `LEAN_PATH` on a `prelude` fixture (import-free, so the freshness
-    /// gate passes under it); control: the clean fixture is prepared with a real path.
+    /// non-UTF-8 caller `LEAN_PATH` on a `prelude` fixture. Gate order in
+    /// `prepare_stateless_remote_file`: the lake-inputs tag and the import freshness gate
+    /// run before the search-path resolve, and the plant reaches the sentinel decline only
+    /// because both tolerate it (the fixture is import-free, so the freshness gate has
+    /// nothing to rebuild). Were either to start refusing the planted value, the `?` below
+    /// fails this test loudly rather than letting it pass without reaching the decline. The
+    /// decision itself is `is_invalid_lean_path`, which a toolchain-free test covers; this
+    /// one pins that the arm reads it. Control: the clean fixture reaches the init with a
+    /// search path that is not the sentinel. It may be empty, since the fixture builds no
+    /// lib dir.
     #[test]
     fn sentinel_remote_lean_path_never_reaches_the_stateless_init() -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
@@ -709,9 +717,10 @@ mod sentinel_tests {
         let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
         let init = prepare_stateless_remote_file(&file, &dir, None)?
             .expect("control: the clean fixture must reach the stateless remote init");
-        assert_ne!(
-            init.5, sentinel,
-            "control: a clean env must resolve a real remote search path"
+        assert!(
+            !crate::module_builder::is_invalid_lean_path(&init.5),
+            "control: a clean env's remote search path must not be the sentinel: {:?}",
+            init.5
         );
         std::env::set_var(
             "LEAN_PATH",
