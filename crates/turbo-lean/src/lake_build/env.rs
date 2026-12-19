@@ -151,13 +151,21 @@ fn ensure_project_dir_representable(p: &Path) -> Result<()> {
 /// A `lake_env_cache` key cut from a `ProjectDir` through the one derivation
 /// (`TurboStore::compute_lake_env_key`: the build epoch, the dir and its four config
 /// files). Buildable only from a `ProjectDir`, so a key and the raw spelling of another
-/// cwd's dir cannot name one row two ways. The store's own key parameters stay `&str`
-/// (`as_str`); the resolver side is where a key is cut, so that is where it is typed.
+/// cwd's dir cannot name one row two ways on the resolver side: its row read and its heal
+/// (`read_lake_env_row`, `heal_lake_env_row`) take a `LakeEnvKey` and a `ProjectDir`. The
+/// store's own key parameters stay `&str` (`as_str`), and so does the derivation it wraps,
+/// so a raw key is still spellable in the store layer; the guarantee is the resolvers'.
 pub(crate) struct LakeEnvKey(String);
 
 impl LakeEnvKey {
     pub(crate) fn for_dir(dir: &ProjectDir) -> Self {
         Self(TurboStore::compute_lake_env_key(dir.as_path()))
+    }
+    /// Test-only: a key under a hand-picked name, for planting rows the derivation would
+    /// never name.
+    #[cfg(test)]
+    pub(crate) fn from_raw_for_tests(raw: &str) -> Self {
+        Self(raw.to_string())
     }
     pub(crate) fn as_str(&self) -> &str {
         &self.0
@@ -991,10 +999,10 @@ impl LakeEnvRowRead {
 /// through it, so they share one error policy.
 pub(crate) fn read_lake_env_row(
     store: &TurboStore,
-    key: &str,
-    dir: &Path,
+    key: &LakeEnvKey,
+    dir: &ProjectDir,
 ) -> Result<Option<CachedLakeEnvRow>> {
-    Ok(match store.get_lake_env(key)? {
+    Ok(match store.get_lake_env(key.as_str())? {
         LakeEnvRowRead::Miss => None,
         LakeEnvRowRead::Hit(row) => Some(row),
         LakeEnvRowRead::Unreadable { raw, cause } => {
@@ -1015,14 +1023,14 @@ pub(crate) fn read_lake_env_row(
 /// caller serves the miss either way.
 fn heal_lake_env_row(
     store: &TurboStore,
-    key: &str,
-    dir: &Path,
+    key: &LakeEnvKey,
+    dir: &ProjectDir,
     adjective: &str,
     raw: Option<&[u8]>,
     cause: &str,
 ) {
     let drop_note = match raw {
-        Some(bytes) => match store.delete_lake_env(key, bytes) {
+        Some(bytes) => match store.delete_lake_env(key.as_str(), bytes) {
             Ok(()) => String::new(),
             Err(del) => {
                 format!("; the row could not be deleted and will be re-read: {del:#}")
@@ -1149,7 +1157,6 @@ fn resolve_env_tiers(
     caller_lp: Option<&str>,
 ) -> Result<(HashMap<String, String>, bool)> {
     let shm_env_path = lake_env_shm_path(store, key);
-    let key = key.as_str();
 
     if let Some(row) = read_lake_env_row(store, key, canon_dir)? {
         let CachedLakeEnvRow {
@@ -1188,7 +1195,7 @@ fn resolve_env_tiers(
                 });
                 match promoted {
                     Ok((mut venv, cache_copy)) => {
-                        let _ = store.put_lake_env(key, &cache_copy);
+                        let _ = store.put_lake_env(key.as_str(), &cache_copy);
                         venv.sanitize_toolchain(canon_dir)?;
                         return Ok((venv.into_served(caller_lp)?, false));
                     }
@@ -1220,7 +1227,7 @@ fn resolve_env_tiers(
         if let Ok(bytes) = serde_json::to_vec(cache_copy.as_map()) {
             let _ = crate::shm_cache::atomic_write_shm(&shm_env_path, &bytes);
         }
-        let _ = store.put_lake_env(key, &cache_copy);
+        let _ = store.put_lake_env(key.as_str(), &cache_copy);
     }
     let (mut venv, _cacheable) = spawned.into_validated();
     venv.sanitize_toolchain(canon_dir)?;
@@ -1579,7 +1586,7 @@ pub(crate) fn remote_lean_path_from_store(
     };
     let cached_lean_path = if db_warm_on_open {
         let project_key = LakeEnvKey::for_dir(&canon_dir);
-        read_lake_env_row(store, project_key.as_str(), &canon_dir)?
+        read_lake_env_row(store, &project_key, &canon_dir)?
             .as_ref()
             .and_then(|row| row.cache_form_lean_path().map(str::to_owned))
     } else {

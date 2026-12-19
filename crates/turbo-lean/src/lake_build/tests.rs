@@ -649,6 +649,10 @@ mod check_ownership {
         fs::create_dir_all(&dir)?;
         let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
         let store = TurboStore::open(Some(&dir.join("store")))?;
+        // The resolvers' read takes a minted dir and a typed key; the keys here are planted
+        // names the derivation would never cut.
+        let canon = absolute_project_dir(&dir)?;
+        let key = LakeEnvKey::from_raw_for_tests;
         store.put_lake_env_raw_for_tests("k", "{not json")?;
         // The store's read names the row unreadable, with the exact bytes it read, and
         // leaves it: the heal is the resolvers' to make.
@@ -664,7 +668,7 @@ mod check_ownership {
             "the store's read must not delete the row"
         );
         assert!(
-            read_lake_env_row(&store, "k", &dir)?.is_none(),
+            read_lake_env_row(&store, &key("k"), &canon)?.is_none(),
             "an unreadable row must read as a miss, not an error"
         );
         assert!(
@@ -676,7 +680,7 @@ mod check_ownership {
         // matches a BLOB), and answers a miss.
         store.put_lake_env_bytes_for_tests("kb", b"\xff\xfe-not-utf8")?;
         assert!(
-            read_lake_env_row(&store, "kb", &dir)?.is_none(),
+            read_lake_env_row(&store, &key("kb"), &canon)?.is_none(),
             "a non-UTF-8 BLOB row must read as a miss, not an error"
         );
         assert!(
@@ -690,7 +694,7 @@ mod check_ownership {
             "{\"LEAN_PATH\":\"/abs\",\"LEAN_SRC_PATH\":\"/src\",\"LD_LIBRARY_PATH\":\"/ld\"}",
         )?;
         assert_eq!(
-            read_lake_env_row(&store, "ctl", &dir)?
+            read_lake_env_row(&store, &key("ctl"), &canon)?
                 .and_then(|row| row.cache_form_lean_path().map(str::to_owned))
                 .as_deref(),
             Some("/abs"),
