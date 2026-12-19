@@ -163,11 +163,16 @@ pub(crate) fn single_olean_stat_bundle(
     ]
 }
 
+/// The `.olean` bundle's interface digest, its import list and its sample key. The import list
+/// is `None` when the binary header does not decode (a format version or layout the reader does
+/// not know, or a malformed header): that is "imports unknown", never "no imports", so a caller
+/// walking imports must not read it as a leaf. Only results whose imports decoded are memoized
+/// or stored in shm, so every cache hit carries a decoded list.
 pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
     olean_path: &Path,
     comp_paths: &[PathBuf; 5],
     cur_stats: [Option<crate::zygote::OleanFileStatSig>; 6],
-) -> Option<(String, Vec<String>, [u8; 32])> {
+) -> Option<(String, Option<Vec<String>>, [u8; 32])> {
     let window = crate::module_builder::current_memo_window();
     cur_stats[0]?;
     let sample_key = compute_olean_bundle_sample_key(olean_path, comp_paths, &cur_stats)?;
@@ -177,7 +182,7 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
         if let Ok(g) = memo.lock() {
             if let Some((w, cached_stats, cached_sample, dig, deps)) = g.get(olean_path) {
                 if *w == window && *cached_stats == cur_stats && *cached_sample == sample_key {
-                    return Some((dig.clone(), deps.clone(), sample_key));
+                    return Some((dig.clone(), Some(deps.clone()), sample_key));
                 }
             }
         }
@@ -202,7 +207,7 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
             }
             h.finalize().to_hex().to_string()
         };
-    let try_compose_from_per_file_cache = |use_shm_lookup: bool| -> Option<(String, Vec<String>, [u8; 32])> {
+    let try_compose_from_per_file_cache = |use_shm_lookup: bool| -> Option<(String, Option<Vec<String>>, [u8; 32])> {
         if !can_reuse {
             return None;
         }
@@ -227,43 +232,45 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
         }
         let olean_deps = e0
             .olean_imports
-            .map(|(imps, _)| imps.into_iter().map(|i| i.module).collect::<Vec<String>>())
-            .unwrap_or_default();
+            .map(|(imps, _)| imps.into_iter().map(|i| i.module).collect::<Vec<String>>());
         let dig = compose_olean_iface_v3_digest(&e0.blake3, &comp_hashes);
-        if allow_shm && cur_stats[0].is_some_and(|s| s.size > 65536) {
-            let now_ns = crate::zygote::wall_clock_ns();
-            if crate::module_builder::olean_stat_bundle6_trusted_to_store(&cur_stats, now_ns) {
-                let shm_file_name = shm_single_olean_cache_file_name(olean_path);
-                let shm_path = crate::shm_cache::staging_shm_dir()
-                    .join("olean_iface_v2")
-                    .join(&shm_file_name);
-                if fs::symlink_metadata(&shm_path).is_err() {
-                    let shm_entry = ShmSingleOleanDigestEntry {
-                        stats: cur_stats,
-                        sample_key,
-                        digest: dig.clone(),
-                        deps: olean_deps.clone(),
-                        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
-                    };
-                    if let Ok(shm_bytes) = serde_json::to_vec(&shm_entry) {
-                        let _ = crate::shm_cache::write_verified_private_shm_file(
-                            "olean_iface_v2",
-                            &shm_file_name,
-                            &shm_bytes,
-                        );
+        // An undecoded import header is never stored, so every cache hit carries decoded imports.
+        if let Some(deps) = &olean_deps {
+            if allow_shm && cur_stats[0].is_some_and(|s| s.size > 65536) {
+                let now_ns = crate::zygote::wall_clock_ns();
+                if crate::module_builder::olean_stat_bundle6_trusted_to_store(&cur_stats, now_ns) {
+                    let shm_file_name = shm_single_olean_cache_file_name(olean_path);
+                    let shm_path = crate::shm_cache::staging_shm_dir()
+                        .join("olean_iface_v2")
+                        .join(&shm_file_name);
+                    if fs::symlink_metadata(&shm_path).is_err() {
+                        let shm_entry = ShmSingleOleanDigestEntry {
+                            stats: cur_stats,
+                            sample_key,
+                            digest: dig.clone(),
+                            deps: deps.clone(),
+                            epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+                        };
+                        if let Ok(shm_bytes) = serde_json::to_vec(&shm_entry) {
+                            let _ = crate::shm_cache::write_verified_private_shm_file(
+                                "olean_iface_v2",
+                                &shm_file_name,
+                                &shm_bytes,
+                            );
+                        }
                     }
                 }
             }
-        }
-        if let Ok(mut g) = memo.lock() {
-            if crate::module_builder::current_memo_window() == window {
-                if g.len() >= 65536 {
-                    g.clear();
+            if let Ok(mut g) = memo.lock() {
+                if crate::module_builder::current_memo_window() == window {
+                    if g.len() >= 65536 {
+                        g.clear();
+                    }
+                    g.insert(
+                        olean_path.to_path_buf(),
+                        (window, cur_stats, sample_key, dig.clone(), deps.clone()),
+                    );
                 }
-                g.insert(
-                    olean_path.to_path_buf(),
-                    (window, cur_stats, sample_key, dig.clone(), olean_deps.clone()),
-                );
             }
         }
         Some((dig, olean_deps, sample_key))
@@ -303,7 +310,7 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
                                 );
                             }
                         }
-                        return Some((entry.digest, entry.deps, sample_key));
+                        return Some((entry.digest, Some(entry.deps), sample_key));
                     }
                 }
             }
@@ -324,8 +331,7 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
     let parsed_imps0 = crate::module_builder::parse_olean_binary_imports(&bytes);
     let olean_deps = parsed_imps0
         .as_ref()
-        .map(|(imps, _)| imps.iter().map(|i| i.module.clone()).collect::<Vec<String>>())
-        .unwrap_or_default();
+        .map(|(imps, _)| imps.iter().map(|i| i.module.clone()).collect::<Vec<String>>());
     let h0 = *blake3::hash(&bytes).as_bytes();
     let lh0 = crate::module_builder::lake_hash_bytes(&bytes);
     let magic0 = bytes.len() >= 32 && bytes.starts_with(b"olean");
@@ -400,7 +406,8 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
     let dig = h.finalize().to_hex().to_string();
     let post_stats = single_olean_stat_bundle(olean_path, comp_paths);
     let post_sample_opt = compute_olean_bundle_sample_key(olean_path, comp_paths, &post_stats);
-    if let Some(post_sample) = post_sample_opt {
+    // An undecoded import header is never stored, so every cache hit carries decoded imports.
+    if let (Some(post_sample), Some(deps)) = (post_sample_opt, &olean_deps) {
         if fd_stable
             && fd_stats == cur_stats
             && post_stats == cur_stats
@@ -422,7 +429,7 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
                             post_stats,
                             post_sample,
                             dig.clone(),
-                            olean_deps.clone(),
+                            deps.clone(),
                         ),
                     );
                 }
@@ -432,7 +439,7 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
                     stats: post_stats,
                     sample_key: post_sample,
                     digest: dig.clone(),
-                    deps: olean_deps.clone(),
+                    deps: deps.clone(),
                     epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
                 };
                 if let Ok(shm_bytes) = serde_json::to_vec(&shm_entry) {
@@ -717,8 +724,10 @@ pub(crate) fn key_carries_degrade(key: &str) -> bool {
     degrade_reason_in(key).is_some()
 }
 
-/// The reasons `invalid_search_dirs_key` can mint, as a closed type: a new degrade arm
-/// cannot exist without adding a variant, `as_str` cannot compile without the variant's
+/// The reasons a degrade marker can carry, as a closed type: those `invalid_search_dirs_key`
+/// mints, and the interface walk's own undecoded-imports entry
+/// (`undecoded_olean_imports_entry`). A new degrade arm cannot exist without adding a variant,
+/// `as_str` cannot compile without the variant's
 /// spelling (the match is exhaustive), and the reason parse's allowlist derives from
 /// `ALL`, so membership is compiler-enforced end to end. What the compiler cannot know is
 /// the store's bytes: every spelling is wire and store format (persisted keys and stderr
@@ -738,14 +747,20 @@ pub(crate) enum DegradeReason {
     /// warning named (the caller's value, the project's dirs, a store read), so this names
     /// the sentinel and points there, never at the caller's `LEAN_PATH`.
     RemoteSearchPathSentinel,
+    /// Not a search-key reason: the interface walk's own marker for a module whose `.olean`
+    /// import header did not decode and whose imports no source header supplied, so the walk
+    /// could not see past it. Its entry is `<marker>:<this tag>:<module>`, and the walk's belt
+    /// adds a per-call one.
+    UndecodedOleanImports,
 }
 
 impl DegradeReason {
-    pub(crate) const ALL: [DegradeReason; 4] = [
+    pub(crate) const ALL: [DegradeReason; 5] = [
         DegradeReason::InvalidCallerLeanPath,
         DegradeReason::InvalidProjectLibDirs,
         DegradeReason::InvalidCallerLeanPathEntry,
         DegradeReason::RemoteSearchPathSentinel,
+        DegradeReason::UndecodedOleanImports,
     ];
 
     /// The persisted spelling. Wire and store format: never edit a returned string.
@@ -755,6 +770,7 @@ impl DegradeReason {
             DegradeReason::InvalidProjectLibDirs => "invalid_project_lib_dirs",
             DegradeReason::InvalidCallerLeanPathEntry => "invalid_caller_lean_path_entry",
             DegradeReason::RemoteSearchPathSentinel => "remote_search_path_sentinel",
+            DegradeReason::UndecodedOleanImports => "undecoded_olean_imports",
         }
     }
 
@@ -778,12 +794,19 @@ impl std::fmt::Display for DegradeReason {
 /// parse names only these, so a marked string whose second segment is a digest (a
 /// derivation's re-prepended marker) reads as unknown, never as a cause.
 #[cfg(test)]
-pub(crate) const KNOWN_DEGRADE_REASONS: [&str; 4] = [
+pub(crate) const KNOWN_DEGRADE_REASONS: [&str; 5] = [
     DegradeReason::InvalidCallerLeanPath.as_str(),
     DegradeReason::InvalidProjectLibDirs.as_str(),
     DegradeReason::InvalidCallerLeanPathEntry.as_str(),
     DegradeReason::RemoteSearchPathSentinel.as_str(),
+    DegradeReason::UndecodedOleanImports.as_str(),
 ];
+
+/// The interface walk's entry for `module`, an `.olean` whose import header did not decode and
+/// whose imports no source header supplied: the hash list it lands in is import-blind past it.
+fn undecoded_olean_imports_entry(module: &str) -> String {
+    format!("{INVALID_SEARCH_DIRS_PREFIX}:{}:{module}", DegradeReason::UndecodedOleanImports)
+}
 
 /// The reason named for a marked string whose reason segment is none of the known tags
 /// (a digest segment, or a tag no current writer mints). Detection is the marker alone,
@@ -1254,6 +1277,11 @@ fn compute_module_imported_olean_interface_hashes(
         vis_state.insert(cur_mod.clone(), (eff_all, eff_meta));
 
         let mut self_entries = Vec::new();
+        // Whose header supplies this module's imports: the `.olean`'s when it decodes, the
+        // source's when it parses. An `.olean` neither covers leaves the walk import-blind.
+        let mut olean_imports_known = olean_bin_info.is_some();
+        let source_supplies_imports =
+            src_info.as_ref().is_some_and(|(_, _, hdr)| hdr.header_error.is_none());
         if !eff_all {
             let export_od = cand_opt.as_deref().and_then(|c| {
                 crate::module_builder::compute_dep_export_olean_digest_with_policy(c, true).ok()
@@ -1338,7 +1366,8 @@ fn compute_module_imported_olean_interface_hashes(
                     if hdr.header_error.is_some() {
                         self_entries.push(format!("{}:invalid_header", cur_mod));
                     }
-                    for sub_mod in olean_sub_mods {
+                    olean_imports_known |= olean_sub_mods.is_some();
+                    for sub_mod in olean_sub_mods.into_iter().flatten() {
                         if is_closure_mod_some_cached(&sub_mod) {
                             stack.push((sub_mod, false, eff_meta));
                         }
@@ -1346,7 +1375,8 @@ fn compute_module_imported_olean_interface_hashes(
                 }
                 (Some((od, olean_sub_mods, _)), None) => {
                     self_entries.push(format!("{}:{}", cur_mod, od));
-                    for sub_mod in olean_sub_mods {
+                    olean_imports_known |= olean_sub_mods.is_some();
+                    for sub_mod in olean_sub_mods.into_iter().flatten() {
                         if is_closure_mod_some_cached(&sub_mod) {
                             stack.push((sub_mod, false, eff_meta));
                         }
@@ -1386,6 +1416,9 @@ fn compute_module_imported_olean_interface_hashes(
                 }
             }
         }
+        if cand_opt.is_some() && !olean_imports_known && !source_supplies_imports {
+            self_entries.push(undecoded_olean_imports_entry(&cur_mod));
+        }
         entries_by_mod.insert(cur_mod, self_entries);
     }
 
@@ -1415,9 +1448,21 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
     // are the one exception below: they consult no search dir.
     let degraded_entry = key_carries_degrade(search_key)
         .then(|| format!("{search_key}:{}", degraded_call_nonce()));
+    // A walk that met a module it could not see past (`undecoded_olean_imports_entry`, memoized
+    // with that module's entries) is import-blind under a healthy key too, and takes the same
+    // per-call belt entry, so the list is unique to this call as well as marked.
     let finish = |mut entries: Vec<String>| -> Vec<String> {
-        if let Some(e) = &degraded_entry {
-            entries.push(e.clone());
+        let belt = degraded_entry.clone().or_else(|| {
+            split_row_degraded(&entries, false).then(|| {
+                format!(
+                    "{INVALID_SEARCH_DIRS_PREFIX}:{}:{}",
+                    DegradeReason::UndecodedOleanImports,
+                    degraded_call_nonce()
+                )
+            })
+        });
+        if let Some(e) = belt {
+            entries.push(e);
             entries.sort();
         }
         entries
@@ -1772,7 +1817,7 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let computed: Vec<Option<(String, Vec<String>, [u8; 32])>> = if batch.len() >= 2
+        let computed: Vec<Option<(String, Option<Vec<String>>, [u8; 32])>> = if batch.len() >= 2
             && workers > 1
         {
             par_map_indexed(batch.len(), 1, workers, |idx| {
@@ -1805,24 +1850,28 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
             let mut self_entries = Vec::new();
             let mut children = Vec::new();
             let mut sample_check = None;
+            // An `.olean` whose import header did not decode has unknown imports, not none.
+            let mut imports_undecoded = false;
             match (res_opt, src_digest_opt) {
                 (Some((od, olean_sub_mods, sample_key)), Some(sd)) => {
                     sample_check = Some((cand, comp_paths, cur_stats, sample_key));
                     self_entries.push(format!("{}:{}:src={}", cur_mod, od, sd));
-                    children.extend(
-                        olean_sub_mods
-                            .into_iter()
-                            .filter(|sub_mod| is_closure_mod_some_cached(sub_mod)),
-                    );
+                    match olean_sub_mods {
+                        Some(mods) => children.extend(
+                            mods.into_iter().filter(|sub_mod| is_closure_mod_some_cached(sub_mod)),
+                        ),
+                        None => imports_undecoded = true,
+                    }
                 }
                 (Some((od, olean_sub_mods, sample_key)), None) => {
                     sample_check = Some((cand, comp_paths, cur_stats, sample_key));
                     self_entries.push(format!("{}:{}", cur_mod, od));
-                    children.extend(
-                        olean_sub_mods
-                            .into_iter()
-                            .filter(|sub_mod| is_closure_mod_some_cached(sub_mod)),
-                    );
+                    match olean_sub_mods {
+                        Some(mods) => children.extend(
+                            mods.into_iter().filter(|sub_mod| is_closure_mod_some_cached(sub_mod)),
+                        ),
+                        None => imports_undecoded = true,
+                    }
                 }
                 (None, Some(sd)) if !search_dirs.is_empty() => {
                     self_entries.push(format!("{}:unbuilt:src={}", cur_mod, sd));
@@ -1835,12 +1884,19 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
                 }
                 _ => {}
             }
+            let mut source_supplied_imports = false;
             if let Some(ref sub_lean) = sub_lean_opt {
                 if let Some(sub_mods) = read_header_imports_from_file(sub_lean) {
                     children.extend(sub_mods);
+                    source_supplied_imports = true;
                 } else {
                     self_entries.push(format!("{}:invalid_header", cur_mod));
                 }
+            }
+            // Neither header supplied this module's imports, so the walk cannot see past it: the
+            // list is import-blind, and the marked entry (memoized with the module) degrades it.
+            if imports_undecoded && !source_supplied_imports {
+                self_entries.push(undecoded_olean_imports_entry(&cur_mod));
             }
             children.sort();
             children.dedup();

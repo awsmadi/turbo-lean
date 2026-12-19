@@ -16303,7 +16303,8 @@ mod tests {
     /// Decode the import list from `.olean` files produced by real Lean compilers and compare it
     /// with Lean's own `readModuleData`: the `lean` on `PATH`, plus any binaries listed in
     /// `TURBO_LEAN_TEST_EXTRA_LEAN` (`:`-separated), so the same check covers a v2 (Lean <= 4.36)
-    /// and a v4 (Lean 4.37+) header on a canary run.
+    /// and a v4 (Lean 4.37) header on a canary run. The reader decodes v4 for minor 37 only; a
+    /// later minor reads as undecoded, which callers treat as unknown imports.
     #[test]
     fn olean_binary_imports_decode_real_compiler_output() -> Result<()> {
         let mut leans: Vec<PathBuf> = vec![PathBuf::from("lean")];

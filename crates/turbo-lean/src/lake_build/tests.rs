@@ -2026,6 +2026,7 @@ mod check_ownership {
             "invalid_project_lib_dirs",
             "invalid_caller_lean_path_entry",
             "remote_search_path_sentinel",
+            "undecoded_olean_imports",
         ];
         assert_eq!(DegradeReason::ALL.map(DegradeReason::as_str), wire);
         assert_eq!(KNOWN_DEGRADE_REASONS, wire);
@@ -2036,6 +2037,78 @@ mod check_ownership {
         assert_eq!(DegradeReason::from_tag(UNKNOWN_DEGRADE_REASON), None);
         assert_eq!(DegradeReason::from_tag(""), None);
         assert_eq!(DegradeReason::from_tag("invalid_caller_lean_path "), None);
+    }
+
+    /// An `.olean` whose header names a format version the reader does not know has undecoded
+    /// imports, not none. With no source to supply them (a dependency's module) the interface
+    /// walk cannot see past it, so the hash list must carry a degraded member (persist sites skip
+    /// it) and differ on every call: read as a leaf, two states of what it imports would share
+    /// one list. Both walks (a plain and a `module` source) are covered. Control: the same
+    /// `.olean` beside a project source whose header supplies the imports keeps the list healthy.
+    #[test]
+    fn undecoded_olean_imports_degrade_the_interface_hashes() -> Result<()> {
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let base = fixture_root.join(format!("undecoded-olean-{}", crate::pack::next_tmp_id()));
+        let (lib, proj) = (base.join("lib"), base.join("proj"));
+        fs::create_dir_all(&lib)?;
+        fs::create_dir_all(&proj)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(base.clone());
+        // Magic, Lean version and githash all read; only the format version (9) is unknown.
+        let mut olean = vec![0u8; 4096];
+        olean[..5].copy_from_slice(b"olean");
+        olean[5] = 9;
+        olean[6] = 1;
+        olean[7..13].copy_from_slice(b"4.37.1");
+        olean[40..80].fill(b'a');
+        assert!(
+            crate::module_builder::parse_olean_binary_imports(&olean).is_none(),
+            "fixture: the reader does not decode format version 9"
+        );
+        fs::write(lib.join("Dep.olean"), &olean)?;
+        fs::write(lib.join("Src.olean"), &olean)?;
+        fs::write(proj.join("Src.lean"), "def s := 1\n")?;
+        let lib = lib.canonicalize()?;
+        let proj = proj.canonicalize()?;
+        let lean_path = lib.to_str().expect("fixture path is UTF-8").to_string();
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        for (walk, src) in [("plain", "import Dep\n"), ("module", "module\nimport Dep\n")] {
+            assert_eq!(
+                crate::module_builder::parse_header_info(src).is_module,
+                walk == "module",
+                "fixture: the {walk} source takes the {walk} walk"
+            );
+            let first = compute_imported_olean_interface_hashes(src, &proj, Some(&lean_path));
+            assert!(
+                first.iter().any(|h| h.starts_with("Dep:")),
+                "control: the {walk} walk reached and hashed `Dep`: {first:?}"
+            );
+            assert!(
+                split_row_degraded(&first, false),
+                "an undecoded `.olean` with no source must degrade the {walk} walk's list: {first:?}"
+            );
+            assert_eq!(
+                first.iter().find_map(|h| degrade_reason_in(h)),
+                Some("undecoded_olean_imports"),
+                "the {walk} walk names the cause: {first:?}"
+            );
+            let second = compute_imported_olean_interface_hashes(src, &proj, Some(&lean_path));
+            assert_ne!(first, second, "an import-blind {walk} list is unique to its call");
+        }
+        let healthy = compute_imported_olean_interface_hashes("import Src\n", &proj, Some(&lean_path));
+        assert!(
+            healthy.iter().any(|h| h.starts_with("Src:") && h.contains(":src=")),
+            "control: the walk reached `Src` and its source: {healthy:?}"
+        );
+        assert!(
+            !split_row_degraded(&healthy, false),
+            "control: a source header that supplies the imports keeps the list healthy: {healthy:?}"
+        );
+        Ok(())
     }
 
     /// The trusted stock-lake guard's fallback is typed: a config the static model read but
@@ -3611,9 +3684,24 @@ mod check_ownership {
 
         let src = "import Foo.Bar\n\ntheorem my_thm : 1 + 1 = 2 := by rfl\n";
         let lp_str = lib_dir.to_string_lossy().to_string();
+        // The dummy `.olean` bytes below do not decode and no source backs them, so every list
+        // also carries the import-blind marker and a per-call belt entry
+        // (`undecoded_olean_imports_degrade_the_interface_hashes`). The entries naming which
+        // `.olean` supplied each module are compared without those two.
+        let resolved = |h: &[String]| -> Vec<String> {
+            h.iter()
+                .filter(|e| !e.starts_with(crate::lake_build::INVALID_SEARCH_DIRS_PREFIX))
+                .cloned()
+                .collect()
+        };
 
         let dep_hashes_v1 = compute_imported_olean_interface_hashes(src, &tmp_dir, Some(&lp_str));
-        assert!(dep_hashes_v1.len() == 1 && dep_hashes_v1[0].starts_with("Foo.Bar:"));
+        assert!(
+            crate::lake_build::split_row_degraded(&dep_hashes_v1, false),
+            "an undecoded dummy `.olean` degrades the list: {dep_hashes_v1:?}"
+        );
+        let dep_hashes_v1_resolved = resolved(&dep_hashes_v1);
+        assert!(dep_hashes_v1_resolved.len() == 1 && dep_hashes_v1_resolved[0].starts_with("Foo.Bar:"));
 
         let split_v1 = split_lean_source(src, &dep_hashes_v1);
         assert_eq!(split_v1.shards.len(), 1);
@@ -3625,7 +3713,7 @@ mod check_ownership {
         fs::write(&olean_path, &olean_bytes).expect("modify dummy .olean in place");
 
         let dep_hashes_v2 = compute_imported_olean_interface_hashes(src, &tmp_dir, Some(&lp_str));
-        assert!(dep_hashes_v2.len() == 1 && dep_hashes_v1 != dep_hashes_v2);
+        assert!(resolved(&dep_hashes_v2).len() == 1 && dep_hashes_v1_resolved != resolved(&dep_hashes_v2));
 
         let split_v2 = split_lean_source(src, &dep_hashes_v2);
         let shard_v2 = &split_v2.shards[0];
@@ -3676,13 +3764,13 @@ mod check_ownership {
         let _set_lp = crate::pack::tests::ScopedEnvVar::set("LEAN_PATH", &mixed_lp);
         let caller_env_with_project =
             compute_imported_olean_interface_hashes(mixed_src, &tmp_dir, None);
-        assert_eq!(caller_env_with_project, explicit_lp_with_project);
+        assert_eq!(resolved(&caller_env_with_project), resolved(&explicit_lp_with_project));
         let remote_lp = resolve_remote_lean_path(&tmp_dir, None);
         assert!(remote_lp.starts_with(local_lean_lib.to_string_lossy().as_ref()));
         assert!(remote_lp.contains(user_tc_dir.to_string_lossy().as_ref()));
         assert_eq!(
-            compute_imported_olean_interface_hashes(mixed_src, &tmp_dir, Some(&remote_lp)),
-            explicit_lp_with_project
+            resolved(&compute_imported_olean_interface_hashes(mixed_src, &tmp_dir, Some(&remote_lp))),
+            resolved(&explicit_lp_with_project)
         );
         let mut lake_ev = HashMap::new();
         lake_ev.insert(

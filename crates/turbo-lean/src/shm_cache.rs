@@ -6923,7 +6923,7 @@ mod tests {
                         cur_stats,
                     )
                     .expect("compute_single_olean_digest_and_imports_with_stats");
-                assert_eq!(real_iface_deps, vec!["Init".to_string()]);
+                assert_eq!(real_iface_deps, Some(vec!["Init".to_string()]));
 
                 let sh_key = &blake3::hash(lean_src.to_string_lossy().as_bytes())
                     .to_hex()
