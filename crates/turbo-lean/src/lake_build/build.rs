@@ -1878,6 +1878,9 @@ impl OutputTxn {
 }
 
 /// Publishes `target`'s Lake link under `key` when its inputs did not change while Lake linked it.
+/// Answers whether the link was recorded in the worktree: a publish refused over a trusted
+/// row still records it (its worktree rows land), so only a degrade refusal, which the bare
+/// hex exe-link key never meets, reads `false` among the publisher's answers.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn publish_linked_executable(
     store: &mut TurboStore, canon_dir: &Path, project_name: &str, cfg: &crate::module_builder::ProjectConfig, toolchain: &str,
@@ -1891,9 +1894,10 @@ pub(super) fn publish_linked_executable(
     let (outputs, reg_blobs) = stage_lake_build_outputs(store, canon_dir, Some(cfg), None, Some(&paths), trusted_audit, None)?;
     let staged: std::collections::BTreeSet<PathBuf> = outputs.iter().map(|o| canon_dir.join(&o.rel_path)).collect();
     anyhow::ensure!(outputs.len() == paths.len() && paths.iter().all(|p| staged.contains(p)), "incomplete executable staging for `{}`", target.lake_spec);
-    Ok(store
-        .publish_ingested_worktree_action(None, key, toolchain, "exe_link", canon_dir, project_name, &reg_blobs, &outputs, 0, domain, pin_level, None)?
-        .is_some())
+    Ok(!matches!(
+        store.publish_ingested_worktree_action(None, key, toolchain, "exe_link", canon_dir, project_name, &reg_blobs, &outputs, 0, domain, pin_level, None)?,
+        crate::db::WorktreePublish::Degraded
+    ))
 }
 
 pub(super) fn linked_executable_paths(
@@ -2598,14 +2602,17 @@ fn run_build(
                 }
                 // The resolver persists the raw env itself; publishing the SERVED map here
                 // would cache the caller's merged LEAN_PATH under the project's own key.
-                // `None`: no action was published (a degrade-marked key, or an untrusted run
-                // refused over a trusted row), so the report says nothing was published, in
-                // the same empty spelling as the skip paths above.
-                let Some((manifest_hash, linked)) = store.publish_ingested_worktree_action(
+                // A refusal published no action, so the report says nothing was published, in
+                // the same empty spelling as the skip paths above. An untrusted run refused
+                // over a trusted row still recorded its worktree files, and the report counts
+                // them.
+                let (manifest_hash, linked) = match store.publish_ingested_worktree_action(
                     lease_opt.as_ref(), &action_key, &toolchain, "module_full", &canon_dir, &project_name,
                     &reg_blobs, &outputs, dur_ms, &effective_trust_domain, pin_level, None,
-                )? else {
-                    break 'stage (Vec::new(), String::new(), 0usize);
+                )? {
+                    crate::db::WorktreePublish::Published { manifest, linked } => (manifest, linked),
+                    crate::db::WorktreePublish::Degraded => break 'stage (Vec::new(), String::new(), 0usize),
+                    crate::db::WorktreePublish::TrustRefused { linked } => break 'stage (Vec::new(), String::new(), linked),
                 };
                 drop(_pub_guard);
                 (outputs, manifest_hash, linked)

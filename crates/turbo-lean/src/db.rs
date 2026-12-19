@@ -442,6 +442,39 @@ pub enum SingleflightOutcome {
     VerifyOnly,
 }
 
+/// What `publish_ingested_worktree_action` did, with its two refusals told apart so a
+/// caller reports the right cause and the worktree links that did happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreePublish {
+    /// The action row was published: its output manifest hash, and the worktree files
+    /// recorded for linking.
+    Published { manifest: String, linked: usize },
+    /// The degraded-persist gate refused a marked key: nothing persisted.
+    Degraded,
+    /// An untrusted publish refused over a trusted row: no action row, no attestation and
+    /// no `.done`, but the blob registrations and the worktree bookkeeping landed, and
+    /// `linked` worktree files were recorded.
+    TrustRefused { linked: usize },
+}
+
+impl WorktreePublish {
+    /// The published row's manifest hash and linked count, or `None` for either refusal.
+    pub fn published(self) -> Option<(String, usize)> {
+        match self {
+            Self::Published { manifest, linked } => Some((manifest, linked)),
+            Self::Degraded | Self::TrustRefused { .. } => None,
+        }
+    }
+
+    /// The worktree files this call recorded, whether or not the action row landed.
+    pub fn linked(&self) -> usize {
+        match self {
+            Self::Published { linked, .. } | Self::TrustRefused { linked } => *linked,
+            Self::Degraded => 0,
+        }
+    }
+}
+
 const WORKTREE_LEASES_DDL: &str = "
     CREATE TABLE IF NOT EXISTS worktree_leases (
         worktree_id TEXT PRIMARY KEY,
@@ -4279,14 +4312,13 @@ impl TurboStore {
     /// `worktrees` + `worktree_installations`, and optionally records a verification
     /// `attestation`. This never writes `lake_env_cache`: the resolvers' own
     /// validated-then-persisted copy is the only cache write, and `put_lake_env`'s
-    /// cache-form newtype is the write gate. Answers `Some((manifest_hash, linked))` IFF
-    /// this call published the action row, the same `Option` convention as the action
-    /// publishers: `None` when the degraded-persist gate refused it (nothing persisted),
-    /// and when an untrusted publish is refused over a trusted row. That refusal still
-    /// lands the blob registrations and the worktree bookkeeping (`worktrees`,
-    /// `worktree_file_blobs`, `worktree_installations`), which describe this worktree,
-    /// but no `action_outputs`, no attestation and no `.done`, which describe the action
-    /// row: `None` means "no action published", not "no rows written". In the other
+    /// cache-form newtype is the write gate. Answers `WorktreePublish::Published` IFF this
+    /// call published the action row; `Degraded` when the degraded-persist gate refused it
+    /// (nothing persisted); and `TrustRefused` when an untrusted publish is refused over a
+    /// trusted row. That refusal still lands the blob registrations and the worktree
+    /// bookkeeping (`worktrees`, `worktree_file_blobs`, `worktree_installations`), which
+    /// describe this worktree, but no `action_outputs`, no attestation and no `.done`,
+    /// which describe the action row, so it carries the linked count. In the other
     /// direction, a trusted publish drops the attestations of a row it replaces when they no
     /// longer describe it: the row was not trusted, or its output manifest differs
     /// (`drop_stale_attestations_before_publish`). A trusted republish of the same
@@ -4307,7 +4339,7 @@ impl TurboStore {
         trust_domain: &str,
         pin_level: i64,
         attestation: Option<(&str, &str, &[String], Option<&str>)>,
-    ) -> Result<Option<(String, usize)>> {
+    ) -> Result<WorktreePublish> {
         // A lease, when given, must lead this very key: the waiters sealed and the `.done`
         // written below both name `action_key`, so a lease for another key would seal and
         // complete the wrong singleflight. It must also match the toolchain and kind the
@@ -4333,7 +4365,7 @@ impl TurboStore {
         // own publication guard, and the torn-blob probes below re-check the disk
         // under this call's guard. A marked call's callers stage nothing, so its
         // check skips the content read of a trace that is not in the CAS and keeps
-        // the path shape: the healthy shape answers `None` below, not an error.
+        // the path shape: the healthy shape answers `Degraded` below, not an error.
         let marked = crate::lake_build::key_carries_degrade(action_key);
         // This call's own blobs, the only journal entries a refusal that answers
         // `None` may roll back: the journal is store-wide, and a caller may hold
@@ -4347,7 +4379,7 @@ impl TurboStore {
         // Degraded-persist gate, ahead of the publication guard: a marked key does not
         // take the guard in this call (the guard file itself already exists, since the
         // store's open takes the guard once), gets no blob registration, no
-        // action/worktree/attestation rows and no `.done`, and answers `None`. The module-full callers skip staging for a marked key (and the
+        // action/worktree/attestation rows and no `.done`, and answers `Degraded`. The module-full callers skip staging for a marked key (and the
         // exe-link key is a bare hex digest), so no caller should arrive with staged
         // bytes for one; one that does has its own entries rolled back, so nothing it
         // staged outlives the refusal, while another key's staging stays for that
@@ -4355,7 +4387,7 @@ impl TurboStore {
         // disk state that a refused call never created.
         if marked {
             self.rollback_cas_journal_for(&own_hashes, false);
-            return Ok(None);
+            return Ok(WorktreePublish::Degraded);
         }
         let _pub_guard = acquire_cas_publication_guard(&self.root).inspect_err(|_| self.rollback_cas_journal(false))?;
         for (hash, _, size, _) in reg_blobs {
@@ -4545,7 +4577,11 @@ impl TurboStore {
         if trust_domain == "trusted" && act_updated > 0 {
             self.write_singleflight_done(action_key, outputs)?;
         }
-        Ok((act_updated > 0).then_some((manifest_hash, linked)))
+        Ok(if act_updated > 0 {
+            WorktreePublish::Published { manifest: manifest_hash, linked }
+        } else {
+            WorktreePublish::TrustRefused { linked }
+        })
     }
 
     /// Materialize CAS blobs into a worktree using FICLONE reflink (if supported),
@@ -9483,10 +9519,11 @@ mod tests {
     }
 
     /// An untrusted worktree publish over a trusted row updates no action row, so the
-    /// worktree publisher answers `None` like the action publishers do: the answer is
-    /// "this call published the action", and the trusted row keeps its manifest.
+    /// worktree publisher answers `TrustRefused`, never `Degraded`: the cause is the trust
+    /// rule, and the trusted row keeps its manifest. The refusal still records this
+    /// worktree's files, and the answer carries how many.
     #[test]
-    fn worktree_publish_refused_over_a_trusted_row_answers_none() -> Result<()> {
+    fn worktree_publish_refused_over_a_trusted_row_answers_trust_refused() -> Result<()> {
         let (dir, mut store) = tmp_store("wt_conflict_refused")?;
         let root = dir.join("project");
         fs::create_dir_all(&root)?;
@@ -9507,9 +9544,19 @@ mod tests {
             )
         };
         let landed = publish(&mut store, &trusted_out, "trusted")?;
-        let (trusted_manifest, _) = landed.expect("control: the trusted worktree publish answers Some");
+        let (trusted_manifest, _) = landed.published().expect("control: the trusted worktree publish lands");
         let refused = publish(&mut store, &untrusted_out, "untrusted:pr")?;
-        assert_eq!(refused, None, "an untrusted worktree publish refused over a trusted row answers None");
+        assert_eq!(
+            refused,
+            WorktreePublish::TrustRefused { linked: 1 },
+            "an untrusted worktree publish refused over a trusted row answers TrustRefused, with its one recorded file"
+        );
+        let installed: i64 = store.conn.query_row(
+            "SELECT count(*) FROM worktree_installations WHERE rel_path = ?1 AND blob_hash = ?2",
+            params![untrusted_out.rel_path, untrusted_out.blob_hash],
+            |r| r.get(0),
+        )?;
+        assert_eq!(installed, 1, "the count matches the worktree row the refusal wrote");
         let row: (String, String) = store.conn.query_row(
             "SELECT output_manifest_hash, trust_domain FROM actions WHERE action_key = 'wt_conflict'",
             [],
@@ -9554,18 +9601,21 @@ mod tests {
             None, "wt_attested", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&trusted_out),
             1, "trusted", 0, None,
         )?;
-        assert!(landed.is_some(), "control: the trusted worktree publish answers Some");
+        assert!(landed.published().is_some(), "control: the trusted worktree publish lands");
         let refused = store.publish_ingested_worktree_action(
             None, "wt_attested", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&untrusted_out),
             1, "untrusted:ci", 0, gate,
         )?;
-        assert_eq!(refused, None, "the untrusted publish is refused over the trusted row");
+        assert!(
+            matches!(refused, WorktreePublish::TrustRefused { .. }),
+            "the untrusted publish is refused over the trusted row: {refused:?}"
+        );
         assert_eq!(attestations(&store, "wt_attested")?, 0, "a refused publish must record no attestation");
         let fresh = store.publish_ingested_worktree_action(
             None, "wt_attested_fresh", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&untrusted_out),
             1, "untrusted:ci", 0, gate,
         )?;
-        assert!(fresh.is_some(), "control: an untrusted publish of a fresh key answers Some");
+        assert!(fresh.published().is_some(), "control: an untrusted publish of a fresh key lands");
         assert_eq!(attestations(&store, "wt_attested_fresh")?, 1, "control: a published row records its attestation");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -9593,7 +9643,7 @@ mod tests {
             None, "wt_seeded", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&trusted_out),
             1, "trusted", 0, None,
         )?;
-        assert!(landed.is_some(), "control: the trusted worktree publish answers Some");
+        assert!(landed.published().is_some(), "control: the trusted worktree publish lands");
         store.record_attestation("wt_seeded", "trusted", "turbo-lean-ci-gate", "trusted-version", &["seeded".to_string()], None)?;
         let read = |st: &TurboStore| -> Result<(String, String, i64)> {
             Ok(st.conn.query_row(
@@ -9609,7 +9659,10 @@ mod tests {
             None, "wt_seeded", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&untrusted_out),
             1, "untrusted:ci", 0, Some(("turbo-lean-ci-gate", "untrusted-version", axioms.as_slice(), None)),
         )?;
-        assert_eq!(refused, None, "the untrusted publish is refused over the trusted row");
+        assert!(
+            matches!(refused, WorktreePublish::TrustRefused { .. }),
+            "the untrusted publish is refused over the trusted row: {refused:?}"
+        );
         assert_eq!(read(&store)?, seeded, "the trusted row's attestation must be left as it was");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -9642,13 +9695,13 @@ mod tests {
             None, "wt_flip", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&untrusted_out),
             1, "untrusted:ci", 0, Some(("turbo-lean-ci-gate", "test", axioms.as_slice(), None)),
         )?;
-        assert!(untrusted.is_some(), "precondition: the untrusted publish of a fresh key lands");
+        assert!(untrusted.published().is_some(), "precondition: the untrusted publish of a fresh key lands");
         assert_eq!(attestations(&store, "wt_flip")?, 1, "precondition: it lands with its attestation");
         let trusted = store.publish_ingested_worktree_action(
             None, "wt_flip", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&trusted_out),
             1, "trusted", 0, None,
         )?;
-        assert!(trusted.is_some(), "the trusted publish replaces the untrusted row");
+        assert!(trusted.published().is_some(), "the trusted publish replaces the untrusted row");
         let domain: String = store.conn.query_row("SELECT trust_domain FROM actions WHERE action_key = 'wt_flip'", [], |r| r.get(0))?;
         assert_eq!(domain, "trusted", "the row is now trusted");
         assert_eq!(attestations(&store, "wt_flip")?, 0, "the untrusted run's attestation must not survive onto the trusted row");
@@ -9657,7 +9710,7 @@ mod tests {
                 None, "wt_kept", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&trusted_out),
                 1, "trusted", 0, None,
             )?;
-            assert!(kept.is_some(), "control: the trusted publish lands ({round})");
+            assert!(kept.published().is_some(), "control: the trusted publish lands ({round})");
             if round == "first" {
                 store.record_attestation("wt_kept", "trusted", "turbo-lean-ci-gate", "trusted-version", &[], None)?;
             }
@@ -9713,13 +9766,16 @@ mod tests {
                 1, domain, 0, None,
             )
         };
-        assert!(publish_wt(&mut store, &out_a, "trusted")?.is_some(), "precondition: A lands");
+        assert!(publish_wt(&mut store, &out_a, "trusted")?.published().is_some(), "precondition: A lands");
         attest(&store, "wt_changed")?;
-        assert!(publish_wt(&mut store, &out_a, "trusted")?.is_some());
+        assert!(publish_wt(&mut store, &out_a, "trusted")?.published().is_some());
         assert_eq!(attestations(&store, "wt_changed")?, 1, "control: a same-outputs republish keeps the claim");
-        assert_eq!(publish_wt(&mut store, &out_untrusted, "untrusted:ci")?, None, "precondition: refused over the trusted row");
+        assert!(
+            matches!(publish_wt(&mut store, &out_untrusted, "untrusted:ci")?, WorktreePublish::TrustRefused { .. }),
+            "precondition: refused over the trusted row"
+        );
         assert_eq!(attestations(&store, "wt_changed")?, 1, "control: a refused untrusted publish drops nothing");
-        assert!(publish_wt(&mut store, &out_b, "trusted")?.is_some(), "B replaces A");
+        assert!(publish_wt(&mut store, &out_b, "trusted")?.published().is_some(), "B replaces A");
         assert_eq!(attestations(&store, "wt_changed")?, 0, "worktree publisher: the claim about A must not survive onto B");
 
         // `publish_action`.
@@ -9808,7 +9864,7 @@ mod tests {
                 1, domain, 0, None,
             )
         };
-        assert!(publish(&mut store, "guarded_trusted", &trusted_out, "trusted")?.is_some(), "precondition: the trusted row lands");
+        assert!(publish(&mut store, "guarded_trusted", &trusted_out, "trusted")?.published().is_some(), "precondition: the trusted row lands");
         let refused = store
             .record_attestation("guarded_trusted", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)
             .expect_err("an untrusted run's claim about a trusted row");
@@ -9821,7 +9877,7 @@ mod tests {
             .is_err());
         assert_eq!(version(&store, "guarded_trusted")?.as_deref(), Some("trusted"), "the refusal leaves the trusted claim as it was");
 
-        assert!(publish(&mut store, "guarded_untrusted", &untrusted_out, "untrusted:ci")?.is_some(), "precondition: the untrusted row lands");
+        assert!(publish(&mut store, "guarded_untrusted", &untrusted_out, "untrusted:ci")?.published().is_some(), "precondition: the untrusted row lands");
         store.record_attestation("guarded_untrusted", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)?;
         assert_eq!(version(&store, "guarded_untrusted")?.as_deref(), Some("untrusted"), "control: an untrusted run attests its own row");
         store.record_attestation("guarded_no_row", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)?;
@@ -9865,7 +9921,7 @@ mod tests {
             Some(&lease), "wt_lease_a", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
             1, "trusted", 0, None,
         )?;
-        assert!(landed.is_some(), "control: the lease's own key publishes");
+        assert!(landed.published().is_some(), "control: the lease's own key publishes");
         drop(lease);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -9916,7 +9972,7 @@ mod tests {
             Some(&lease), "wt_lease_k", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
             1, "trusted", 0, None,
         )?;
-        assert!(landed.is_some(), "control: the granted toolchain and kind publish");
+        assert!(landed.published().is_some(), "control: the granted toolchain and kind publish");
         drop(lease);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -9949,8 +10005,9 @@ mod tests {
         assert_eq!(helper(&[]), blake3::hash(b"").to_hex().to_string(), "no outputs is the empty digest");
     }
 
-    /// A marked worktree publish answers before the publication guard: it answers `None`
-    /// and leaves the cleared guard file absent, though its one output was never stored.
+    /// A marked worktree publish answers before the publication guard: it answers
+    /// `Degraded` and leaves the cleared guard file absent, though its one output was never
+    /// stored.
     /// The clean control with the same absent output takes the guard (the file comes back)
     /// and dies at the blob probe.
     #[test]
@@ -9970,7 +10027,7 @@ mod tests {
             )
         };
         let refused = publish(&mut store, &degrade_marked_key("wt_guard"))?;
-        assert_eq!(refused, None, "a marked worktree publish answers None");
+        assert_eq!(refused, WorktreePublish::Degraded, "a marked worktree publish answers Degraded");
         assert!(!guard_lock.exists(), "a marked worktree publish must take no publication guard");
         let err = publish(&mut store, "wt_guard_clean")
             .expect_err("control: a clean worktree publish must reach the blob probe");
@@ -9985,10 +10042,10 @@ mod tests {
 
     /// A marked worktree publish whose outputs are the healthy orphan shape (an `ir/` C
     /// hash beside a trace, nothing staged, since marked callers stage nothing) answers
-    /// `None`: the trace check reads no CAS bytes that were never stored. The clean control
-    /// with the same outputs still reads the trace, and fails on its absence.
+    /// `Degraded`: the trace check reads no CAS bytes that were never stored. The clean
+    /// control with the same outputs still reads the trace, and fails on its absence.
     #[test]
-    fn marked_worktree_publish_of_an_unstaged_orphan_hash_answers_none() -> Result<()> {
+    fn marked_worktree_publish_of_an_unstaged_orphan_hash_answers_degraded() -> Result<()> {
         let (dir, mut store) = tmp_store("wt_marked_orphan")?;
         let unstaged = |rel: &str, bytes: &[u8]| BlobEntry {
             blob_hash: blake3::hash(bytes).to_hex().to_string(),
@@ -10008,8 +10065,8 @@ mod tests {
         };
         let marked = publish(&mut store, &degrade_marked_key("wt_orphan"));
         assert!(
-            matches!(marked, Ok(None)),
-            "a marked publish of the healthy unstaged shape answers None: {marked:?}"
+            matches!(marked, Ok(WorktreePublish::Degraded)),
+            "a marked publish of the healthy unstaged shape answers Degraded: {marked:?}"
         );
         let err = publish(&mut store, "wt_orphan_clean")
             .expect_err("control: a clean publish reads the trace bytes");
@@ -15056,7 +15113,7 @@ mod sealpolicy {
     }
 
     /// A marked worktree publish that is handed staged bytes anyway (no caller does this
-    /// today) answers `None` and rolls the journal back like any refused publish: the
+    /// today) answers `Degraded` and rolls its own journal entries back: the
     /// staged blob is gone from the CAS and no row lands.
     #[test]
     fn marked_worktree_refusal_rolls_back_cas_journal() -> Result<()> {
@@ -15070,7 +15127,7 @@ mod sealpolicy {
         assert!(rows.len() == 1 && !s.cas_rollback_journal.borrow().is_empty() && s.blob_path(&e.blob_hash).exists());
         let marked = format!("{}:test_reason:refusal", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
         let answer = s.publish_ingested_worktree_action(None, &marked, "test", "module_full", &project, "fixture", &rows, std::slice::from_ref(&e), 0, "trusted", 1, None)?;
-        assert_eq!(answer, None, "a marked worktree publish answers None");
+        assert_eq!(answer, WorktreePublish::Degraded, "a marked worktree publish answers Degraded");
         assert!(s.cas_rollback_journal.borrow().is_empty(), "the refusal rolls the journal back now, not when the store drops");
         assert!(!s.blob_path(&e.blob_hash).exists() && s.root.join("staging").read_dir()?.next().is_none(), "the staged blob must not outlive the refusal");
         assert_eq!(s.conn.query_row("SELECT (SELECT count(*) FROM blobs) + (SELECT count(*) FROM actions)", [], |r| r.get::<_, i64>(0))?, 0);
@@ -15092,11 +15149,11 @@ mod sealpolicy {
         assert!(rows.len() == 1 && !s.cas_rollback_journal.borrow().is_empty() && s.blob_path(&a.blob_hash).exists(), "precondition: A is staged and uncommitted");
         let marked = format!("{}:test_reason:other", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
         let answer = s.publish_ingested_worktree_action(None, &marked, "test", "module_full", &project, "fixture", &[], &[], 0, "trusted", 1, None)?;
-        assert_eq!(answer, None, "the marked publish answers None");
+        assert_eq!(answer, WorktreePublish::Degraded, "the marked publish answers Degraded");
         assert!(s.blob_path(&a.blob_hash).exists(), "A's staged blob survives the marked refusal");
         assert!(!s.cas_rollback_journal.borrow().is_empty(), "A's journal entry stays for A's publish");
         let published = s.publish_ingested_worktree_action(None, "clean_a", "test", "module_full", &project, "fixture", &rows, std::slice::from_ref(&a), 0, "trusted", 1, None)?;
-        assert!(published.is_some(), "A publishes after the marked refusal");
+        assert!(published.published().is_some(), "A publishes after the marked refusal");
         Ok(())
     }
 

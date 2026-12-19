@@ -3078,8 +3078,9 @@ mod check_ownership {
             None,
         )?;
         assert_eq!(
-            wt_published, None,
-            "a marked worktree publish answers None: nothing persisted"
+            wt_published,
+            crate::db::WorktreePublish::Degraded,
+            "a marked worktree publish answers Degraded: nothing persisted"
         );
         // Read the `.done` file itself: an acquire of a marked key answers `VerifyOnly`
         // before it ever looks for one, so it cannot witness this.
