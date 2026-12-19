@@ -4148,7 +4148,9 @@ impl TurboStore {
     /// lands the blob registrations and the worktree bookkeeping (`worktrees`,
     /// `worktree_file_blobs`, `worktree_installations`), which describe this worktree,
     /// but no `action_outputs`, no attestation and no `.done`, which describe the action
-    /// row: `None` means "no action published", not "no rows written".
+    /// row: `None` means "no action published", not "no rows written". In the other
+    /// direction, a trusted publish that replaces a row which was not trusted drops that
+    /// row's attestations, so only claims made about the trusted outputs remain.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_ingested_worktree_action(
         &mut self,
@@ -4292,6 +4294,21 @@ impl TurboStore {
                         anyhow::ensure!(count == 1, "Native CI reference disappeared");
                     }
                 }
+            }
+
+            // A trusted publish that replaces a row which was not trusted drops that row's
+            // attestations: they are an earlier run's claims about outputs this publish
+            // replaces, and the native-peer borrow check reads them on the now-trusted row.
+            // It runs before the upsert because afterwards the prior domain is gone
+            // (SQLite's RETURNING yields only the new values). The transaction began
+            // IMMEDIATE, so no writer can change the row between this and the upsert, and
+            // the upsert always admits a trusted publish, so the replacement is certain.
+            if trust_domain == "trusted" {
+                tx.execute(
+                    "DELETE FROM attestations WHERE action_key = ?1
+                       AND EXISTS (SELECT 1 FROM actions WHERE action_key = ?1 AND trust_domain != 'trusted')",
+                    params![action_key],
+                )?;
             }
 
             act_updated = tx.execute(
@@ -9374,6 +9391,102 @@ mod tests {
         )?;
         assert!(fresh.is_some(), "control: an untrusted publish of a fresh key answers Some");
         assert_eq!(attestations(&store, "wt_attested_fresh")?, 1, "control: a published row records its attestation");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A publish refused over a trusted row leaves that row's own attestation exactly as it
+    /// was: the refused run's claim neither attaches nor overwrites. The seeded version and
+    /// axioms differ from the refused run's, so an overwrite would show.
+    #[test]
+    fn refused_worktree_publish_keeps_the_trusted_rows_attestation() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_refused_keeps_attestation")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trusted_out = entry(b"trusted-seeded-olean", "trusted")?;
+        let untrusted_out = entry(b"untrusted-seeded-olean", "untrusted:ci")?;
+        let landed = store.publish_ingested_worktree_action(
+            None, "wt_seeded", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&trusted_out),
+            1, "trusted", 0, None,
+        )?;
+        assert!(landed.is_some(), "control: the trusted worktree publish answers Some");
+        store.record_attestation("wt_seeded", "turbo-lean-ci-gate", "trusted-version", &["seeded".to_string()], None)?;
+        let read = |st: &TurboStore| -> Result<(String, String, i64)> {
+            Ok(st.conn.query_row(
+                "SELECT checker_version, axioms_json, verified_at FROM attestations
+                  WHERE action_key = 'wt_seeded' AND checker_name = 'turbo-lean-ci-gate'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        };
+        let seeded = read(&store)?;
+        let axioms: Vec<String> = Vec::new();
+        let refused = store.publish_ingested_worktree_action(
+            None, "wt_seeded", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&untrusted_out),
+            1, "untrusted:ci", 0, Some(("turbo-lean-ci-gate", "untrusted-version", axioms.as_slice(), None)),
+        )?;
+        assert_eq!(refused, None, "the untrusted publish is refused over the trusted row");
+        assert_eq!(read(&store)?, seeded, "the trusted row's attestation must be left as it was");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A trusted publish that replaces an untrusted row drops the untrusted run's
+    /// attestation: a CI-gate claim made about the untrusted outputs must not survive onto
+    /// the now-trusted row, where the native-peer borrow check reads it. The control, a
+    /// trusted republish over a trusted row, keeps that row's attestation.
+    #[test]
+    fn trusted_publish_over_an_untrusted_row_drops_its_attestation() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_trust_flip_attestation")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let untrusted_out = entry(b"untrusted-flip-olean", "untrusted:ci")?;
+        let trusted_out = entry(b"trusted-flip-olean", "trusted")?;
+        let attestations = |st: &TurboStore, key: &str| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = ?1", [key], |r| r.get(0))?)
+        };
+        let axioms: Vec<String> = Vec::new();
+        let untrusted = store.publish_ingested_worktree_action(
+            None, "wt_flip", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&untrusted_out),
+            1, "untrusted:ci", 0, Some(("turbo-lean-ci-gate", "test", axioms.as_slice(), None)),
+        )?;
+        assert!(untrusted.is_some(), "precondition: the untrusted publish of a fresh key lands");
+        assert_eq!(attestations(&store, "wt_flip")?, 1, "precondition: it lands with its attestation");
+        let trusted = store.publish_ingested_worktree_action(
+            None, "wt_flip", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&trusted_out),
+            1, "trusted", 0, None,
+        )?;
+        assert!(trusted.is_some(), "the trusted publish replaces the untrusted row");
+        let domain: String = store.conn.query_row("SELECT trust_domain FROM actions WHERE action_key = 'wt_flip'", [], |r| r.get(0))?;
+        assert_eq!(domain, "trusted", "the row is now trusted");
+        assert_eq!(attestations(&store, "wt_flip")?, 0, "the untrusted run's attestation must not survive onto the trusted row");
+        for round in ["first", "republish"] {
+            let kept = store.publish_ingested_worktree_action(
+                None, "wt_kept", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&trusted_out),
+                1, "trusted", 0, None,
+            )?;
+            assert!(kept.is_some(), "control: the trusted publish lands ({round})");
+            if round == "first" {
+                store.record_attestation("wt_kept", "turbo-lean-ci-gate", "trusted-version", &[], None)?;
+            }
+        }
+        assert_eq!(attestations(&store, "wt_kept")?, 1, "control: a trusted republish keeps the trusted row's attestation");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
