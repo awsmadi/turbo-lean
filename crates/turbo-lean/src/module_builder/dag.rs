@@ -103,7 +103,7 @@ pub struct LeanLibConfig {
     pub custom_target_needs: Vec<String>,
     /// Why turbo-lean cannot build this dependency target like Lake (see `PackageConfig`).
     #[serde(default)]
-    pub unsupported: Option<String>,
+    pub unsupported: Option<(RefusalClass, String)>,
     /// Native C-compilation setting (`buildType`, `moreLeancArgs`, `weakLeancArgs`) turbo-lean does not mirror.
     #[serde(default)]
     pub native_unsupported: Option<String>,
@@ -144,7 +144,7 @@ pub struct InputTargetConfig {
     /// `PackageConfig::unsupported` by `finalize_package_config` and fails closed (`Err`) in
     /// `module_lake_input_digest`, `workspace_lake_inputs_digest`, and `try_project_lake_inputs_tag`.
     #[serde(default)]
-    pub unsupported: Option<String>,
+    pub unsupported: Option<(RefusalClass, String)>,
 }
 
 impl InputTargetConfig {
@@ -187,7 +187,7 @@ pub struct LeanExeConfig {
     #[serde(default)]
     pub custom_target_needs: Vec<String>,
     #[serde(default)]
-    pub unsupported: Option<String>,
+    pub unsupported: Option<(RefusalClass, String)>,
     #[serde(default)]
     pub native_unsupported: Option<String>,
     #[serde(default)]
@@ -263,9 +263,10 @@ pub struct PackageConfig {
     pub(crate) output_dirs_known: bool,
     /// Why turbo-lean cannot build this dependency's modules like Lake (a compile-affecting
     /// setting it does not mirror). A root package fails to parse instead; a dependency can
-    /// still be used through Lake's own fresh build outputs.
+    /// still be used through Lake's own fresh build outputs. The class the record site stated
+    /// rides beside the reason, and every consumer that refuses from it mints by that class.
     #[serde(default)]
-    pub unsupported: Option<String>,
+    pub unsupported: Option<(RefusalClass, String)>,
     #[serde(default)]
     pub native_unsupported: Option<String>,
     #[serde(default)]
@@ -3271,10 +3272,14 @@ pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
 /// `cache` use `".."`) is recorded on that target instead: `finalize_package_config` still fails
 /// closed when it is a default target, and so does building any module it resolves. Dependencies
 /// (and non-root resolves of a root directory) keep failing closed at once.
-pub(super) fn target_src_dir(r: Result<PathBuf>, slot: &mut Option<String>, is_root_pkg: bool, loc: &dyn Fn() -> String) -> Result<Option<PathBuf>> {
+pub(super) fn target_src_dir(r: Result<PathBuf>, slot: &mut Option<(RefusalClass, String)>, is_root_pkg: bool, loc: &dyn Fn() -> String) -> Result<Option<PathBuf>> {
     match r {
         Err(e) if is_root_pkg => {
-            slot.get_or_insert(format!("{} in {}", format!("{e:#}").trim_end_matches(": fail-closed static Lake config gate"), loc()));
+            // The one direct slot write outside `unsupported_lake_field`: every reason funneled
+            // here is a `srcDir` the path reader refused (an expression it does not evaluate, a
+            // string it does not decode, or a path the containment rule keeps inside the
+            // package), which real lake reads, so it is recorded as can't-model.
+            slot.get_or_insert((RefusalClass::CantModel, format!("{} in {}", format!("{e:#}").trim_end_matches(": fail-closed static Lake config gate"), loc())));
             Ok(None)
         }
         r => r.map(Some),
@@ -3381,9 +3386,14 @@ pub(super) fn classify_lake_field(scope: LakeScope, key: &str, val: &str) -> Lak
 /// model read fine and refuses to vouch for (a TOML `needs` naming a target, whose input
 /// nothing hashes), and stays unmarked. A separate class is needed because the TOML
 /// `needs` sites force `is_root_pkg` to fail closed for every package.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RefusalClass {
+/// A dependency records the class beside its reason (the `unsupported` slots), so a consumer
+/// that mints an error from the record later routes it by the class its record site stated.
+/// The serialized names are spelled out so they never follow a rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RefusalClass {
+    #[serde(rename = "cant_model")]
     CantModel,
+    #[serde(rename = "soundness")]
     Soundness,
 }
 
@@ -3392,7 +3402,7 @@ impl RefusalClass {
     /// [`UnmodeledLakeConfig`] marker, the error itself, with `msg` as its Display, so
     /// `downcast_ref` finds the type and `{}` and `{:#}` both read only the specific text;
     /// `Soundness` is a plain error with the same text.
-    pub(super) fn mint(self, msg: String) -> anyhow::Error {
+    pub(crate) fn mint(self, msg: String) -> anyhow::Error {
         match self {
             RefusalClass::CantModel => anyhow::Error::new(UnmodeledLakeConfig(msg)),
             RefusalClass::Soundness => anyhow::anyhow!(msg),
@@ -3424,11 +3434,11 @@ impl GuardRefusal {
 /// records `why` in `slot`, so only building one of its modules fails closed.
 /// The shared funnel for fields and constructs the parser does not read; a caller may force
 /// `is_root_pkg`, and `class` decides the marker on the refusal.
-pub(super) fn unsupported_lake_field(slot: &mut Option<String>, is_root_pkg: bool, class: RefusalClass, why: String) -> Result<()> {
+pub(super) fn unsupported_lake_field(slot: &mut Option<(RefusalClass, String)>, is_root_pkg: bool, class: RefusalClass, why: String) -> Result<()> {
     if is_root_pkg && !c_abi::verify_static_lake_config(true, true, false, false) {
         return Err(class.mint(format!("{}: fail-closed static Lake config gate", why)));
     }
-    slot.get_or_insert(why);
+    slot.get_or_insert((class, why));
     Ok(())
 }
 /// Whether a dependency package declares `name` as one of its own build targets: a custom
@@ -3473,7 +3483,7 @@ pub(super) fn toml_needs_names_a_target(val: &str) -> bool {
 /// `unsupported_lake_field`.
 pub(super) fn check_lake_field(
     output_ownership_known: &mut bool,
-    slot: &mut Option<String>,
+    slot: &mut Option<(RefusalClass, String)>,
     is_root_pkg: bool,
     scope: LakeScope,
     key: &str,
@@ -6270,13 +6280,13 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     return Err(RefusalClass::CantModel.mint(format!("Unsupported multi-line string in field `{}` in {} at line {}: fail-closed static Lake config gate", key, lean_path.display(), line_no)));
                 }
                 let location = || format!("{} at line {}", lean_path.display(), line_no);
-                let check_other = |own: &mut bool, u: &mut Option<String>, nu: &mut Option<String>, lu: &mut Option<String>, sc: LakeScope, k: &str, v: &str| -> Result<()> {
+                let check_other = |own: &mut bool, u: &mut Option<(RefusalClass, String)>, nu: &mut Option<String>, lu: &mut Option<String>, sc: LakeScope, k: &str, v: &str| -> Result<()> {
                     let (cw, lw) = classify_native_unsupported_field(sc, k, v, &location);
                     if let Some(w) = cw { nu.get_or_insert(w); }
                     if let Some(w) = lw { lu.get_or_insert(w); }
                     check_lake_field(own, u, is_root_pkg, sc, k, v, &location)
                 };
-                let resolve_needs = |kind_lbl: &str, t_name: &str, u: &mut Option<String>, inputs: &[InputTargetConfig], custom_tgts: &[String], decl_tgts: &[String], v: &str| -> Result<(Vec<String>, Vec<String>)> {
+                let resolve_needs = |kind_lbl: &str, t_name: &str, u: &mut Option<(RefusalClass, String)>, inputs: &[InputTargetConfig], custom_tgts: &[String], decl_tgts: &[String], v: &str| -> Result<(Vec<String>, Vec<String>)> {
                     let needs = parse_lean_bare_name_array_expr(v, key)?;
                     let (mut in_needs, mut cust_needs) = (Vec::with_capacity(needs.len()), Vec::new());
                     for n in needs {
@@ -6344,7 +6354,11 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                                         // CantModel on purpose, unlike the TOML arm: a
                                         // lakefile.lean can DECLARE custom facets, so an
                                         // unlisted name may reference one the static
-                                        // model cannot represent at all.
+                                        // model cannot represent at all, declared in this
+                                        // file (every declaration route is itself a
+                                        // refusal) or in a dependency's lakefile Lake
+                                        // elaborates into the same workspace, so "not
+                                        // declared here" never proves a built-in.
                                         unsupported_lake_field(&mut lib.unsupported, is_root_pkg, RefusalClass::CantModel, format!("Unsupported defaultFacet `{f}` on library `{}` in {}", lib.name, lean_path.display()))?;
                                     }
                                 }
@@ -8139,9 +8153,12 @@ pub(super) fn finalize_package_config(
     if is_root_pkg {
         let selected = |name: &str, is_def: bool| is_def || pkg.default_targets.is_empty() || pkg.default_targets.iter().any(|t| t == name);
         let libs = pkg.libs.iter().map(|l| (l.unsupported.as_ref(), selected(&l.name, l.is_default_target)));
-        if let Some(why) = libs.chain(pkg.exes.iter().map(|e| (e.unsupported.as_ref(), selected(&e.name, e.is_default_target)))).find_map(|(w, sel)| w.filter(|_| sel)) {
+        if let Some((class, why)) = libs.chain(pkg.exes.iter().map(|e| (e.unsupported.as_ref(), selected(&e.name, e.is_default_target)))).find_map(|(w, sel)| w.filter(|_| sel)) {
             let _ = c_abi::verify_static_lake_config(true, true, false, false);
-            anyhow::bail!("{why} (a default target): fail-closed static Lake config gate");
+            // By the recorded class, as every consumer of a slot: this refusal surfaces while
+            // the root resolves, so a can't-model record (a `srcDir` the path reader refused)
+            // reaches the trusted stock-lake guard's fallback.
+            return Err(class.mint(format!("{why} (a default target): fail-closed static Lake config gate")));
         }
     }
     // `needs` may only name the package's declarative file inputs; anything else (other
@@ -8190,10 +8207,11 @@ pub(super) fn finalize_package_config(
     // decides which bytes elaboration sees, and `workspace_lake_inputs_digest` folds the package's
     // inputs into keys that modules of *other* packages use too. The root package already failed
     // closed at parse time; this is the dependency half of the same gate, routed through the slot
-    // `build_module_dag` already checks before it publishes a Lake trace for any module.
-    if let Some(why) = pkg.inputs.iter().find_map(|i| i.unsupported.clone()) {
+    // `build_module_dag` already checks before it publishes a Lake trace for any module. The
+    // input's recorded class moves with its reason.
+    if let Some(record) = pkg.inputs.iter().find_map(|i| i.unsupported.clone()) {
         (pkg.output_ownership_known, pkg.output_dirs_known) = (false, false);
-        pkg.unsupported.get_or_insert(why);
+        pkg.unsupported.get_or_insert(record);
     }
     let pkg_root = pkg.pkg_root.clone();
     for input in &mut pkg.inputs {
@@ -8342,8 +8360,9 @@ pub(crate) fn resolve_package_lean_lib_dir(pkg_root: &Path, config_file: Option<
 /// fallback. The marker is opt-in, minted with its refusal message only through
 /// `RefusalClass::mint` at the can't-model sites (`unsupported_lake_field` under
 /// `RefusalClass::CantModel`, which `reject_pkg_decl` and every unknown-field path funnel
-/// through, the lexical guard's wrap, and the block parser's `;` and multi-line string
-/// refusals), so every unclassified error stays fatal by default: I/O and permission failures,
+/// through, the lexical guard's wrap, the block parser's `;` and multi-line string refusals,
+/// and the consumers that refuse from a recorded slot by its class), so every unclassified
+/// error stays fatal by default: I/O and permission failures,
 /// soundness refusals, and any bail nobody classified. The cost is that a can't-model bail
 /// outside those sites fails a trusted project loudly until it is tagged.
 /// It displays as exactly its message: the type is the classification (`downcast_ref` at
@@ -9513,7 +9532,7 @@ pub(crate) struct DiscoveredModuleSpec {
     pub(crate) custom_target_needs: Vec<String>,
     pub(crate) pkg_config_digest: String,
     /// Set when turbo-lean cannot build the module like Lake (`PackageConfig::unsupported`).
-    pub(super) unsupported: Option<String>,
+    pub(super) unsupported: Option<(RefusalClass, String)>,
     pub(super) native_unsupported: Option<String>,
     pub(super) link_unsupported: Option<String>,
 }
@@ -13420,8 +13439,9 @@ fn build_module_dag_inner_unchecked(
                 );
             }
             // Every DAG node is compiled or restored and published with a Lake trace, which must
-            // not happen for a module Lake would build differently.
-            if let Some(why) = &spec.unsupported {
+            // not happen for a module Lake would build differently. The refusal is minted by the
+            // class its record site stated.
+            if let Some((class, why)) = &spec.unsupported {
                 let _ = c_abi::verify_static_lake_config(true, true, false, false);
                 let reuse_hint = if is_untrusted || spec.is_root_pkg {
                     String::new()
@@ -13434,13 +13454,13 @@ fn build_module_dag_inner_unchecked(
                         ))
                         .unwrap_or_default()
                 };
-                anyhow::bail!(
-                "Cannot build module `{}` of package `{}` like Lake ({}): fail-closed static Lake config gate{}",
-                spec.module_name,
-                spec.pkg_name,
-                why,
-                reuse_hint
-            );
+                return Err(class.mint(format!(
+                    "Cannot build module `{}` of package `{}` like Lake ({}): fail-closed static Lake config gate{}",
+                    spec.module_name,
+                    spec.pkg_name,
+                    why,
+                    reuse_hint
+                )));
             }
             let is_git_pinned_mod = !spec.is_root_pkg && is_git_pinned_manifest_package(cfg, &spec);
             let (src_blake3, public_export_digest, private_body_digest, header) =
@@ -14611,13 +14631,13 @@ pub(crate) fn module_lake_input_digest(cfg: &ProjectConfig, node: &ModuleNode) -
         return Ok(String::new());
     };
     for i in &pkg.inputs {
-        if let Some(ref why) = i.unsupported {
-            anyhow::bail!(
+        if let Some((class, why)) = &i.unsupported {
+            return Err(class.mint(format!(
                 "Unsupported Lake input `{}` in package `{}`: {}: fail-closed static Lake config gate",
                 i.name,
                 pkg.name,
                 why
-            );
+            )));
         }
     }
     let needed: BTreeSet<&str> = pkg
@@ -14681,13 +14701,13 @@ pub(crate) fn workspace_lake_inputs_digest(cfg: &ProjectConfig) -> Result<String
         .filter(|p| !p.inputs.is_empty())
     {
         for i in &p.inputs {
-            if let Some(ref why) = i.unsupported {
-                anyhow::bail!(
+            if let Some((class, why)) = &i.unsupported {
+                return Err(class.mint(format!(
                     "Unsupported Lake input `{}/{}`: {}: fail-closed static Lake config gate",
                     p.name,
                     i.name,
                     why
-                );
+                )));
             }
             out.push_str(&format!("{}/{}:{}\n", p.name, i.name, i.blake3));
         }
@@ -16241,19 +16261,129 @@ mod tests {
             fs::write(&toml, format!("name = \"foo\"\n{services}bogus = 1\n{lib}"))?;
             assert!(parse_lakefile_toml(&dir, &toml, true).is_err());
             let dep = parse_lakefile_toml(&dir, &toml, false)?;
-            let why = dep.unsupported.unwrap_or_default();
+            let why = dep.unsupported.map(|(_, w)| w).unwrap_or_default();
             assert!(why.contains("cache_service field `bogus`"), "{why}");
 
             let dl = "downloadCacheService = \"mirror\"\n";
             fs::write(&toml, format!("name = \"foo\"\n{dl}{services}{lib}"))?;
             assert!(parse_lakefile_toml(&dir, &toml, true).is_err());
             let dep = parse_lakefile_toml(&dir, &toml, false)?;
-            let why = dep.unsupported.unwrap_or_default();
+            let why = dep.unsupported.map(|(_, w)| w).unwrap_or_default();
             assert!(why.contains("downloadCacheService"), "{why}");
             Ok(())
         })();
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    /// A dependency's refusal slot records the class its record site stated beside the reason:
+    /// a known field at a refused value is a soundness refusal, an unknown field a can't-model
+    /// one, and an unread input's record moves onto the package with its class.
+    #[test]
+    fn dep_slot_carries_refusal_class() -> Result<()> {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-dep-slot-class-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        fs::create_dir_all(&dir.0)?;
+        let tf = dir.0.join("lakefile.toml");
+        fs::write(&tf, "name = \"dep\"\nprecompileImports = true\n")?;
+        let pkg = parse_lakefile_toml(&dir.0, &tf, false)?;
+        assert!(matches!(&pkg.unsupported, Some((RefusalClass::Soundness, w)) if w.contains("precompileImports")), "{:?}", pkg.unsupported);
+        fs::write(&tf, "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\nzzz_unknown = 1\n")?;
+        let pkg = parse_lakefile_toml(&dir.0, &tf, false)?;
+        assert!(matches!(&pkg.libs[0].unsupported, Some((RefusalClass::CantModel, w)) if w.contains("zzz_unknown")), "{:?}", pkg.libs[0].unsupported);
+        let lf = dir.0.join("lakefile.lean");
+        fs::create_dir_all(dir.0.join("Data"))?;
+        fs::write(&lf, "import Lake\nopen Lake DSL\npackage dep\ninput_dir depSources where\n  path := \"Data\"\n  followSymlinks := true\n")?;
+        let pkg = parse_lakefile_lean(&dir.0, &lf, false)?;
+        assert!(matches!(&pkg.inputs[0].unsupported, Some((RefusalClass::CantModel, _))), "{:?}", pkg.inputs[0].unsupported);
+        assert_eq!(pkg.unsupported, pkg.inputs[0].unsupported, "the input's record moves onto the package with its class");
+        Ok(())
+    }
+
+    /// A root importing dependency `dep`, whose `lakefile.toml` holds `dep_body` after its name,
+    /// resolved (resolution records a dependency's refusals instead of failing).
+    fn refused_dep_fixture(tag: &str, dep_body: &str) -> Result<(TempDirGuard, ProjectConfig)> {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-{tag}-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        let dep = dir.0.join(".lake/packages/dep");
+        fs::create_dir_all(&dep)?;
+        fs::write(dep.join("lakefile.toml"), format!("name = \"dep\"\n{dep_body}"))?;
+        fs::write(dep.join("Dep.lean"), "def d := 1\n")?;
+        fs::write(dir.0.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.0.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(dir.0.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "dep", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/dep", "configFile": "lakefile.toml"}]}"#)?;
+        fs::write(dir.0.join("App.lean"), "import Dep\n")?;
+        let cfg = resolve_project_config(&dir.0).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        Ok((dir, cfg))
+    }
+
+    /// Building a module of a dependency whose record is can't-model mints the refusal with the
+    /// marker and the unchanged message.
+    #[test]
+    fn dep_cant_model_mint_carries_marker() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, cfg) = refused_dep_fixture("dep-mint-cant-model", "[[lean_lib]]\nname = \"Dep\"\nzzz_unknown = 1\n")?;
+        let err = build_module_dag_inner(&cfg, &[], false, false, false).err().context("building a module of the refused dependency must refuse")?;
+        let text = format!("{err:#}");
+        assert!(text.contains("Cannot build module `Dep` of package `dep` like Lake (") && text.contains("zzz_unknown"), "the build-time refusal: {text}");
+        assert!(err.downcast_ref::<UnmodeledLakeConfig>().is_some(), "a can't-model record mints the marker: {text}");
+        Ok(())
+    }
+
+    /// The same refusal from a soundness record stays unmarked: the dependency path launders no
+    /// soundness refusal into the fallback.
+    #[test]
+    fn dep_soundness_mint_stays_unmarked() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, cfg) = refused_dep_fixture("dep-mint-soundness", "precompileImports = true\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        let err = build_module_dag_inner(&cfg, &[], false, false, false).err().context("building a module of the refused dependency must refuse")?;
+        let text = format!("{err:#}");
+        assert!(text.contains("Cannot build module `Dep` of package `dep` like Lake (") && text.contains("precompileImports"), "the build-time refusal: {text}");
+        assert!(err.downcast_ref::<UnmodeledLakeConfig>().is_none(), "a soundness record stays unmarked: {text}");
+        Ok(())
+    }
+
+    /// A dependency input the parser could not read refuses the workspace inputs digest with its
+    /// recorded can't-model class.
+    #[test]
+    fn input_cant_model_mint_carries_marker() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-input-mint-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        let dep = dir.0.join(".lake/packages/dep_pkg");
+        fs::create_dir_all(dep.join("Data"))?;
+        fs::create_dir_all(dep.join("DepPkg"))?;
+        fs::create_dir_all(dir.0.join("App"))?;
+        fs::write(dir.0.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.0.join("lakefile.toml"), "name = \"app_pkg\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n")?;
+        fs::write(dir.0.join("lake-manifest.json"), r#"{"version":"1.2.0","packagesDir":".lake/packages","packages":[{"type":"path","name":"dep_pkg","dir":".lake/packages/dep_pkg","configFile":"lakefile.lean","inherited":false}],"name":"app_pkg","lakeDir":".lake","fixedToolchain":false}"#)?;
+        fs::write(dir.0.join("App/A.lean"), "def a : Nat := 1\n")?;
+        fs::write(dep.join("DepPkg/Base.lean"), "def d : Nat := 1\n")?;
+        fs::write(dep.join("Data/d.sol"), "contract D {}")?;
+        fs::write(dep.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage dep_pkg\ninput_dir depSources where\n  path := \"Data\"\n  followSymlinks := true\nlean_lib DepPkg where\n  globs := #[.submodules `DepPkg]\n  needs := #[depSources]\n")?;
+        let cfg = resolve_project_config(&dir.0).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        let err = workspace_lake_inputs_digest(&cfg).err().context("an unread dependency input must refuse the digest")?;
+        let text = format!("{err:#}");
+        assert!(text.contains("Unsupported Lake input `dep_pkg/depSources`") && text.contains("followSymlinks"), "the digest refusal: {text}");
+        assert!(err.downcast_ref::<UnmodeledLakeConfig>().is_some(), "a can't-model input record mints the marker: {text}");
+        Ok(())
+    }
+
+    /// A root default target whose `srcDir` the path reader refused fails the parse with its
+    /// recorded can't-model class, so the trusted stock-lake guard's fallback takes it; the same
+    /// target left unselected still parses.
+    #[test]
+    fn root_default_target_refused_src_dir_carries_marker() -> Result<()> {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-root-dt-srcdir-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        fs::create_dir_all(&dir.0)?;
+        let tf = dir.0.join("lakefile.toml");
+        let body = |defaults: &str| format!("name = \"app\"\n{defaults}[[lean_lib]]\nname = \"Lib\"\n[[lean_lib]]\nname = \"Sib\"\nsrcDir = \"..\"\n");
+        fs::write(&tf, body("defaultTargets = [\"Lib\"]\n"))?;
+        let pkg = parse_lakefile_toml(&dir.0, &tf, true)?;
+        assert!(pkg.libs.iter().any(|l| l.name == "Sib" && l.unsupported.is_some()), "control: an unselected refused target is recorded");
+        fs::write(&tf, body("defaultTargets = [\"Lib\", \"Sib\"]\n"))?;
+        let err = parse_lakefile_toml(&dir.0, &tf, true).err().context("a selected refused target must fail")?;
+        let text = format!("{err:#}");
+        assert!(text.contains("free of `..`") && text.contains("(a default target): fail-closed static Lake config gate"), "the default-target refusal: {text}");
+        assert!(err.downcast_ref::<UnmodeledLakeConfig>().is_some(), "the refusal mints by its recorded class: {text}");
+        Ok(())
     }
 
     /// Issue #710: whole-project DAG resolution (`targets = &[]`, as used by `pr-verify`'s

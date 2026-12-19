@@ -3247,13 +3247,13 @@ fn resolve_base_lake_inputs_tag_with_diag(
         .filter(|p| !p.inputs.is_empty())
     {
         for i in &p.inputs {
-            if let Some(ref why) = i.unsupported {
-                anyhow::bail!(
+            if let Some((class, why)) = &i.unsupported {
+                return Err(class.mint(format!(
                     "Unsupported base Lake input `{}/{}` at {base_ref}: {}: fail-closed static Lake config gate",
                     p.name,
                     i.name,
                     why
-                );
+                )));
             }
             digest.push_str(&format!("{}/{}:{}\n", p.name, i.name, i.blake3));
         }

@@ -10817,7 +10817,7 @@ mod tests {
             text: true,
             blake3: format!("blake3_{name}"),
             lake_hash: lake_hash.to_string(),
-            unsupported: unsupported.map(str::to_string),
+            unsupported: unsupported.map(|w| (crate::module_builder::RefusalClass::CantModel, w.to_string())),
         }
     }
 

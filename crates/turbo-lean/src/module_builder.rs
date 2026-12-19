@@ -2538,8 +2538,9 @@ lean_lib Later where
         assert!(test_lib.needs.is_empty());
         assert!(test_lib
             .unsupported
-            .as_deref()
+            .as_ref()
             .unwrap()
+            .1
             .contains("sibling target `ProofWidgets.Demos`"));
         assert!(pkg.unsupported.is_none());
         assert!(parse_lakefile_lean(&dir, &lf, true).is_err());
@@ -3412,17 +3413,18 @@ lean_lib Later where
             // A dependency records it, and it is promoted onto the package, which is the slot
             // `build_module_dag` checks before it builds any of the package's modules.
             let dep = resolve_package_config(&dep_dir, false).unwrap();
-            let why = dep.inputs[0]
+            let record = dep.inputs[0]
                 .unsupported
                 .clone()
                 .unwrap_or_else(|| panic!("{extra}: a dependency's input field must be recorded"));
+            let why = &record.1;
             assert!(
                 why.contains("Unsupported `input_dir` field"),
                 "{extra}: {why}"
             );
             assert_eq!(
-                dep.unsupported.as_deref(),
-                Some(why.as_str()),
+                dep.unsupported.as_ref(),
+                Some(&record),
                 "{extra}: an unread input must make every module of the package fail closed"
             );
             // Both `workspace_lake_inputs_digest` and `try_project_lake_inputs_tag` must fail
@@ -23199,7 +23201,7 @@ end Fixture
         let grh = "name = \"GRH\"\nsrcDir = \"src\"\ndefaultTargets = [\"Lib\", \"Main\"]\n[leanOptions]\nautoImplicit = false\n[[lean_lib]]\nname = \"Lib\"\nglobs = [\"Lib.+\"]\n[[lean_lib]]\nname = \"Main\"\nroots = [\"Statements\", \"Main\"]\n[[lean_lib]]\nname = \"Challenge\"\nsrcDir = \"..\"\n[[lean_exe]]\nname = \"cache\"\nroot = \"scripts.Cache\"\nsrcDir = \"..\"\n[cache]\ndefaultService = \"grh-lean\"\n[[cache.service]]\nname = \"grh-lean\"\nkind = \"s3\"\nartifactEndpoint = \"https://rh-cache.example/artifacts\"\nrevisionEndpoint = \"https://rh-cache.example/revisions\"\n[[cache.service]]\nname = \"tauceti-public\"\nkind = \"s3\"\nartifactEndpoint = \"https://cache.example/artifacts\"\nrevisionEndpoint = \"https://cache.example/revisions\"\n";
         let pkg = toml(grh, true)?;
         let challenge = pkg.libs.iter().find(|l| l.name == "Challenge").unwrap();
-        assert!(challenge.src_dir.is_none() && challenge.unsupported.as_deref().is_some_and(|w| w.contains("..")));
+        assert!(challenge.src_dir.is_none() && challenge.unsupported.as_ref().is_some_and(|(_, w)| w.contains("..")));
         assert!(pkg.exes[0].src_dir.is_none() && pkg.exes[0].unsupported.is_some());
         assert!(pkg.libs.iter().filter(|l| l.name != "Challenge").all(|l| l.unsupported.is_none()));
         // The deferred targets still own their modules (no file at the fallback path is needed), so
@@ -23640,7 +23642,7 @@ lean_lib «Analysis» where
             for f in ["package.json", "rollup.config.js", "tsconfig.json", "src/index.ts"] { fs::write(dir.join("widget").join(f), "{}")?; }
             let p = parse_lakefile_lean(&dir, &dir.join("lakefile.lean"), false)?;
             assert!(p.output_dirs_known && !p.output_ownership_known, "{rev}: {p:?}");
-            assert!(p.unsupported.as_deref().is_some_and(|u| u.contains("(quiet := true)")), "{rev}: {:?}", p.unsupported);
+            assert!(p.unsupported.as_ref().is_some_and(|(_, u)| u.contains("(quiet := true)")), "{rev}: {:?}", p.unsupported);
             assert!(p.build_dir == Path::new(".lake/build") && p.libs.iter().any(|l| l.name == "ProofWidgets"), "{rev}");
             let _ = fs::remove_dir_all(&dir);
         }
@@ -24188,7 +24190,7 @@ lean_lib «Analysis» where
         let dir = Path::new(&dir).canonicalize()?;
         match resolve_project_config(&dir) {
             Ok(cfg) => {
-                eprintln!("DIAG deps: {:?}", cfg.dep_pkgs.iter().map(|p| (p.name.clone(), p.output_ownership_known, p.output_dirs_known, p.unsupported.clone().map(|u| u.chars().take(120).collect::<String>()))).collect::<Vec<_>>());
+                eprintln!("DIAG deps: {:?}", cfg.dep_pkgs.iter().map(|p| (p.name.clone(), p.output_ownership_known, p.output_dirs_known, p.unsupported.clone().map(|(c, u)| (c, u.chars().take(120).collect::<String>())))).collect::<Vec<_>>());
                 eprintln!("DIAG manifest: {:?}", cfg.manifest_packages.iter().map(|m| m.name.clone()).collect::<Vec<_>>());
             }
             Err(e) => eprintln!("DIAG resolve ERR {e:#}"),
