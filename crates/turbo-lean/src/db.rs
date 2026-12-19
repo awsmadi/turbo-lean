@@ -3382,10 +3382,12 @@ impl TurboStore {
     }
 
     /// Fence-checked publication of all outputs for an action. Answers the action's
-    /// output-manifest hash IFF anything persisted: a marked (degraded) lease persists
-    /// nothing and answers `None`, so persisted-ness is in the type and no caller can
-    /// read a degraded publish as published (`publish_action_with_blob` shares the
-    /// convention).
+    /// output-manifest hash IFF this call published the action (its row and outputs),
+    /// so persisted-ness is in the type and no caller can read an unpublished call as
+    /// published. `None` covers both refusals: a marked (degraded) lease persists
+    /// nothing, and an untrusted publish never overwrites a trusted row (the
+    /// `ON CONFLICT .. WHERE` below updates zero rows, so the outputs and `.done`
+    /// writes are skipped too). `publish_action_with_blob` shares the convention.
     pub fn publish_action(
         &mut self,
         lease: &SingleflightLease,
@@ -3523,7 +3525,7 @@ impl TurboStore {
         if trust_domain == "trusted" && act_updated > 0 {
             self.write_singleflight_done(&lease.action_key, outputs)?;
         }
-        Ok(Some(manifest_hash))
+        Ok((act_updated > 0).then_some(manifest_hash))
     }
 
     /// The stored arm's answer in `publish_action_with_blob`: the action's one-line
@@ -3538,9 +3540,12 @@ impl TurboStore {
     }
 
     /// Stage an immutable CAS blob and fence-publish its single-output action in one
-    /// atomic SQLite transaction. Answers the action's output-manifest hash IFF anything
-    /// persisted: a marked (degraded) lease persists nothing and answers `None`, the
-    /// same convention as `publish_action`, so persisted-ness is in the type.
+    /// atomic SQLite transaction. Answers the action's output-manifest hash IFF this call
+    /// published the action, the same convention as `publish_action`: a marked
+    /// (degraded) lease persists nothing and answers `None`, and so does an untrusted
+    /// publish refused over a trusted row — whose blob stays registered with no new
+    /// action pointing at it (GC owns it), so `None` means "no action published",
+    /// not "no bytes written".
     pub fn publish_action_with_blob(
         &mut self,
         lease: &SingleflightLease,
@@ -3617,7 +3622,7 @@ impl TurboStore {
             }];
             self.write_singleflight_done(&lease.action_key, &single_out)?;
         }
-        Ok(Some(manifest_hash))
+        Ok((act_updated > 0).then_some(manifest_hash))
     }
 
     pub fn record_attestation(
@@ -9114,6 +9119,76 @@ mod tests {
         fs::write(root.join(&c.rel_path), b"stale")?;
         store.materialize_into_worktree(&root, "proj", &[trace])?;
         assert!(!dst.exists() && !root.join(&c.rel_path).exists());
+        Ok(())
+    }
+
+    /// An untrusted publish over a trusted row updates nothing (the `ON CONFLICT .. WHERE`
+    /// refuses it), so both action publishers answer `None` for it: the answer is "this
+    /// call published the action", never just "the call returned".
+    #[test]
+    fn publish_action_conflict_refused_answers_none() -> Result<()> {
+        let (dir, mut store) = tmp_store("conflict_refused")?;
+        let lead = |st: &mut TurboStore, key: &str, domain: &str| -> Result<SingleflightLease> {
+            match st.acquire_singleflight(key, "tc", "olean", domain)? {
+                SingleflightOutcome::Leader(lease) => Ok(lease),
+                _ => anyhow::bail!("expected a lease for {key} in {domain}"),
+            }
+        };
+        let row = |st: &TurboStore, key: &str| -> Result<(String, String)> {
+            Ok(st.conn.query_row(
+                "SELECT output_manifest_hash, trust_domain FROM actions WHERE action_key = ?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        };
+        let outputs_of = |st: &TurboStore, key: &str| -> Result<Vec<String>> {
+            let mut stmt = st.conn.prepare("SELECT blob_hash FROM action_outputs WHERE action_key = ?1")?;
+            let hashes = stmt.query_map([key], |r| r.get(0))?.collect::<std::result::Result<Vec<String>, _>>()?;
+            Ok(hashes)
+        };
+        let entry = |st: &TurboStore, bytes: &[u8], domain: &str, rel: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                blob_hash: st.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+                rel_path: rel.into(),
+            })
+        };
+
+        // `publish_action`: a trusted publish lands, then an untrusted one is refused.
+        let trusted_out = entry(&store, b"trusted-output", "trusted", "A.olean")?;
+        let untrusted_out = entry(&store, b"untrusted-output", "untrusted:pr", "A.olean")?;
+        let lease = lead(&mut store, "conflict_pa", "trusted")?;
+        let landed = store.publish_action(&lease, std::slice::from_ref(&trusted_out), 1, 0, 0, "trusted")?;
+        drop(lease);
+        let trusted_manifest = landed.expect("control: the trusted publish answers its manifest");
+        let done = store.root.join("locks").join("conflict_pa.done");
+        let done_before = fs::read(&done)?;
+        // The untrusted domain never reads the trusted row as a hit, so it leads.
+        let lease = lead(&mut store, "conflict_pa", "untrusted:pr")?;
+        let refused = store.publish_action(&lease, std::slice::from_ref(&untrusted_out), 1, 0, 0, "untrusted:pr")?;
+        drop(lease);
+        assert_eq!(refused, None, "an untrusted publish refused over a trusted row answers None");
+        assert_eq!(row(&store, "conflict_pa")?, (trusted_manifest, "trusted".to_string()));
+        assert_eq!(outputs_of(&store, "conflict_pa")?, vec![trusted_out.blob_hash.clone()]);
+        assert_eq!(fs::read(&done)?, done_before, "the refused publish must not touch `.done`");
+
+        // `publish_action_with_blob`: the same refusal, the same answer.
+        let lease = lead(&mut store, "conflict_pawb", "trusted")?;
+        let landed = store.publish_action_with_blob(&lease, b"trusted-bytes", "zygote", "out.json", 1, "trusted")?;
+        drop(lease);
+        let trusted_manifest = landed.expect("control: the trusted blob publish answers its manifest");
+        let lease = lead(&mut store, "conflict_pawb", "untrusted:pr")?;
+        let refused =
+            store.publish_action_with_blob(&lease, b"untrusted-bytes", "zygote", "out.json", 1, "untrusted:pr")?;
+        drop(lease);
+        assert_eq!(refused, None, "an untrusted blob publish refused over a trusted row answers None");
+        assert_eq!(row(&store, "conflict_pawb")?, (trusted_manifest, "trusted".to_string()));
+        assert_eq!(
+            outputs_of(&store, "conflict_pawb")?,
+            vec![blake3::hash(b"trusted-bytes").to_hex().to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
