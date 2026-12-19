@@ -1121,7 +1121,8 @@ fn walker_toml_entries(text: &str) -> Vec<(String, String, String)> {
 
 /// What `upsert_toml_section_with` does where a value no reader reads as settings stands in
 /// the way: the table's name holding something that is not a table (`name = "off"`, a
-/// `[[name]]` array of tables), or a written key holding a table (`[name.key]`).
+/// `[[name]]` array of tables), or a written key holding a table in any spelling
+/// (`[name.key]`, `key = { .. }`, `key = [{ .. }]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NonTableValue {
     /// Refuse the update, naming what is there.
@@ -1244,29 +1245,24 @@ fn upsert_toml_document(
         }
         root.insert(section_name, Item::Table(table));
     }
+    // A written key that holds a table in any spelling (`[name.key]`, `key = { .. }`, `key =
+    // [{ .. }]`) is not that setting to any reader, so it goes through `non_table` too.
     match root.get_mut(section_name) {
         Some(Item::Table(table)) => {
             for (key, value) in values {
+                let unread = match table.get(key) {
+                    Some(Item::Value(old)) => is_table_shaped(old),
+                    Some(item) => !item.is_none(),
+                    None => false,
+                };
+                if unread {
+                    replace_unread_key(before, section_name, key, non_table, &mut replaced)?;
+                }
                 match table.get_mut(key) {
                     Some(Item::Value(old)) => replace_toml_value(old, value),
                     Some(item) if !item.is_none() => {
-                        let old = parsed_toml_entry(before, section_name, key);
-                        let was = format!(
-                            "{section_name}.{key} = {}",
-                            old.map(ToString::to_string).unwrap_or_default()
-                        );
-                        if non_table == NonTableValue::Refuse {
-                            let shape =
-                                old.map_or("a table".to_string(), |v| toml_value_shape(key, v));
-                            return Err(format!(
-                                "`[{section_name}] {key}` is {shape}, not a value, so no reader \
-                                 reads it as that setting, and this update would have to replace \
-                                 it; remove it and run it again"
-                            ));
-                        }
                         table.remove(key);
                         table.insert(key, Item::Value(value));
-                        replaced.push(was);
                     }
                     _ => {
                         table.insert(key, Item::Value(value));
@@ -1276,6 +1272,9 @@ fn upsert_toml_document(
         }
         Some(Item::Value(Value::InlineTable(table))) => {
             for (key, value) in values {
+                if table.get(key).is_some_and(is_table_shaped) {
+                    replace_unread_key(before, section_name, key, non_table, &mut replaced)?;
+                }
                 match table.get_mut(key) {
                     Some(old) => replace_toml_value(old, value),
                     None => {
@@ -1323,6 +1322,43 @@ fn upsert_toml_document(
         }
     }
     Ok(Upserted { text, replaced })
+}
+
+/// Whether a value is a table in an inline spelling: an inline table, or a non-empty array
+/// of them (an inline array of tables).
+fn is_table_shaped(value: &toml_edit::Value) -> bool {
+    match value {
+        toml_edit::Value::InlineTable(_) => true,
+        toml_edit::Value::Array(items) => {
+            !items.is_empty() && items.iter().all(toml_edit::Value::is_inline_table)
+        }
+        _ => false,
+    }
+}
+
+/// The written key `[section_name] key` holds a table no reader reads as that setting:
+/// refuse under `NonTableValue::Refuse`, naming its shape, else record it as replaced.
+fn replace_unread_key(
+    before: &toml::Table,
+    section_name: &str,
+    key: &str,
+    non_table: NonTableValue,
+    replaced: &mut Vec<String>,
+) -> Result<(), String> {
+    let old = parsed_toml_entry(before, section_name, key);
+    if non_table == NonTableValue::Refuse {
+        let name = format!("{section_name}.{key}");
+        let shape = old.map_or("a table".to_string(), |v| toml_value_shape(&name, v));
+        return Err(format!(
+            "`[{section_name}] {key}` is {shape}, not a value, so no reader reads it as that \
+             setting, and this update would have to replace it; remove it and run it again"
+        ));
+    }
+    replaced.push(format!(
+        "{section_name}.{key} = {}",
+        old.map(ToString::to_string).unwrap_or_default()
+    ));
+    Ok(())
 }
 
 /// Put `value` where `old` was, keeping `old`'s spacing and trailing comment.
@@ -1387,8 +1423,9 @@ fn check_line_upsert(
             let why = toml_parse_failure(existing).unwrap_or_default();
             return Err(format!(
                 "the file does not parse as TOML ({why}), and its line-based readers would not \
-                 read the updated `[{section_name}] {key}` back (a multi-line string or array \
-                 left open hides the lines after it); fix the file and run it again"
+                 read the updated `[{section_name}] {key}` back, so nothing was written and a \
+                 setting from any other source (an environment variable, another config file) \
+                 stays in force; fix the file and run it again"
             ));
         }
     }
@@ -1433,13 +1470,19 @@ pub(crate) fn toml_value_shape(name: &str, value: &toml::Value) -> String {
 }
 
 /// The line rewrite behind `upsert_toml_section_with`, for a file the parser rejects. The
-/// written keys go under the first `[section_name]` header the line walker reads (appended
-/// as a new section when there is none), and only the lines of their old entries are
-/// dropped: every other line stays as written, the section's other keys, comments and
-/// blank lines included. A section starts where the walker reads a header
-/// (`walk_toml_entries`, which reads `[ name ]` as `[name]`), so a header-shaped line inside
-/// a multi-line string or array is content and stays with it, and a join the walker could
-/// not close is never an entry, so its lines stay too.
+/// written keys go under the first `[section_name]` header the line walker reads, and only
+/// the lines of their old entries are dropped: every other line stays as written, the
+/// section's other keys, comments and blank lines included. A section starts where the
+/// walker reads a header (`walk_toml_entries`, which reads `[ name ]` as `[name]`), so a
+/// header-shaped line inside a multi-line string or array is content and stays with it, and
+/// a join the walker could not close is never an entry, so its lines stay too.
+///
+/// With no such header, a new section is appended, unless a join is still open at EOF (a
+/// multi-line string or array that never closes): the walker reads nothing from that join
+/// on, so an appended section would never be read. The section then goes just before the
+/// header of the section holding the join, which keeps that section whole, or, for a join
+/// in the root table, just before the join's first line. Either way every line the walker
+/// read before is read as before, and the written keys are read back.
 fn upsert_toml_section_lines(
     existing: &str,
     section_name: &str,
@@ -1450,7 +1493,7 @@ fn upsert_toml_section_lines(
     // lines of every entry of a written key in this section.
     let mut headers = std::collections::BTreeMap::new();
     let mut dropped = std::collections::BTreeSet::new();
-    walk_toml_entries(existing, |lines, section, key, _| match key {
+    let unclosed = walk_toml_entries(existing, |lines, section, key, _| match key {
         None => {
             headers.insert(lines.start, section == header);
         }
@@ -1459,6 +1502,21 @@ fn upsert_toml_section_lines(
         }
         Some(_) => {}
     });
+    // Where a new section goes when the file has none: before the join open at EOF, if any
+    // (only one join can reach EOF), at the header of the section holding it.
+    let insert_at = if headers.values().any(|&is_target| is_target) {
+        None
+    } else {
+        unclosed
+            .iter()
+            .find(|join| join.header.is_none())
+            .map(|join| {
+                headers
+                    .range(..join.start)
+                    .next_back()
+                    .map_or(join.start, |(&line, _)| line)
+            })
+    };
     let (mut out, mut written) = (Vec::new(), false);
     let emit = |dst: &mut Vec<String>| {
         dst.push(header.clone());
@@ -1471,6 +1529,11 @@ fn upsert_toml_section_lines(
             emit(&mut out);
             written = true;
             continue;
+        }
+        if !written && insert_at == Some(at) {
+            emit(&mut out);
+            out.push(String::new());
+            written = true;
         }
         if !dropped.contains(&at) {
             out.push(raw_line.to_string());
@@ -5414,10 +5477,68 @@ mod tests {
         );
     }
 
+    /// A written key that holds a table in an inline spelling (`key = { .. }`, `key = [{ ..
+    /// }]`), under a `[name]` header, in dotted keys or in an inline table, is no more that
+    /// setting than a `[name.key]` table is: `NonTableValue::Refuse` refuses, naming it, and
+    /// `NonTableValue::Replace` replaces it and reports it, so nothing the user wrote is
+    /// overwritten unreported.
+    #[test]
+    fn upsert_toml_section_treats_an_inline_table_at_a_written_key_as_a_table() {
+        use super::NonTableValue::{Refuse, Replace};
+        let set = &[("remote", "false".to_string())];
+        for (existing, shape, was) in [
+            (
+                "[telemetry]\nremote = { k = 1 }\n",
+                "is a table",
+                "telemetry.remote = { k = 1 }",
+            ),
+            (
+                "[telemetry]\nremote = [{ k = 1 }]\n",
+                "is an array of tables (`[[telemetry.remote]]`)",
+                "telemetry.remote = [{ k = 1 }]",
+            ),
+            (
+                "telemetry.remote = { k = 1 }\n",
+                "is a table",
+                "telemetry.remote = { k = 1 }",
+            ),
+            (
+                "telemetry = { remote = { k = 1 } }\n",
+                "is a table",
+                "telemetry.remote = { k = 1 }",
+            ),
+            (
+                "telemetry = { remote = [{ k = 1 }] }\n",
+                "is an array of tables (`[[telemetry.remote]]`)",
+                "telemetry.remote = [{ k = 1 }]",
+            ),
+        ] {
+            let why = super::upsert_toml_section_with(existing, "telemetry", set, Refuse)
+                .expect_err("a table at a written key is not overwritten under Refuse");
+            assert!(why.contains(shape), "{existing}: {why}");
+            let upserted = super::upsert_toml_section_with(existing, "telemetry", set, Replace)
+                .unwrap_or_else(|why| panic!("{existing}: {why}"));
+            let after: toml::Table = upserted.text.parse().unwrap_or_else(|e| {
+                panic!("the result stays valid TOML ({e}):\n{}", upserted.text)
+            });
+            assert_eq!(after["telemetry"]["remote"].as_bool(), Some(false));
+            assert_eq!(upserted.replaced, [was.to_string()], "{}", upserted.text);
+        }
+        // Control: a plain value at the key is the setting, and is written without a report.
+        let upserted = super::upsert_toml_section_with(
+            "[telemetry]\nremote = true\n",
+            "telemetry",
+            set,
+            Refuse,
+        )
+        .unwrap();
+        assert!(upserted.replaced.is_empty(), "{}", upserted.text);
+    }
+
     /// A file the parser rejects gets the line rewrite: the written keys go under the first
     /// `[name]` header, only their old lines are dropped, and every other line of the section
-    /// stays (keys, comments). Where the line-based readers could not read the result back (a
-    /// string left open hides the appended section), the upsert refuses instead.
+    /// stays (keys, comments). A string left open at EOF does not hide the new section: it is
+    /// written where the line-based readers still read it.
     #[test]
     fn line_upsert_keeps_what_it_does_not_write() {
         let existing =
@@ -5431,10 +5552,62 @@ mod tests {
             "[telemetry]\nenabled = false\n# keep me\nsink = \"x\"\n[other]\nk = 1\nbroken\n"
         );
         let hidden = "note = \"\"\"\nnever closed\n";
-        let why =
+        let out =
             super::upsert_toml_section(hidden, "telemetry", &[("enabled", "false".to_string())])
-                .expect_err("a section the readers could not read back is not written");
-        assert!(why.contains("fix the file and run it again"), "{why}");
+                .expect("a string open at EOF does not stop the update");
+        assert_eq!(
+            super::toml_value(&out, "telemetry", "enabled").as_deref(),
+            Some("false"),
+            "{out}"
+        );
+    }
+
+    /// With no `[name]` header and a join open at EOF (which the line-based readers read
+    /// nothing after), the new section goes just before the header of the section holding
+    /// the join, keeping that section whole, or, in the root table, just before the join's
+    /// first line. Every setting read before is read as before, and the written keys read
+    /// back. An array open at EOF is handled the same way as a string.
+    #[test]
+    fn line_upsert_writes_before_a_join_open_at_eof() {
+        let set = &[("enabled", "false".to_string())];
+        for (existing, want) in [
+            (
+                "a = 1\n[hygiene]\nk = 1\nnote = \"\"\"\nnever closed\n[telemetry]\nremote = true\n",
+                "a = 1\n[telemetry]\nenabled = false\n\n[hygiene]\nk = 1\nnote = \"\"\"\nnever closed\n[telemetry]\nremote = true\n",
+            ),
+            (
+                "a = 1\nnote = '''\nnever closed\n",
+                "a = 1\n[telemetry]\nenabled = false\n\nnote = '''\nnever closed\n",
+            ),
+            (
+                "[hygiene]\ntest_modules = [\n\"A\",\n",
+                "[telemetry]\nenabled = false\n\n[hygiene]\ntest_modules = [\n\"A\",\n",
+            ),
+        ] {
+            assert!(existing.parse::<toml::Table>().is_err(), "{existing}");
+            let out = super::upsert_toml_section(existing, "telemetry", set)
+                .unwrap_or_else(|why| panic!("{existing}: {why}"));
+            assert_eq!(out, want);
+            assert_eq!(
+                super::toml_value(&out, "telemetry", "enabled").as_deref(),
+                Some("false")
+            );
+            assert_eq!(
+                super::toml_value(&out, "telemetry", "remote"),
+                None,
+                "a `[telemetry]` inside the open string stays string text"
+            );
+        }
+        assert_eq!(
+            super::toml_value(
+                "a = 1\n[hygiene]\nk = 1\n[telemetry]\nenabled = false\n\n",
+                "hygiene",
+                "k"
+            )
+            .as_deref(),
+            Some("1"),
+            "control: a section after the inserted one is read"
+        );
     }
 
     /// A file the parser rejects always draws a warning, whether or not a join was left
