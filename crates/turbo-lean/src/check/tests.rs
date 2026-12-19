@@ -225,8 +225,9 @@ fn note_receipts_outcome_names_a_reason_only_on_the_skip() {
 
 /// A keyed remote arm's note reads the wire keys, never a split flag: a marker sitting
 /// mid-key (the client-attested form) is found and its reason named, a marker whose
-/// reason segment is no known tag still reads skipped and names the unknown tag, and a
-/// healthy batch reads stored.
+/// reason segment is no known tag still reads skipped and names the unknown tag, a
+/// healthy batch whose read-back found every row reads stored, and one whose read-back
+/// missed a row reads partial (a degrade still decides ahead of a shortfall).
 #[test]
 fn wire_receipts_note_derives_from_the_keys() {
     let subject = Path::new("Wire.lean");
@@ -239,19 +240,23 @@ fn wire_receipts_note_derives_from_the_keys() {
         expected_kernel_type_hash: None,
     };
     let mut out = serde_json::json!({});
-    assert!(note_wire_receipts_persisted(&mut out, &[item("healthy-key")], subject));
+    assert!(note_wire_receipts_persisted(&mut out, &[item("healthy-key")], 0, subject));
     assert_receipts_fields(&out, true, "stored");
+    let healthy = [item("healthy-key"), item("other-healthy-key")];
+    let mut out = serde_json::json!({});
+    assert!(!note_wire_receipts_persisted(&mut out, &healthy, 1, subject));
+    assert_receipts_fields(&out, false, "partial");
     let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
     let mid_string = pack::client_attested_receipt_key(&marked_test_key(reason));
     let items = [item("healthy-key"), item(&mid_string)];
     assert!(wire_items_degraded(&items));
     let mut out = serde_json::json!({});
-    assert!(!note_wire_receipts_persisted(&mut out, &items, subject));
+    assert!(!note_wire_receipts_persisted(&mut out, &items, 1, subject));
     assert_receipts_fields(&out, false, "skipped_degraded");
     assert_eq!(out["degrade_reason"], reason);
     let foreign = [item(&marked_test_key("not-a-known-tag"))];
     let mut out = serde_json::json!({});
-    assert!(!note_wire_receipts_persisted(&mut out, &foreign, subject));
+    assert!(!note_wire_receipts_persisted(&mut out, &foreign, 0, subject));
     assert_receipts_fields(&out, false, "skipped_degraded");
     assert_eq!(out["degrade_reason"], crate::lake_build::UNKNOWN_DEGRADE_REASON);
 }
@@ -335,6 +340,14 @@ fn directory_receipts_note_emits_the_folded_truth() {
     assert_receipts_fields(&out, false, "partial");
     assert_eq!(out["remote_unmirrored"], 3);
     assert_eq!(out["policy_gated_unpersisted"], 1);
+    // A sub-run's own partial (its remote verify left rows missing) makes the directory
+    // partial beside stored work, with no shard-batch count to report.
+    let partial_run = serde_json::json!({
+        "receipts_persisted": false, "receipts_persistence": "partial"
+    });
+    let out = note(&[&stored, &partial_run], 0, None, 0, true);
+    assert_receipts_fields(&out, false, "partial");
+    assert!(out.get("remote_unmirrored").is_none());
     // A stored sub-run mixed with a later skip: the skip decides, with the FIRST reason a
     // sub-run carried, and a skip is never counted as policy.
     let out = note(&[&stored, &skip(first), &skip(second)], 0, None, 0, true);
@@ -370,9 +383,9 @@ fn directory_fold_fails_on_an_illegal_pair() {
     }));
 }
 
-/// The fold's pair reader, every legal pair and the broken ones: a missing field, an
-/// illegal pair and the directory's own `partial` state classify as `None`, which `absorb`
-/// folds as a degrade skip in release builds (fail closed, never persisted).
+/// The fold's pair reader, every legal pair and the broken ones: a missing field and an
+/// illegal pair (a partial claimed as persisted among them) classify as `None`, which
+/// `absorb` folds as partial in release builds (fail closed, never persisted).
 #[test]
 fn directory_fold_classifies_only_the_legal_per_file_pairs() {
     use super::directory::{sub_run_persistence, SubRunPersistence as P};
@@ -381,18 +394,84 @@ fn directory_fold_classifies_only_the_legal_per_file_pairs() {
         ((Some(true), Some("not_due")), Some(P::NothingOwed)),
         ((Some(false), Some("not_due")), Some(P::PolicyGated)),
         ((Some(false), Some("skipped_degraded")), Some(P::SkippedDegraded)),
+        ((Some(false), Some("partial")), Some(P::Partial)),
         ((None, Some("stored")), None),
         ((Some(true), None), None),
         ((None, None), None),
         ((Some(false), Some("stored")), None),
         ((Some(true), Some("skipped_degraded")), None),
-        ((Some(false), Some("partial")), None),
+        ((Some(true), Some("partial")), None),
         ((Some(false), Some("unknown")), None),
     ] {
         assert_eq!(
             sub_run_persistence(persisted, state),
             want,
             "persisted={persisted:?} state={state:?}"
+        );
+    }
+}
+
+/// The release fold of an unreadable sub-run summary (`absorb_class(None, ..)`, the step
+/// `absorb` takes once its debug belts are compiled out): it reads partial, never a degrade
+/// skip, and names no reason, even when the broken summary carries a stray
+/// `degrade_reason` field. A real skip beside it still decides, with its own reason.
+#[test]
+fn directory_fold_reads_an_unreadable_summary_as_partial_without_a_reason() {
+    use super::directory::{note_directory_receipts, SubRunPersistence, WholeRunsPersistence};
+    let subject = Path::new("Dir");
+    let broken = serde_json::json!({ "degrade_reason": "stray" });
+    let mut fold = WholeRunsPersistence::default();
+    fold.absorb_class(None, &broken);
+    assert!(fold.any_partial && !fold.skipped_degraded && fold.degrade_reason.is_none());
+    let mut out = serde_json::json!({});
+    assert!(!note_directory_receipts(&mut out, &fold, 0, false, None, 0, false, subject));
+    assert_receipts_fields(&out, false, "partial");
+    let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
+    let skip = serde_json::json!({
+        "receipts_persisted": false,
+        "receipts_persistence": "skipped_degraded",
+        "degrade_reason": reason
+    });
+    fold.absorb_class(Some(SubRunPersistence::SkippedDegraded), &skip);
+    let mut out = serde_json::json!({});
+    assert!(!note_directory_receipts(&mut out, &fold, 0, false, None, 0, false, subject));
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], reason);
+}
+
+/// The zero-miss directory path's human line, read off the same fold and note bool its
+/// JSON carries: a sub-run shortfall (`partial`) says "NOT all persisted" whether or not
+/// the run verified anything, and never "all cached"; a degrade skip says the same; a
+/// policy-gated file or a deferral keeps the plain verified line; only a run that verified
+/// nothing and owed nothing says "all cached".
+#[test]
+fn directory_zero_miss_line_honors_the_persistence_note() {
+    use super::directory::{
+        note_directory_receipts, zero_miss_line, SubRunPersistence, WholeRunsPersistence,
+        ZeroMissLine,
+    };
+    let subject = Path::new("Dir");
+    let empty = serde_json::json!({});
+    let cases = [
+        (SubRunPersistence::NothingOwed, 0, 0, ZeroMissLine::AllCached),
+        (SubRunPersistence::Partial, 1, 0, ZeroMissLine::NotAllPersisted),
+        (SubRunPersistence::Partial, 0, 0, ZeroMissLine::NotAllPersisted),
+        (SubRunPersistence::SkippedDegraded, 1, 0, ZeroMissLine::NotAllPersisted),
+        (SubRunPersistence::PolicyGated, 1, 0, ZeroMissLine::Verified),
+        (SubRunPersistence::NothingOwed, 0, 1, ZeroMissLine::Verified),
+        (SubRunPersistence::Stored, 2, 0, ZeroMissLine::Verified),
+    ];
+    for (run, whole_misses, deferred, want) in cases {
+        let label = format!("{run:?}");
+        let mut fold = WholeRunsPersistence::default();
+        fold.absorb_class(Some(run), &empty);
+        let mut out = serde_json::json!({});
+        let persisted =
+            note_directory_receipts(&mut out, &fold, deferred, false, None, 0, false, subject);
+        assert_eq!(
+            zero_miss_line(whole_misses, deferred, persisted, &fold),
+            want,
+            "run={label} whole_misses={whole_misses} deferred={deferred} persisted={persisted}"
         );
     }
 }
@@ -5008,6 +5087,33 @@ fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
         !store.has_theorem_shard(healthy_key),
         "the helper mints no plain-key row, so a plain-key lookup finds none"
     );
+    // The read-back a keyed remote summary rests on, over the same reply. It takes plain
+    // shard keys and accepts a row under either form the single-file lookup reads, so the
+    // healthy item counts as stored through its attested row and only the marked one is
+    // missing: that arm notes partial, never stored.
+    let plain: Vec<String> = items.iter().map(|i| i.shard_key.clone()).collect();
+    assert_eq!(keys_without_rows(&store, &plain, &dir), 1);
+    // A read-back that fails (the table it reads is gone) counts every key as missing,
+    // so a verified healthy batch notes partial instead of failing the check.
+    let healthy_only = &items[..1];
+    let healthy_keys: Vec<String> = healthy_only.iter().map(|i| i.shard_key.clone()).collect();
+    assert_eq!(
+        keys_without_rows(&store, &healthy_keys, &dir),
+        0,
+        "control: the healthy row reads back before the table is dropped"
+    );
+    store.conn.execute_batch("DROP TABLE action_outputs")?;
+    let unstored = keys_without_rows(&store, &healthy_keys, &dir);
+    assert_eq!(unstored, healthy_keys.len());
+    let mut out = serde_json::json!({});
+    assert!(!note_wire_receipts_persisted(
+        &mut out,
+        healthy_only,
+        unstored,
+        &dir
+    ));
+    assert_receipts_fields(&out, false, "partial");
+    drop(store);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

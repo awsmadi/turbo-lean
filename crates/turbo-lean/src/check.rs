@@ -1155,12 +1155,13 @@ pub(crate) fn run_check_command_inner(
                 if !deferred_consumed {
                     // A digest-bearing engine this chain does not know deferred shards and
                     // then forgot them. Fail the arm in tests; in release, tell the truth:
-                    // nothing was persisted (the policy pairing, since no degrade caused it).
+                    // verified shards were left with no row a repeat run reads (`partial`),
+                    // which is neither a policy choice nor an environment degrade.
                     debug_assert!(false, "an engine arm left deferred shards unpublished");
                     note_receipts_persisted(
                         &mut out_json,
                         false,
-                        ReceiptsPersistence::NotDue,
+                        ReceiptsPersistence::Partial,
                         None,
                         &file,
                     );
@@ -1358,11 +1359,15 @@ pub(crate) struct UntrustedCutsVerdict {
 ///   any policy-gated file in it makes the directory (false, "not_due").
 /// - `SkippedDegraded`: receipts that were otherwise due were skipped because the split
 ///   was degraded. Always carries the reason tag.
-/// - `Partial`: directory mode only. A remote cross-file verify left its shards with rows
-///   only under keys the directory's own lookup does not read (the offload helper mints
-///   the client-attested form), so a repeat directory run verifies them again although
-///   the single-file and `--decl` lookups would hit. Always reads false, with
-///   `remote_unmirrored` naming the count.
+/// - `Partial`: some verified shards were left with no row under a key the next run's own
+///   lookup reads, with no degrade to blame. The shapes: a keyed remote file arm whose
+///   reply did not attest every item (the offload helper mints a row only for an attested
+///   item; the arm reads its rows back to know); a directory's remote cross-file verify,
+///   whose rows are all client-attested while the directory's lookup reads plain keys
+///   (`remote_unmirrored` names the count); and two release-only fallbacks for an arm that
+///   broke its contract (an `--emit-olean` engine arm that left deferred shards
+///   unpublished, and a directory sub-run summary the fold could not read). Always reads
+///   false.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ReceiptsPersistence {
     Stored,
@@ -1532,32 +1537,65 @@ fn wire_items_degraded(items: &[crate::pack::CheckShardBatchItem]) -> bool {
         .any(|i| crate::lake_build::key_carries_degrade(&i.shard_key))
 }
 
-/// The persistence note of a KEYED remote arm, derived from the same wire keys its
-/// publish gate reads ([`wire_items_degraded`]), never from the split flag, so the
-/// report cannot drift from the enforcement.
+/// The persistence note of a KEYED remote arm: the degrade half reads the same wire keys
+/// its publish gate reads ([`wire_items_degraded`]), never the split flag, and the stored
+/// half reads what actually landed: `unstored` is the arm's read-back count of items with
+/// no row under either form the single-file lookup reads ([`keys_without_rows`]), so a
+/// reply that did not attest every item, or a read-back that failed, reads `partial`,
+/// never `stored`.
 fn note_wire_receipts_persisted(
     out_json: &mut serde_json::Value,
     items: &[crate::pack::CheckShardBatchItem],
+    unstored: usize,
     subject: &Path,
 ) -> bool {
-    let publish_ok = !wire_items_degraded(items);
-    let reason = (!publish_ok).then(|| {
+    let degraded = wire_items_degraded(items);
+    let reason = degraded.then(|| {
         items
             .iter()
             .find_map(|i| crate::lake_build::degraded_search_reason_anywhere(&i.shard_key))
             .unwrap_or(crate::lake_build::UNKNOWN_DEGRADE_REASON)
     });
-    note_receipts_persisted(
-        out_json,
-        publish_ok,
-        if publish_ok {
-            ReceiptsPersistence::Stored
-        } else {
-            ReceiptsPersistence::SkippedDegraded
-        },
-        reason,
-        subject,
-    )
+    let (persisted, state) = if degraded {
+        (false, ReceiptsPersistence::SkippedDegraded)
+    } else if unstored > 0 {
+        (false, ReceiptsPersistence::Partial)
+    } else {
+        (true, ReceiptsPersistence::Stored)
+    };
+    note_receipts_persisted(out_json, persisted, state, reason, subject)
+}
+
+/// How many of the shard `keys` have no current trusted row under either form the
+/// single-file lookup reads (the plain key, or its `client-attested-v1:` form), read back
+/// from the store after a publish: the truth a summary reports, rather than a prediction of
+/// what the store's entrance filter or its upsert rule admitted. The keyed remote arms whose
+/// rows a single-file re-check serves both call it with plain shard keys.
+///
+/// The read-back only fills in the summary, and the verdict already stands, so a failed
+/// read (a busy shared store, say) does not fail the check: it warns once, naming
+/// `subject`, and counts every key as missing, which reports the receipts as not persisted.
+/// Under-claiming is the safe direction for a receipt report.
+fn keys_without_rows(store: &TurboStore, keys: &[String], subject: &Path) -> usize {
+    let mut lookup = Vec::with_capacity(keys.len() * 2);
+    lookup.extend(keys.iter().cloned());
+    lookup.extend(keys.iter().map(|k| crate::pack::client_attested_receipt_key(k)));
+    match store.batch_get_theorem_shards_readonly(&lookup, "trusted") {
+        Ok(present) => keys
+            .iter()
+            .filter(|k| {
+                !present.contains_key(*k)
+                    && !present.contains_key(&crate::pack::client_attested_receipt_key(k))
+            })
+            .count(),
+        Err(e) => {
+            eprintln!(
+                "[turbo-lean] warning: could not read back the receipts of `{}` ({e:#}); reporting them as not persisted",
+                subject.display()
+            );
+            keys.len()
+        }
+    }
 }
 
 /// The drift belt beside an arm's ONE degrade binding: the split flag and the marker on

@@ -22,25 +22,27 @@ use super::{default_parallel_jobs, make_shard_receipt_bytes};
 /// A degrade skip in any sub-run is a persist-gate failure the directory reports (with the
 /// first reason it carried); a policy-gated sub-run (verified without storing, on a healthy
 /// env too) is COUNTED, and makes the directory read the same (false, not_due) signature;
-/// a sub-run that stored makes the directory's own state `stored` when nothing else was
-/// owed.
+/// a sub-run whose remote verify left items without rows (`partial`), or whose summary
+/// could not be read, makes the directory partial; a sub-run that stored makes the
+/// directory's own state `stored` when nothing else was owed.
 #[derive(Debug, Default)]
 pub(super) struct WholeRunsPersistence {
     pub(super) skipped_degraded: bool,
+    pub(super) any_partial: bool,
     pub(super) any_stored: bool,
     pub(super) policy_unpersisted: usize,
     pub(super) degrade_reason: Option<String>,
 }
 
 /// What one sub-run's persistence pair means to the fold, or `None` for a summary that
-/// broke the pairing rule (a missing field, or a pair no per-file arm emits: `partial` is
-/// the directory's own state).
+/// broke the pairing rule (a missing field, or a pair no arm emits).
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SubRunPersistence {
     Stored,
     NothingOwed,
     PolicyGated,
     SkippedDegraded,
+    Partial,
 }
 
 pub(super) fn sub_run_persistence(
@@ -52,6 +54,7 @@ pub(super) fn sub_run_persistence(
         (true, "not_due") => Some(SubRunPersistence::NothingOwed),
         (false, "not_due") => Some(SubRunPersistence::PolicyGated),
         (false, "skipped_degraded") => Some(SubRunPersistence::SkippedDegraded),
+        (false, "partial") => Some(SubRunPersistence::Partial),
         _ => None,
     }
 }
@@ -59,8 +62,8 @@ pub(super) fn sub_run_persistence(
 impl WholeRunsPersistence {
     /// Fold one sub-run's summary. Every check arm states its persistence outcome in a
     /// legal pairing, so a missing field or an illegal pair is an arm that broke the
-    /// coverage rule: debug builds fail on it, and release reads it fail CLOSED (the
-    /// degrade-skip state), so the directory never claims more than the arms said.
+    /// coverage rule: debug builds fail on it, and release reads it fail CLOSED through
+    /// [`Self::absorb_class`], so the directory never claims more than the arms said.
     pub(super) fn absorb(&mut self, sf_json: &serde_json::Value) {
         let persisted = sf_json.get("receipts_persisted").and_then(|v| v.as_bool());
         let state = sf_json.get("receipts_persistence").and_then(|v| v.as_str());
@@ -73,11 +76,24 @@ impl WholeRunsPersistence {
             class.is_some(),
             "a sub-run summary carried an illegal persistence pair ({persisted:?}, {state:?})"
         );
+        self.absorb_class(class, sf_json);
+    }
+
+    /// The fold step behind `absorb`'s two belts. An unreadable summary (`None`, reached
+    /// only in release builds) folds as `partial`: persisted false, so the directory never
+    /// claims rows it cannot vouch for, and no degrade reason, since the sub-run reported
+    /// no environment cause and the directory must not invent one.
+    pub(super) fn absorb_class(
+        &mut self,
+        class: Option<SubRunPersistence>,
+        sf_json: &serde_json::Value,
+    ) {
         match class {
             Some(SubRunPersistence::Stored) => self.any_stored = true,
             Some(SubRunPersistence::NothingOwed) => {}
             Some(SubRunPersistence::PolicyGated) => self.policy_unpersisted += 1,
-            Some(SubRunPersistence::SkippedDegraded) | None => self.absorb_skip(sf_json),
+            Some(SubRunPersistence::Partial) | None => self.any_partial = true,
+            Some(SubRunPersistence::SkippedDegraded) => self.absorb_skip(sf_json),
         }
     }
 
@@ -97,8 +113,9 @@ impl WholeRunsPersistence {
 /// skips gate on; `remote_unmirrored`, the shards a remote verify left with rows only
 /// under keys this lookup does not read; `shard_batch_stored`, whether its mints ran) and
 /// the folded sub-runs (`whole`). Precedence: a degrade skip names its first reason; a
-/// remote shortfall reads `partial`; a policy-gated file (a kernel-gate deferral or a
-/// sub-run's own policy pairing) reads (false, not_due), the per-file signature; otherwise
+/// remote shortfall (the shard batch's, or a sub-run's own `partial`) reads `partial`; a
+/// policy-gated file (a kernel-gate deferral or a sub-run's own policy pairing) reads
+/// (false, not_due), the per-file signature; otherwise
 /// the run stored what it owed or owed nothing. The bool is true only when a repeat
 /// directory run finds every verify this one made. Writes the two counts beside the
 /// state and returns the bool.
@@ -119,9 +136,10 @@ pub(super) fn note_directory_receipts(
         out_json["remote_unmirrored"] = remote_unmirrored.into();
     }
     let skipped = shard_batch_degraded || whole.skipped_degraded;
+    let partial = remote_unmirrored > 0 || whole.any_partial;
     let state = if skipped {
         super::ReceiptsPersistence::SkippedDegraded
-    } else if remote_unmirrored > 0 {
+    } else if partial {
         super::ReceiptsPersistence::Partial
     } else if policy_gated_unpersisted > 0 {
         super::ReceiptsPersistence::NotDue
@@ -132,7 +150,7 @@ pub(super) fn note_directory_receipts(
     };
     super::note_receipts_persisted(
         out_json,
-        !skipped && remote_unmirrored == 0 && policy_gated_unpersisted == 0,
+        !skipped && !partial && policy_gated_unpersisted == 0,
         state,
         skipped.then(|| {
             shard_batch_reason
@@ -141,6 +159,34 @@ pub(super) fn note_directory_receipts(
         }),
         subject,
     )
+}
+
+/// The human line the zero-miss directory path prints (outside the sorry line), chosen
+/// from the same facts its persistence note reads, so the line never claims more than
+/// the note: "all cached" only when nothing verified and `persisted` (the note's bool) is
+/// true; "NOT all persisted" when a sub-run skipped on a degrade or left a shortfall
+/// (`partial`, or a summary the fold could not read); otherwise the plain verified line,
+/// which counts any policy-gated files.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ZeroMissLine {
+    AllCached,
+    NotAllPersisted,
+    Verified,
+}
+
+pub(super) fn zero_miss_line(
+    whole_misses: usize,
+    deferred_verified_files: usize,
+    persisted: bool,
+    whole: &WholeRunsPersistence,
+) -> ZeroMissLine {
+    if whole_misses == 0 && deferred_verified_files == 0 && persisted {
+        ZeroMissLine::AllCached
+    } else if whole.skipped_degraded || whole.any_partial {
+        ZeroMissLine::NotAllPersisted
+    } else {
+        ZeroMissLine::Verified
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -439,8 +485,7 @@ pub(super) fn check_directory(
         // summary.
         let policy_gated_unpersisted =
             deferred_verified_files + whole_persistence.policy_unpersisted;
-        let skipped = whole_persistence.skipped_degraded;
-        note_directory_receipts(
+        let persisted = note_directory_receipts(
             &mut out_json,
             &whole_persistence,
             deferred_verified_files,
@@ -453,8 +498,13 @@ pub(super) fn check_directory(
         kernel_prov.insert_json_fields(&mut out_json);
         // The sub-runs never print their own lines (this call passes emit_stdout off),
         // and a policy deferral has no stderr reason, so the directory's lines carry both
-        // facts: the all-cached line only when nothing verified and nothing was skipped.
-        let all_cached = whole_misses == 0 && deferred_verified_files == 0 && !skipped;
+        // facts, read off the note's own bool and fold (`zero_miss_line`).
+        let line = zero_miss_line(
+            whole_misses,
+            deferred_verified_files,
+            persisted,
+            &whole_persistence,
+        );
         if emit_stdout {
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
@@ -468,7 +518,7 @@ pub(super) fn check_directory(
                     combined_hits,
                     elapsed_ms
                 );
-            } else if all_cached {
+            } else if line == ZeroMissLine::AllCached {
                 println!(
                     "[turbo-lean] ALL {} THEOREM SHARDS CACHED across {} files in {} ({} ms)",
                     combined_hits,
@@ -476,7 +526,7 @@ pub(super) fn check_directory(
                     file.display(),
                     elapsed_ms
                 );
-            } else if skipped {
+            } else if line == ZeroMissLine::NotAllPersisted {
                 println!(
                     "[turbo-lean] VERIFIED {} files in {} ({} shard hits, NOT all persisted, {} ms)",
                     dir_files.len(),
@@ -589,9 +639,10 @@ pub(super) fn check_directory(
 
     // The directory arm's persisted truth, read off the SAME marker its mint skips gate on:
     // a marked key verified but was never minted, so "misses cached" must not claim it, and
-    // a split carrying one never goes remote (its keys are unpublishable by construction;
-    // the local cross and per-file paths verify fail-closed and skip the mint), which one
-    // stderr line says when a remote is configured. The reason
+    // marked keys never go on the wire (the server's store refuses them as the local one
+    // does, so a remote verify could seed no shared cache; the local cross and per-file
+    // paths verify fail-closed and skip the mint), which one stderr line says when a remote
+    // is configured. The reason
     // parse rides the keys' own reason segments, through the ANYWHERE wrapper: the key test
     // is a contains (derived key forms embed the marker mid-string), so a prefix-anchored
     // reason read beside it could answer "degraded, reason None" on exactly those keys.

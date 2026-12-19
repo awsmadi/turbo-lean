@@ -454,9 +454,14 @@ pub fn try_stateless_remote_check(
         "elapsed_ms": dur_ms
     });
     kernel_prov.insert_json_fields(&mut out_json);
-    // Derived from the wire keys, like the publish gate above; nothing ties it to the
-    // split flag any more.
-    let persisted = super::note_wire_receipts_persisted(&mut out_json, &req_items, file);
+    // The degrade half reads the wire keys, like the publish gate above, and the stored
+    // half reads the published rows back (this arm publishes plain keys; the read-back
+    // accepts either form the full check's lookup reads, and a failed read reports the
+    // receipts as not persisted); nothing ties it to the split flag any more.
+    let plain_keys: Vec<String> = req_items.iter().map(|i| i.shard_key.clone()).collect();
+    let unstored = super::keys_without_rows(&store, &plain_keys, file);
+    let persisted =
+        super::note_wire_receipts_persisted(&mut out_json, &req_items, unstored, file);
     super::debug_assert_receipts_fields(&out_json);
     if json_output {
         println!("{}", serde_json::to_string_pretty(&out_json)?);
