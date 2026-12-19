@@ -1891,8 +1891,9 @@ pub(super) fn publish_linked_executable(
     let (outputs, reg_blobs) = stage_lake_build_outputs(store, canon_dir, Some(cfg), None, Some(&paths), trusted_audit, None)?;
     let staged: std::collections::BTreeSet<PathBuf> = outputs.iter().map(|o| canon_dir.join(&o.rel_path)).collect();
     anyhow::ensure!(outputs.len() == paths.len() && paths.iter().all(|p| staged.contains(p)), "incomplete executable staging for `{}`", target.lake_spec);
-    store.publish_ingested_worktree_action(None, key, toolchain, "exe_link", canon_dir, project_name, &reg_blobs, &outputs, 0, domain, pin_level, None)?;
-    Ok(true)
+    Ok(store
+        .publish_ingested_worktree_action(None, key, toolchain, "exe_link", canon_dir, project_name, &reg_blobs, &outputs, 0, domain, pin_level, None)?
+        .is_some())
 }
 
 pub(super) fn linked_executable_paths(
@@ -2594,10 +2595,14 @@ fn run_build(
                 }
                 // The resolver persists the raw env itself; publishing the SERVED map here
                 // would cache the caller's merged LEAN_PATH under the project's own key.
-                let (manifest_hash, linked) = store.publish_ingested_worktree_action(
+                // `None` is the publisher's nothing-persisted answer; the report keeps its
+                // existing empty spelling for it, the same as the skip paths above.
+                let Some((manifest_hash, linked)) = store.publish_ingested_worktree_action(
                     lease_opt.as_ref(), &action_key, &toolchain, "module_full", &canon_dir, &project_name,
                     &reg_blobs, &outputs, dur_ms, &effective_trust_domain, pin_level, None,
-                )?;
+                )? else {
+                    break 'stage (Vec::new(), String::new(), 0usize);
+                };
                 drop(_pub_guard);
                 (outputs, manifest_hash, linked)
             };

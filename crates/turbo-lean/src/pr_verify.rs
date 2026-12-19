@@ -5350,7 +5350,14 @@ pub fn run_ci_verify_command(
             // (`resolve_and_warm_after_build`, which also writes the env row), where a
             // failure is named and never aborts a verified action or counts in `dur_ms`.
             let dur_ms = t0.elapsed().as_millis() as i64;
-            if !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir) {
+            // A degrade-marked key VERIFIES but persists nothing, so it skips the staging
+            // and the publish alike (mirroring the build route's local-only fold):
+            // staging first would put CAS bytes on disk that the publisher then refuses.
+            // The test reads the FINAL key: the con-leche fallback above can rewrite it
+            // after the acquire, and the up-to-date entry never acquires at all.
+            if !crate::lake_build::key_carries_degrade(&action_key)
+                && !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir)
+            {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
                 let mut prepared = crate::db::PreparedNativeBatch::default();
                 let (outputs, mut reg_blobs) = crate::lake_build::stage_lake_build_outputs(
@@ -5367,7 +5374,9 @@ pub fn run_ci_verify_command(
                 if let Some(guard) = &ingest {
                     prepared.publish(store, guard, &mut reg_blobs)?;
                 }
-                store.publish_ingested_worktree_action(
+                // The key is unmarked here (gated above), so the answer is `Some`; the
+                // report reads its status from the build, not from this answer.
+                let _persisted = store.publish_ingested_worktree_action(
                     lease_opt.as_ref(),
                     &action_key,
                     &toolchain,

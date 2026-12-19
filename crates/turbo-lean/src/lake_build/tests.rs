@@ -2546,12 +2546,13 @@ mod check_ownership {
             "control: the clean key's `.done` must serve the next acquire as a hit"
         );
         // The WORKTREE-ACTION publisher (`publish_ingested_worktree_action`) is its own
-        // route into the store — build.rs reaches it after staging CAS blobs, so its
-        // gate must return BEFORE any probe or row write. Handing the marked call a
+        // route into the store, so its gate must return BEFORE any blob probe or row
+        // write (only the input validation, the trace-companion check, runs ahead of
+        // it, so malformed outputs fail alike on both runs). Handing the marked call a
         // blob that is PROVEN absent (the marked bytes above never stored) pins the
         // ordering: past the gate, that very blob makes the publisher bail "missing or
-        // torn", which is exactly what the clean control shows. The empty-manifest
-        // `("", 0)` answer is the publisher's "nothing persisted" shape.
+        // torn", which is exactly what the clean control shows. `None` is the
+        // publisher's "nothing persisted" answer.
         let unstaged = crate::db::BlobEntry {
             blob_hash: marked_bytes_hash.clone(),
             kind: "file".to_string(),
@@ -2560,7 +2561,7 @@ mod check_ownership {
         };
         let wt_marked_key = format!("wt-{marked_key}");
         let locks_before_wt = lock_count(&locks_dir);
-        let (wt_manifest, wt_stored) = store.publish_ingested_worktree_action(
+        let wt_published = store.publish_ingested_worktree_action(
             None,
             &wt_marked_key,
             "tc",
@@ -2575,9 +2576,8 @@ mod check_ownership {
             None,
         )?;
         assert_eq!(
-            (wt_manifest.as_str(), wt_stored),
-            ("", 0),
-            "a marked worktree publish answers the empty manifest and zero artifacts"
+            wt_published, None,
+            "a marked worktree publish answers None: nothing persisted"
         );
         assert!(
             matches!(

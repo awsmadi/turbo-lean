@@ -4165,7 +4165,9 @@ impl TurboStore {
     /// `worktrees` + `worktree_installations`, and optionally records a verification
     /// `attestation`. This never writes `lake_env_cache`: the resolvers' own
     /// validated-then-persisted copy is the only cache write, and `put_lake_env`'s
-    /// cache-form newtype is the write gate.
+    /// cache-form newtype is the write gate. Answers `Some((manifest_hash, linked))`
+    /// when the call published, and `None` when the degraded-persist gate refused it
+    /// (nothing persisted): the same `Option` convention as the action publishers.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_ingested_worktree_action(
         &mut self,
@@ -4181,20 +4183,22 @@ impl TurboStore {
         trust_domain: &str,
         pin_level: i64,
         attestation: Option<(&str, &str, &[String], Option<&str>)>,
-    ) -> Result<(String, usize)> {
-        // Degraded-persist gate, lease half: this publisher takes the same stub
-        // lease the action publishers do, so it carries the same early return — a
-        // marked key gets no blob registration, no action/worktree/attestation
-        // rows and no `.done`. The empty manifest hash is the caller-visible
-        // "nothing persisted" shape its skip paths already use. The gate sits
-        // BEFORE the journal guards on purpose: a marked key staged nothing (the
-        // build-side local-only gate runs before any staging), so there is no
-        // journal activity for the skip to roll back.
-        if crate::lake_build::key_carries_degrade(action_key) {
-            return Ok((String::new(), 0));
-        }
+    ) -> Result<Option<(String, usize)>> {
         let _pub_guard = acquire_cas_publication_guard(&self.root).inspect_err(|_| self.rollback_cas_journal(false))?;
+        // Input validation runs BEFORE the degrade gate, so malformed outputs fail the
+        // same way on a degraded run as on a healthy one (a refused call must not
+        // hide a staging bug that a healthy run would surface).
         self.check_cas_trace_companions(outputs).inspect_err(|_| self.rollback_cas_journal(false))?;
+        // Degraded-persist gate: a marked key gets no blob registration, no
+        // action/worktree/attestation rows and no `.done`, and answers `None`. The
+        // module-full callers skip staging for a marked key (and the exe-link key is
+        // a bare hex digest), so no caller reaches here with staged bytes for one and
+        // there is no journal activity for the refusal to roll back. The torn-blob
+        // probes stay BELOW the gate: they check staged disk state that a refused
+        // call never created.
+        if crate::lake_build::key_carries_degrade(action_key) {
+            return Ok(None);
+        }
         for (hash, _, size, _) in reg_blobs {
             if !matches!(probe_blob_digest(&self.blob_path(hash), hash, (*size).max(0) as u64), BlobDisk::Intact) {
                 self.rollback_cas_journal(false);
@@ -4382,7 +4386,7 @@ impl TurboStore {
         if trust_domain == "trusted" && act_updated > 0 {
             self.write_singleflight_done(action_key, outputs)?;
         }
-        Ok((manifest_hash, linked))
+        Ok(Some((manifest_hash, linked)))
     }
 
     /// Materialize CAS blobs into a worktree using FICLONE reflink (if supported),
@@ -9250,6 +9254,46 @@ mod tests {
             !store.blob_path(&blake3::hash(b"marked-receipt").to_hex().to_string()).exists(),
             "the marked member's receipt is never staged"
         );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The worktree publisher validates its outputs BEFORE the degrade gate: an orphan
+    /// C hash beside a null-outputs trace fails on a marked call exactly as on a clean
+    /// one, instead of a quiet refusal that hides the staging bug until a healthy run.
+    #[test]
+    fn worktree_publish_validates_outputs_before_the_degrade_gate() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_validate_first")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |path: &str, kind: &str, bytes: &[u8]| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: format!(".lake/build/{path}"),
+                blob_hash: store.store_immutable_blob(bytes, kind, "trusted", 0)?,
+                kind: kind.into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trace = entry("lib/lean/Sub/M.trace", "trace", br#"{"outputs":null}"#)?;
+        let orphan_hash = entry("ir/Sub/M.c.hash", "hash", b"hash")?;
+        let malformed = [orphan_hash, trace];
+        // The clean key is the control: the validation itself did not move for healthy runs.
+        for key in [degrade_marked_key("worktree"), "clean_wt_validate".to_string()] {
+            let res = store.publish_ingested_worktree_action(
+                None, &key, "tc", "module_full", &root, "proj", &[], &malformed, 1, "trusted", 0, None,
+            );
+            match res {
+                Err(err) => assert!(
+                    format!("{err:#}").contains("Refusing orphan"),
+                    "{key}: the failure must be the companion check: {err:#}"
+                ),
+                Ok(answer) => panic!("{key}: malformed outputs must fail before the degrade gate, got {answer:?}"),
+            }
+        }
+        for table in ["actions", "worktree_installations", "worktree_file_blobs"] {
+            let count: i64 = store.conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(count, 0, "{table}");
+        }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
