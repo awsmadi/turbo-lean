@@ -1062,6 +1062,37 @@ fn begin_bulk_write<'a>(
     write_tx(conn)
 }
 
+/// The one rule every action publisher applies before its upsert: a TRUSTED publish drops
+/// `action_key`'s attestations when they no longer describe the row it replaces, because
+/// the row was not trusted (an earlier run's claims about outputs this publish replaces) or
+/// its output manifest differs from `manifest_hash`. The native-peer borrow check reads a
+/// `module_full` row's attestations and joins them by action key alone, so a claim left
+/// over changed outputs would vouch for blobs it never saw. A trusted republish of the same
+/// outputs keeps them.
+///
+/// It runs inside the publish transaction, before the upsert: afterwards the prior row is
+/// gone (SQLite's RETURNING yields only the new values). The transaction is IMMEDIATE, so
+/// no writer can change the row in between, and the upsert always admits a trusted
+/// publish, so the replacement is certain. A publish that is not trusted drops nothing: the
+/// upsert may refuse it over a trusted row, whose claims must then survive.
+fn drop_stale_attestations_before_publish(
+    tx: &rusqlite::Transaction<'_>,
+    action_key: &str,
+    manifest_hash: &str,
+    trust_domain: &str,
+) -> Result<()> {
+    if trust_domain != "trusted" {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM attestations WHERE action_key = ?1
+           AND EXISTS (SELECT 1 FROM actions WHERE action_key = ?1
+                         AND (trust_domain != 'trusted' OR output_manifest_hash IS NOT ?2))",
+        params![action_key, manifest_hash],
+    )?;
+    Ok(())
+}
+
 impl TurboStore {
     fn upsert(&self, sql: &str, values: &[&dyn rusqlite::ToSql]) -> Result<usize> {
         sqlite_busy_retry(|| Ok(self.conn.execute(sql, values)?))
@@ -3450,6 +3481,7 @@ impl TurboStore {
             |r| r.get(0),
         )?;
 
+        drop_stale_attestations_before_publish(&tx, &lease.action_key, &manifest_hash, trust_domain)?;
         let act_updated = tx.execute(
             "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
                                   output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
@@ -3584,6 +3616,7 @@ impl TurboStore {
                     [], |r| r.get(0),
                 )?;
                 tx.execute(BLOBS_SYNC_UPSERT_SQL, params![blob_hash, kind, size, inode, now, 0i64, trust_domain])?;
+                drop_stale_attestations_before_publish(&tx, &lease.action_key, &manifest_hash, trust_domain)?;
                 act_updated = tx.execute(
                     "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
                                           output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
@@ -4184,8 +4217,11 @@ impl TurboStore {
     /// `worktree_file_blobs`, `worktree_installations`), which describe this worktree,
     /// but no `action_outputs`, no attestation and no `.done`, which describe the action
     /// row: `None` means "no action published", not "no rows written". In the other
-    /// direction, a trusted publish that replaces a row which was not trusted drops that
-    /// row's attestations, so only claims made about the trusted outputs remain.
+    /// direction, a trusted publish drops the attestations of a row it replaces when they no
+    /// longer describe it: the row was not trusted, or its output manifest differs
+    /// (`drop_stale_attestations_before_publish`). A trusted republish of the same
+    /// outputs keeps them, and this call's own `attestation`, when given, is then upserted
+    /// for the row it published.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_ingested_worktree_action(
         &mut self,
@@ -4333,20 +4369,7 @@ impl TurboStore {
                 }
             }
 
-            // A trusted publish that replaces a row which was not trusted drops that row's
-            // attestations: they are an earlier run's claims about outputs this publish
-            // replaces, and the native-peer borrow check reads them on the now-trusted row.
-            // It runs before the upsert because afterwards the prior domain is gone
-            // (SQLite's RETURNING yields only the new values). The transaction began
-            // IMMEDIATE, so no writer can change the row between this and the upsert, and
-            // the upsert always admits a trusted publish, so the replacement is certain.
-            if trust_domain == "trusted" {
-                tx.execute(
-                    "DELETE FROM attestations WHERE action_key = ?1
-                       AND EXISTS (SELECT 1 FROM actions WHERE action_key = ?1 AND trust_domain != 'trusted')",
-                    params![action_key],
-                )?;
-            }
+            drop_stale_attestations_before_publish(&tx, action_key, &manifest_hash, trust_domain)?;
 
             act_updated = tx.execute(
                 "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
@@ -9541,6 +9564,81 @@ mod tests {
             }
         }
         assert_eq!(attestations(&store, "wt_kept")?, 1, "control: a trusted republish keeps the trusted row's attestation");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A trusted publish that CHANGES a trusted row's outputs drops that row's attestations:
+    /// a CI-gate claim about the old outputs must not vouch for the new ones, which the
+    /// native-peer borrow check would then accept. All three action publishers apply the
+    /// one rule. Controls: a trusted republish of the same outputs keeps the claim, and an
+    /// untrusted publish refused over the trusted row leaves it alone.
+    #[test]
+    fn trusted_publish_of_changed_outputs_drops_the_attestation_in_every_publisher() -> Result<()> {
+        let (dir, mut store) = tmp_store("trusted_changed_outputs_attestation")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let out_a = entry(b"changed-outputs-a", "trusted")?;
+        let out_b = entry(b"changed-outputs-b", "trusted")?;
+        let out_untrusted = entry(b"changed-outputs-untrusted", "untrusted:ci")?;
+        let attestations = |st: &TurboStore, key: &str| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = ?1", [key], |r| r.get(0))?)
+        };
+        let attest = |st: &TurboStore, key: &str| -> Result<()> {
+            st.record_attestation(key, "turbo-lean-ci-gate", "test", &[], None)
+        };
+        let mut handles = 0usize;
+        let mut lease = |key: &str, kind: &str| -> Result<SingleflightLease> {
+            handles += 1;
+            Ok(SingleflightLease {
+                unit_stage: None,
+                action_key: key.to_string(),
+                toolchain: "tc".into(),
+                kind: kind.into(),
+                fencing_token: 0,
+                lock_file: File::create(dir.join(format!("lease_handle_{handles}")))?,
+            })
+        };
+
+        // The worktree publisher.
+        let publish_wt = |st: &mut TurboStore, out: &BlobEntry, domain: &str| {
+            st.publish_ingested_worktree_action(
+                None, "wt_changed", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(out),
+                1, domain, 0, None,
+            )
+        };
+        assert!(publish_wt(&mut store, &out_a, "trusted")?.is_some(), "precondition: A lands");
+        attest(&store, "wt_changed")?;
+        assert!(publish_wt(&mut store, &out_a, "trusted")?.is_some());
+        assert_eq!(attestations(&store, "wt_changed")?, 1, "control: a same-outputs republish keeps the claim");
+        assert_eq!(publish_wt(&mut store, &out_untrusted, "untrusted:ci")?, None, "precondition: refused over the trusted row");
+        assert_eq!(attestations(&store, "wt_changed")?, 1, "control: a refused untrusted publish drops nothing");
+        assert!(publish_wt(&mut store, &out_b, "trusted")?.is_some(), "B replaces A");
+        assert_eq!(attestations(&store, "wt_changed")?, 0, "worktree publisher: the claim about A must not survive onto B");
+
+        // `publish_action`.
+        assert!(store.publish_action(&lease("act_changed", "zygote")?, std::slice::from_ref(&out_a), 1, 0, 0, "trusted")?.is_some());
+        attest(&store, "act_changed")?;
+        assert!(store.publish_action(&lease("act_changed", "zygote")?, std::slice::from_ref(&out_a), 1, 0, 0, "trusted")?.is_some());
+        assert_eq!(attestations(&store, "act_changed")?, 1, "control: a same-outputs republish keeps the claim");
+        assert!(store.publish_action(&lease("act_changed", "zygote")?, std::slice::from_ref(&out_b), 1, 0, 0, "trusted")?.is_some());
+        assert_eq!(attestations(&store, "act_changed")?, 0, "publish_action: the claim about A must not survive onto B");
+
+        // `publish_action_with_blob`.
+        assert!(store.publish_action_with_blob(&lease("blob_changed", "expr_shard")?, b"receipt-a", "expr_shard", "thm:x", 1, "trusted")?.is_some());
+        attest(&store, "blob_changed")?;
+        assert!(store.publish_action_with_blob(&lease("blob_changed", "expr_shard")?, b"receipt-a", "expr_shard", "thm:x", 1, "trusted")?.is_some());
+        assert_eq!(attestations(&store, "blob_changed")?, 1, "control: a same-outputs republish keeps the claim");
+        assert!(store.publish_action_with_blob(&lease("blob_changed", "expr_shard")?, b"receipt-b", "expr_shard", "thm:x", 1, "trusted")?.is_some());
+        assert_eq!(attestations(&store, "blob_changed")?, 0, "publish_action_with_blob: the claim about A must not survive onto B");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
