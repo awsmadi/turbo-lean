@@ -5873,3 +5873,31 @@ fn directory_remote_declines_the_search_path_sentinel() {
         DirectoryRemote::NotConfigured
     );
 }
+
+/// The stateless remote arm answers only for the standard kernel: every configuration that
+/// carries a shard cache digest declines, the two alien ones included, so the requested
+/// kernel runs in the full check and no row lands under a digest-free key that check never
+/// reads. The rule it replaces declined only ConLeche and Both.
+#[test]
+fn stateless_remote_serves_only_the_standard_kernel() {
+    use super::remote::stateless_remote_serves;
+    use crate::kernel::ResolvedKernelEngine as E;
+    let digest = Some("a".repeat(64));
+    let prov = |engine| crate::kernel::KernelProvenance {
+        requested_engine: crate::kernel::KernelEngineSelection::Auto,
+        kernel_engine: engine,
+        lean_toolchain: "leanprover/lean4:v4.36.0".to_string(),
+        con_leche_rev: Some("rev".to_string()),
+        con_leche_bin_digest: digest.clone(),
+        alien_rev: Some("rev".to_string()),
+        alien_bin_digest: digest.clone(),
+        fallback_reason: None,
+        con_leche_bin_path: None,
+        alien_bin_path: None,
+        export: None,
+    };
+    assert!(stateless_remote_serves(&prov(E::Standard)), "control: the standard kernel serves");
+    for engine in [E::ConLeche, E::Both, E::Alien, E::BothAlien] {
+        assert!(!stateless_remote_serves(&prov(engine)), "{engine:?} must decline");
+    }
+}
