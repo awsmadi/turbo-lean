@@ -9267,32 +9267,56 @@ pub(crate) fn ensure_lake_may_load_workspace(cfg: &ProjectConfig) -> Result<()> 
     Ok(())
 }
 
-/// The remedy the trusted stock-lake guard names when it refuses a package it never read.
+/// The remedy turbo-lean names when trusted stock lake meets a dependency it cannot load: one the
+/// workspace has not fetched, or a package directory with no config the gate read.
 pub(crate) const UNREAD_LAKE_PACKAGE_REMEDY: &str =
     "fetch the workspace's dependencies first, or verify it with `--mode untrusted`, which builds in the sandbox";
 
-/// The trusted stock-lake guard: [`ensure_lake_may_load_workspace`], plus every manifest entry
-/// must be a package the resolve read. Lake loads every manifest entry, cloning a git entry
-/// whose directory is missing at its pinned revision first, so an entry the resolve skipped (a
-/// dependency not fetched yet, one a statement snapshot did not seed, a directory with no Lake
-/// config) would run a config the gate never classed. Only the trusted stock-lake arm calls
-/// this; the other callers of [`ensure_lake_may_load_workspace`] keep its narrower answer.
-pub(crate) fn ensure_trusted_stock_lake_read_every_package(cfg: &ProjectConfig) -> Result<()> {
+/// Turns Git's transports off for a Lake run that loads a workspace the gate read, so Lake can
+/// neither clone nor fetch a package source. Every Git process Lake starts inherits these: an
+/// empty `GIT_ALLOW_PROTOCOL` allows no transport, local paths included, and a repository's
+/// `protocol.<name>.allow` cannot widen it. The Lake materialization query and the trusted
+/// stock-lake build both run under it.
+pub(crate) fn apply_offline_lake_git_env(cmd: &mut Command) -> &mut Command {
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env(
+            "GIT_CONFIG_PARAMETERS",
+            "'core.fsmonitor=' 'core.hooksPath=/dev/null' 'core.sshCommand=false' 'core.askPass=' 'credential.helper=' 'protocol.allow=never' 'diff.external=' 'core.attributesFile=/dev/null' 'submodule.recurse=false'",
+        )
+}
+
+/// The trusted stock-lake guard: [`ensure_lake_may_load_workspace`], plus no manifest entry whose
+/// package directory is present but holds no config the resolve read. That arm runs Lake under
+/// [`apply_offline_lake_git_env`], and Lake reads the manifest as a lockfile, materializing only
+/// the entries a `require` reaches. So an entry whose directory is missing is either never touched
+/// (a stale entry, or one behind a `meta if` that is off) or fails at fetch with nothing cloned
+/// and no config loaded, and it passes here. A present directory with no config is refused: Lake
+/// can check a pinned revision out of that directory's own Git objects, which needs no transport,
+/// and load a config the gate never classed.
+///
+/// Outside this guard: with no `lake-manifest.json`, Lake resolves the root's `require`s itself,
+/// so a `path` require loads a config the resolve never read (a Git or Reservoir `require` fails
+/// at fetch); a `.lake/package-overrides.json`, which Lake applies and the resolve does not read;
+/// a present checkout Lake moves to a different pinned revision; and Lake's HTTP downloads
+/// (Reservoir lookups, prebuilt build archives), which do not go through Git. Only the trusted
+/// stock-lake arm calls this; the other callers of [`ensure_lake_may_load_workspace`] keep its
+/// narrower answer.
+pub(crate) fn ensure_trusted_stock_lake_may_load_workspace(cfg: &ProjectConfig) -> Result<()> {
     ensure_lake_may_load_workspace(cfg)?;
     let roots: HashSet<&Path> = cfg.dep_pkgs.iter().map(|p| p.pkg_root.as_path()).collect();
     for mp in &cfg.manifest_packages {
         let d = canonicalize_dir_cached(&mp.dir).unwrap_or_else(|| mp.dir.clone());
-        if roots.contains(d.as_path()) {
+        if roots.contains(d.as_path()) || !d.is_dir() {
             continue;
         }
-        let why = if d.is_dir() {
-            "its package directory holds no Lake config"
-        } else {
-            "its package directory is missing (not fetched yet, or not seeded into a statement snapshot)"
-        };
         let _ = c_abi::verify_static_lake_config(true, true, false, false);
         anyhow::bail!(
-            "Lake would load dependency `{}` ({}), whose Lake config the gate never read: {why}; {UNREAD_LAKE_PACKAGE_REMEDY}: fail-closed static Lake config gate",
+            "Lake would load dependency `{}` ({}), whose Lake config the gate never read: its package directory holds no Lake config; {UNREAD_LAKE_PACKAGE_REMEDY}: fail-closed static Lake config gate",
             mp.name,
             mp.dir.display()
         );
@@ -12345,22 +12369,13 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
                 ensure_lake_may_load_workspace(cfg)?;
                 let mut query_cmd = Command::new(&tools.lake);
                 scrub_untrusted_env(&mut query_cmd);
+                apply_offline_lake_git_env(&mut query_cmd);
                 let output = query_cmd
                     .current_dir(&cfg.root_pkg.pkg_root)
                     .env("PATH", tools.lake_build_path(&cfg.root_pkg.pkg_root))
                     .env("LEAN", &tools.lean)
                     .env("LAKE", &tools.lake)
                     .env("LEANC", &tools.leanc)
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .env("GIT_ATTR_NOSYSTEM", "1")
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .env("GIT_NO_LAZY_FETCH", "1")
-                    .env("GIT_ALLOW_PROTOCOL", "")
-                    .env(
-                        "GIT_CONFIG_PARAMETERS",
-                        "'core.fsmonitor=' 'core.hooksPath=/dev/null' 'core.sshCommand=false' 'core.askPass=' 'credential.helper=' 'protocol.allow=never' 'diff.external=' 'core.attributesFile=/dev/null' 'submodule.recurse=false'",
-                    )
                     .args(["query", "--json", &target])
                     .output()
                     .context("Failed to execute Lake materialization")?;

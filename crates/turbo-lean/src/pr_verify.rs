@@ -6571,17 +6571,18 @@ fn statement_toolchain_command(
         .context("Missing stock toolchain prefix")?
         .join("lib");
     if !is_untrusted {
-        // Lake loads every package: a workspace whose config resolves must pass the
-        // refused-dep check, and every manifest entry must be a package the resolve read
-        // (Lake clones a missing git entry and loads its config, so an unfetched or unseeded
-        // entry would run a config the gate never classed); either failure is fatal. A
-        // config the static gate cannot model is the case this trusted stock-lake arm exists
-        // for (lake loads the workspace itself), so the check that needs the model is
-        // impossible rather than skipped, and is said once with the cause. `lean` and
-        // `leanc` run single files and stay outside the guard.
+        // Lake loads the workspace itself. A workspace whose config resolves must pass the
+        // trusted stock-lake guard (the refused-dep check, and no present package directory
+        // without a config the resolve read), and Lake runs with Git's transports off, so a
+        // manifest entry it would have to clone fails at fetch with nothing cloned instead of
+        // loading a config the gate never classed (the guard's doc names what stays outside
+        // both). A guard failure is fatal. A config the static gate cannot model is the case
+        // this trusted stock-lake arm exists for (lake loads the workspace itself), so the
+        // check that needs the model is impossible rather than skipped, and is said once with
+        // the cause. `lean` and `leanc` run single files and stay outside the guard.
         if tool == "lake" {
             match crate::module_builder::resolve_project_config(project) {
-                Ok(cfg) => crate::module_builder::ensure_trusted_stock_lake_read_every_package(&cfg)?,
+                Ok(cfg) => crate::module_builder::ensure_trusted_stock_lake_may_load_workspace(&cfg)?,
                 // The fallback is typed and opt-in: only the model's own can't-represent
                 // marker (minted at the can't-model sites the `UnmodeledLakeConfig` doc
                 // lists) warns and lets the trusted
@@ -6616,6 +6617,9 @@ fn statement_toolchain_command(
                 "LEAN_STACK_SIZE_KB",
                 crate::module_builder::resolved_lean_stack_size_kb(),
             );
+        if tool == "lake" {
+            crate::module_builder::apply_offline_lake_git_env(&mut command);
+        }
         if let Some(path) = lean_path {
             command.env("LEAN_PATH", path);
         }
@@ -9066,15 +9070,34 @@ fn stock_statement_build_with_trust(
             std::time::Duration::from_secs(1800),
             is_untrusted,
         )?;
-        anyhow::ensure!(
-            out.status.success(),
-            "Stock lake build of statement modules failed in {}:\n{}\n{}",
-            project.display(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        if !out.status.success() {
+            let (stdout, stderr) =
+                (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let hint = (!is_untrusted)
+                .then(|| stock_lake_fetch_hint(&stdout).or_else(|| stock_lake_fetch_hint(&stderr)))
+                .flatten()
+                .unwrap_or_default();
+            anyhow::bail!(
+                "Stock lake build of statement modules failed in {}:\n{stdout}\n{stderr}{hint}",
+                project.display()
+            );
+        }
     }
     compile_standalone_statement_modules(project, &pkg, &lib_dir, standalone, is_untrusted, None)
+}
+
+/// Lake's words (`materializeGitRepo`) when it could not fetch a dependency's pinned revision.
+const LAKE_FETCH_FAILED: &str = "failed to fetch the package revision";
+
+/// The line a failed trusted stock-lake build adds when Lake stopped at a dependency it had to
+/// fetch: that build runs with Git's transports off, so the dependency has to be fetched first.
+fn stock_lake_fetch_hint(output: &str) -> Option<String> {
+    output.contains(LAKE_FETCH_FAILED).then(|| {
+        format!(
+            "\nLake stopped at a dependency it would have to fetch, and the trusted stock-lake build runs with Git's transports off: {}",
+            crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY
+        )
+    })
 }
 
 fn standalone_source_has_host_effects_for_module(mod_name: &str, src_text: &str) -> bool {
@@ -17388,54 +17411,145 @@ root = "Spoof"
         Ok(())
     }
 
-    /// The trusted stock-lake guard refuses a manifest entry the resolve never read. Lake would
-    /// clone a missing git entry at its pinned revision and load its lakefile, a config the gate
-    /// never classed, while the refused-dependency check (which keys on present directories)
-    /// passes the workspace. A directory with no Lake config is refused the same way.
+    /// Trusted stock lake runs with Git's transports off, so a dependency a `require` reaches but
+    /// whose directory is missing fails at fetch: nothing is cloned and its config is never
+    /// loaded. The same command with the transports back on clones it, so the transports are what
+    /// stop it, not the fixture.
     #[test]
-    fn trusted_stock_lake_refuses_an_unfetched_manifest_entry() -> Result<()> {
+    fn trusted_stock_lake_fails_closed_at_fetch_for_an_unfetched_required_dependency(
+    ) -> Result<()> {
         let fixture_root = crate::pack::tests::session_fixture_root();
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let dir = fixture_root.join(format!("unfetched_manifest_entry_{}", pack::next_tmp_id()));
+        let dir = fixture_root.join(format!("unfetched_required_dep_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let (root, source) = (dir.join("app"), dir.join("dep-source"));
+        let tc = "leanprover/lean4:v4.36.0\n";
+        fs::create_dir_all(&source)?;
+        fs::write(source.join("lean-toolchain"), tc)?;
+        fs::write(source.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        fs::write(source.join("Dep.lean"), "def d := 1\n")?;
+        git_init_and_commit(&source, "dep")?;
+        let rev = git_head_sha_for_test(&source)?;
+        let url = source.display().to_string();
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("lean-toolchain"), tc)?;
+        fs::write(
+            root.join("lakefile.toml"),
+            format!(
+                "name = \"app\"\n[[require]]\nname = \"dep\"\ngit = \"{url}\"\nrev = \"{rev}\"\n[[lean_lib]]\nname = \"App\"\n"
+            ),
+        )?;
+        let manifest = serde_json::json!({
+            "version":"1.1.0", "packagesDir":".lake/packages", "packages":[{
+                "type":"git", "scope":"", "name":"dep", "manifestFile":"lake-manifest.json",
+                "inherited":false, "url":url, "rev":rev, "inputRev":rev,
+                "subDir":null, "configFile":"lakefile.toml"
+            }]
+        });
+        fs::write(root.join("lake-manifest.json"), manifest.to_string())?;
+        fs::write(root.join("App.lean"), "import Dep\ntheorem ok : True := trivial\n")?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let cfg = crate::module_builder::resolve_project_config(&root)?;
+        assert!(cfg.dep_pkgs.is_empty(), "control: the resolve skips the unfetched entry");
+        // Both commands are built before either runs: the failed fetch leaves an empty
+        // repository behind, which the guard refuses on the next build.
+        let mut offline = statement_lake_command(&root, false)?;
+        let mut online = statement_lake_command(&root, false)?;
+        online.env_remove("GIT_ALLOW_PROTOCOL").env_remove("GIT_CONFIG_PARAMETERS");
+        let pkg = root.join(".lake/packages/dep");
+        let out = offline.args(["build", "App"]).output()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success() && text.contains(LAKE_FETCH_FAILED), "{text}");
+        assert!(stock_lake_fetch_hint(&text).is_some(), "Lake's own text gets the remedy: {text}");
+        assert!(
+            !pkg.join("lakefile.toml").exists() && !pkg.join("Dep.lean").exists(),
+            "nothing was cloned and no config was loaded"
+        );
+        let control = online.args(["build", "App"]).output()?;
+        assert!(
+            pkg.join("lakefile.toml").is_file(),
+            "control: with the transports on, Lake clones the dependency: {}",
+            String::from_utf8_lossy(&control.stderr)
+        );
+        Ok(())
+    }
+
+    /// Lake reads the manifest as a lockfile and materializes only the entries a `require`
+    /// reaches, so trusted stock lake builds past an entry nothing requires (a stale entry, or
+    /// one behind a `meta if` that is off) whose directory is missing, and never touches it. A
+    /// present directory with no Lake config is refused: Lake can check a pinned revision out of
+    /// that directory's own Git objects with no transport.
+    #[test]
+    fn trusted_stock_lake_builds_past_a_manifest_entry_no_require_reaches() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("unreached_manifest_entry_{}", pack::next_tmp_id()));
         let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
         fs::create_dir_all(&dir)?;
         fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
-        fs::write(
-            dir.join("lake-manifest.json"),
-            r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "git", "scope": "", "name": "ghost", "manifestFile": "lake-manifest.json", "inherited": false, "url": "https://example.invalid/ghost.git", "configFile": "lakefile.lean"}]}"#,
-        )?;
+        let rev = "1".repeat(40);
+        let manifest = serde_json::json!({
+            "version":"1.1.0", "packagesDir":".lake/packages", "packages":[{
+                "type":"git", "scope":"", "name":"ghost", "manifestFile":"lake-manifest.json",
+                "inherited":false, "url":"https://example.invalid/ghost.git", "rev":rev,
+                "inputRev":null, "subDir":null, "configFile":"lakefile.lean"
+            }]
+        });
+        fs::write(dir.join("lake-manifest.json"), manifest.to_string())?;
         fs::write(dir.join("App.lean"), "theorem ok : True := trivial\n")?;
-        let refusal = |label: &str| -> Result<()> {
-            let cfg = crate::module_builder::resolve_project_config(&dir)?;
-            assert!(cfg.dep_pkgs.is_empty(), "{label}: the resolve skips the entry");
-            crate::module_builder::ensure_lake_may_load_workspace(&cfg)?;
-            let err = match statement_lake_command(&dir, false) {
-                Ok(_) => panic!("{label}: trusted stock lake must refuse the unread entry"),
-                Err(e) => format!("{e:#}"),
-            };
-            assert!(
-                err.contains("`ghost`")
-                    && err.contains(crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY),
-                "{label}: {err}"
-            );
-            Ok(())
-        };
-        refusal("missing package directory")?;
+        let cfg = crate::module_builder::resolve_project_config(&dir)?;
+        assert!(cfg.dep_pkgs.is_empty(), "control: the resolve skips the entry");
+        let out = statement_lake_command(&dir, false)?.args(["build", "App"]).output()?;
+        assert!(
+            out.status.success(),
+            "an entry no require reaches must not stop the build: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!dir.join(".lake/packages/ghost").exists(), "Lake never materialized the entry");
         fs::create_dir_all(dir.join(".lake/packages/ghost"))?;
-        refusal("package directory with no Lake config")?;
+        let err = match statement_lake_command(&dir, false) {
+            Ok(_) => panic!("trusted stock lake must refuse a package directory with no config"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("`ghost`")
+                && err.contains("its package directory holds no Lake config")
+                && err.contains(crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY),
+            "{err}"
+        );
         Ok(())
+    }
+
+    /// Lake's fetch failure gets the remedy line; any other stock-lake failure keeps Lake's text
+    /// alone.
+    #[test]
+    fn stock_lake_fetch_failure_names_the_remedy() {
+        let lake = "error: dep: failed to fetch the package revision\n  main\nfrom the Git repository at\n  ../dep\n";
+        let hint = stock_lake_fetch_hint(lake).expect("a fetch failure gets the remedy");
+        assert!(hint.contains(crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY), "{hint}");
+        assert!(
+            stock_lake_fetch_hint("error: App.lean:1:0: unknown identifier 'x'\n").is_none(),
+            "control: another failure gets no remedy line"
+        );
     }
 
     /// The trusted head snapshot seeds only the packages the resolve read, so a dependency the
     /// gate refused and left out (nothing imports it) is absent there while the manifest still
-    /// lists it. The refused-dependency check passes the snapshot, and Lake would clone and load
-    /// the refused config; the trusted stock-lake guard refuses it instead. The source tree,
-    /// where the refused config is present, is refused by the refused-dependency check.
+    /// lists it and the root still requires it. Lake stops at it instead of loading the refused
+    /// config: a `path` entry fails as a missing directory, and a Git entry fails at fetch, as
+    /// the transports are off. The source tree, where the refused config is present, is refused
+    /// by the refused-dependency check.
     #[test]
-    fn trusted_stock_lake_refuses_a_refused_dependency_the_snapshot_did_not_seed() -> Result<()> {
+    fn trusted_stock_lake_snapshot_stops_at_a_refused_dependency_it_did_not_seed() -> Result<()> {
         let fixture_root = crate::pack::tests::session_fixture_root();
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
@@ -17471,22 +17585,30 @@ root = "Spoof"
             !snap.join(".lake/packages/verso").exists(),
             "the snapshot seeds only packages the resolve read"
         );
-        let snap_cfg = crate::module_builder::resolve_project_config(&snap)?;
-        crate::module_builder::ensure_lake_may_load_workspace(&snap_cfg)?;
-        for (root, needle) in [
-            (&proj, "whose Lake config the gate refuses"),
-            (&snap, crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY),
-        ] {
-            let err = match statement_lake_command(root, false) {
-                Ok(_) => panic!("trusted stock lake must refuse verso in {}", root.display()),
-                Err(e) => format!("{e:#}"),
-            };
-            assert!(
-                err.contains("`verso`") && err.contains(needle),
-                "{}: {err}",
-                root.display()
-            );
-        }
+        let err = match statement_lake_command(&proj, false) {
+            Ok(_) => panic!("trusted stock lake must refuse verso in the source tree"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("`verso`") && err.contains("whose Lake config the gate refuses"),
+            "{err}"
+        );
+        let out = statement_lake_command(&snap, false)?.args(["build", "App"]).output()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success()
+                && text.contains("verso")
+                && text.contains("package directory not found"),
+            "{text}"
+        );
+        assert!(
+            !snap.join(".lake/packages/verso").exists(),
+            "Lake brought nothing of verso into the snapshot"
+        );
         Ok(())
     }
 
