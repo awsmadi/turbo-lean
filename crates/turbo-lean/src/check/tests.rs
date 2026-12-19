@@ -75,7 +75,7 @@ fn marked_test_key(reason: &str) -> String {
 #[test]
 fn note_receipts_persisted_sets_both_fields_for_every_legal_pairing() {
     let subject = Path::new("Pairing.lean");
-    let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
     for (persisted, state, degrade_reason, want) in [
         (true, ReceiptsPersistence::Stored, None, "stored"),
         (true, ReceiptsPersistence::NotDue, None, "not_due"),
@@ -206,7 +206,7 @@ fn receipts_outcome_by_class_lets_a_degrade_blame_only_the_storable_class() {
 #[test]
 fn note_receipts_outcome_names_a_reason_only_on_the_skip() {
     let subject = Path::new("Outcome.lean");
-    let reason = crate::lake_build::DEGRADE_REASON_INVALID_CALLER_LEAN_PATH;
+    let reason = crate::lake_build::DegradeReason::InvalidCallerLeanPath.as_str();
     let mut out = serde_json::json!({});
     assert!(!note_receipts_outcome(&mut out, true, true, true, Some(reason), subject));
     assert_receipts_fields(&out, false, "skipped_degraded");
@@ -246,7 +246,7 @@ fn wire_receipts_note_derives_from_the_keys() {
     let mut out = serde_json::json!({});
     assert!(!note_wire_receipts_persisted(&mut out, &healthy, 1, subject));
     assert_receipts_fields(&out, false, "partial");
-    let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
     let mid_string = pack::client_attested_receipt_key(&marked_test_key(reason));
     let items = [item("healthy-key"), item(&mid_string)];
     assert!(wire_items_degraded(&items));
@@ -268,8 +268,8 @@ fn wire_receipts_note_derives_from_the_keys() {
 fn directory_receipts_note_emits_the_folded_truth() {
     use super::directory::{note_directory_receipts, WholeRunsPersistence};
     let subject = Path::new("Dir");
-    let first = crate::lake_build::DEGRADE_REASON_INVALID_CALLER_LEAN_PATH;
-    let second = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
+    let first = crate::lake_build::DegradeReason::InvalidCallerLeanPath.as_str();
+    let second = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
     let stored = serde_json::json!({
         "receipts_persisted": true, "receipts_persistence": "stored"
     });
@@ -431,7 +431,7 @@ fn directory_fold_reads_an_unreadable_summary_as_partial_without_a_reason() {
     assert_receipts_fields(&out, false, "partial");
     assert_eq!(out["contract_violations"], 1);
     assert!(out.get("degrade_reason").is_none());
-    let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
     let skip = serde_json::json!({
         "receipts_persisted": false,
         "receipts_persistence": "skipped_degraded",
@@ -475,7 +475,7 @@ fn directory_note_names_a_reason_for_a_degraded_batch_with_none() {
     assert!(!note_directory_receipts(&mut out, &fold, 0, true, None, 0, false, subject));
     assert_receipts_fields(&out, false, "skipped_degraded");
     assert_eq!(out["degrade_reason"], crate::lake_build::UNKNOWN_DEGRADE_REASON);
-    let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
     let mut fold = WholeRunsPersistence::default();
     fold.absorb_class(
         Some(SubRunPersistence::SkippedDegraded),
@@ -4957,7 +4957,7 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
         //     degraded.
         let degraded_cache = tmp_dir.join("degraded_split_cache");
         let mut degraded_store = TurboStore::open(Some(&degraded_cache))?;
-        let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
+        let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
         let degraded_split = split_lean_source(src, &[marked_test_key(reason)]);
         assert!(
             degraded_split.deps_degraded,
@@ -5121,7 +5121,7 @@ fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
     let marked = &off.shards[find("Off.marked")];
     let stale = &off.shards[find("Off.stale")];
     let healthy_key = "healthy-shard-key";
-    let marked_key = marked_test_key(crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS);
+    let marked_key = marked_test_key(crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str());
     let items = vec![
         item(healthy_key, &healthy.rooted_name(), &healthy_kth),
         item(&marked_key, &marked.rooted_name(), &marked_kth),

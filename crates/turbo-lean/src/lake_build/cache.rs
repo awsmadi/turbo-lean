@@ -701,8 +701,8 @@ pub(crate) const INVALID_SEARCH_DIRS_PREFIX: &str = "__invalid_project_search_di
 /// reason on purpose: per-call uniqueness lives in the consumer's belt entry
 /// (`degraded_call_nonce`), so the memos can share one degraded key, while a fresh key
 /// per resolve would flood the 32768-entry closure memo, which clears whole on overflow.
-fn invalid_search_dirs_key(reason: &str) -> String {
-    format!("{INVALID_SEARCH_DIRS_PREFIX}:{reason}")
+fn invalid_search_dirs_key(reason: DegradeReason) -> String {
+    format!("{INVALID_SEARCH_DIRS_PREFIX}:{}", reason.as_str())
 }
 
 /// True when a store key carries the degrade marker anywhere: the one pre-skip predicate
@@ -716,24 +716,63 @@ pub(crate) fn key_carries_degrade(key: &str) -> bool {
     key.contains(INVALID_SEARCH_DIRS_PREFIX)
 }
 
-/// The reason tags `invalid_search_dirs_key` mints, one named const each, shared by the
-/// mint sites and `KNOWN_DEGRADE_REASONS`. Membership is a convention, not a type:
-/// `invalid_search_dirs_key` takes any `&str`, so a fresh literal at a new mint site
-/// compiles and parses as `unknown_degrade_reason`. The first covers every
-/// `caller_lean_path_utf8` failure, including a separator the resolution introduced and a
-/// relative entry with no caller cwd to anchor it.
-pub(crate) const DEGRADE_REASON_INVALID_CALLER_LEAN_PATH: &str = "invalid_caller_lean_path";
-pub(crate) const DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS: &str = "invalid_project_lib_dirs";
-pub(crate) const DEGRADE_REASON_INVALID_CALLER_LEAN_PATH_ENTRY: &str =
-    "invalid_caller_lean_path_entry";
+/// The reasons `invalid_search_dirs_key` can mint, as a closed type: a new degrade arm
+/// cannot exist without adding a variant, `as_str` cannot compile without the variant's
+/// spelling (the match is exhaustive), and the reason parse's allowlist derives from
+/// `ALL`, so membership is compiler-enforced end to end. What the compiler cannot know is
+/// the store's bytes: every spelling is wire and store format (persisted keys and stderr
+/// lines already carry it) and stderr surface, so treat each as frozen. The drift test
+/// pins the spellings against a hand-written literal list, which makes changing or adding
+/// one a deliberate act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DegradeReason {
+    /// Every `caller_lean_path_utf8` failure, which is more than UTF-8: a separator the
+    /// resolution introduced, and a relative entry with no caller cwd to anchor it.
+    InvalidCallerLeanPath,
+    InvalidProjectLibDirs,
+    InvalidCallerLeanPathEntry,
+}
 
-/// Every reason tag `invalid_search_dirs_key` mints. The reason parse names only these,
-/// so a marked string whose second segment is a digest (a derivation's re-prepended
-/// marker) reads as unknown, never as a cause. A new degrade arm adds its const here.
+impl DegradeReason {
+    pub(crate) const ALL: [DegradeReason; 3] = [
+        DegradeReason::InvalidCallerLeanPath,
+        DegradeReason::InvalidProjectLibDirs,
+        DegradeReason::InvalidCallerLeanPathEntry,
+    ];
+
+    /// The persisted spelling. Wire and store format: never edit a returned string.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            DegradeReason::InvalidCallerLeanPath => "invalid_caller_lean_path",
+            DegradeReason::InvalidProjectLibDirs => "invalid_project_lib_dirs",
+            DegradeReason::InvalidCallerLeanPathEntry => "invalid_caller_lean_path_entry",
+        }
+    }
+
+    /// Parses one reason SEGMENT, never a whole key (keys go through the marker reader).
+    /// Known tags only. Anything else is `None`, which the reader names
+    /// `UNKNOWN_DEGRADE_REASON`: the unknown stays nameable but is deliberately not a
+    /// variant, so no mint site can mint it.
+    pub(crate) fn from_tag(s: &str) -> Option<DegradeReason> {
+        DegradeReason::ALL.into_iter().find(|r| r.as_str() == s)
+    }
+}
+
+impl std::fmt::Display for DegradeReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The spellings of [`DegradeReason::ALL`], in order: the text view the tests read. It
+/// derives from the enum, so it cannot drift from what the mint sites mint. The reason
+/// parse names only these, so a marked string whose second segment is a digest (a
+/// derivation's re-prepended marker) reads as unknown, never as a cause.
+#[cfg(test)]
 pub(crate) const KNOWN_DEGRADE_REASONS: [&str; 3] = [
-    DEGRADE_REASON_INVALID_CALLER_LEAN_PATH,
-    DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS,
-    DEGRADE_REASON_INVALID_CALLER_LEAN_PATH_ENTRY,
+    DegradeReason::InvalidCallerLeanPath.as_str(),
+    DegradeReason::InvalidProjectLibDirs.as_str(),
+    DegradeReason::InvalidCallerLeanPathEntry.as_str(),
 ];
 
 /// The reason named for a marked string whose reason segment is none of the known tags
@@ -754,7 +793,8 @@ pub(crate) fn degraded_search_reason(s: &str) -> Option<&'static str> {
         .map(|r| r.split_once(':').map_or(r, |(reason, _)| reason));
     Some(
         candidate
-            .and_then(|c| KNOWN_DEGRADE_REASONS.iter().find(|k| **k == c).copied())
+            .and_then(DegradeReason::from_tag)
+            .map(DegradeReason::as_str)
             .unwrap_or(UNKNOWN_DEGRADE_REASON),
     )
 }
@@ -896,7 +936,7 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
     };
     // A degraded key costs every split, shard and closure cache hit for the project, so the
     // cause prints once per (project dir, cause).
-    let warn_degrade = |reason: &str, e: &anyhow::Error| {
+    let warn_degrade = |reason: DegradeReason, e: &anyhow::Error| {
         static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
         if WARNED.first_time(
             format!("{:?}\u{0}{e:#}", project_dir.as_os_str()),
@@ -921,10 +961,10 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
     let lp_owned = match caller_lp {
         Ok(v) => v,
         Err(e) => {
-            warn_degrade(DEGRADE_REASON_INVALID_CALLER_LEAN_PATH, &e);
+            warn_degrade(DegradeReason::InvalidCallerLeanPath, &e);
             return (
                 Vec::new(),
-                invalid_search_dirs_key(DEGRADE_REASON_INVALID_CALLER_LEAN_PATH),
+                invalid_search_dirs_key(DegradeReason::InvalidCallerLeanPath),
                 None,
             );
         }
@@ -940,10 +980,10 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
         match absolute_project_dir(project_dir).and_then(|d| collect_project_lean_lib_dirs(&d)) {
             Ok(v) => v,
             Err(e) => {
-                warn_degrade(DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS, &e);
+                warn_degrade(DegradeReason::InvalidProjectLibDirs, &e);
                 return (
                     Vec::new(),
-                    invalid_search_dirs_key(DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS),
+                    invalid_search_dirs_key(DegradeReason::InvalidProjectLibDirs),
                     None,
                 );
             }
@@ -954,10 +994,10 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
     }
     if let Some(ref lp) = lp_owned.filter(|s| !s.is_empty()) {
         if let Err(e) = push_lean_path(&mut search_dirs, lp) {
-            warn_degrade(DEGRADE_REASON_INVALID_CALLER_LEAN_PATH_ENTRY, &e);
+            warn_degrade(DegradeReason::InvalidCallerLeanPathEntry, &e);
             return (
                 Vec::new(),
-                invalid_search_dirs_key(DEGRADE_REASON_INVALID_CALLER_LEAN_PATH_ENTRY),
+                invalid_search_dirs_key(DegradeReason::InvalidCallerLeanPathEntry),
                 None,
             );
         }

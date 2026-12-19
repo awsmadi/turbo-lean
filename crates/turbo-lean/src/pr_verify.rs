@@ -18203,7 +18203,7 @@ allow = [
         let marked = format!(
             "{}:{}:fixture-nonce",
             crate::lake_build::INVALID_SEARCH_DIRS_PREFIX,
-            crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS
+            crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str()
         );
         assert!(
             head_tree_entry_unless_degraded(src, &healthy, tc, None, vec![marked.clone()], &[])

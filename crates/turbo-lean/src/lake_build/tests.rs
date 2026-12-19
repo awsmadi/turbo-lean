@@ -1814,7 +1814,7 @@ mod check_ownership {
         let (dirs, key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(sentinel));
         assert_eq!(
             degraded_search_reason(&key),
-            Some(DEGRADE_REASON_INVALID_CALLER_LEAN_PATH),
+            Some(DegradeReason::InvalidCallerLeanPath.as_str()),
             "the sentinel as an explicit lean path must mint the invalid-caller degrade: {key:?}"
         );
         assert!(dirs.is_empty(), "a degraded resolve serves no dirs: {dirs:?}");
@@ -1825,7 +1825,7 @@ mod check_ownership {
         );
         assert_eq!(
             hashes_degrade_reason(&hashes),
-            Some(DEGRADE_REASON_INVALID_CALLER_LEAN_PATH),
+            Some(DegradeReason::InvalidCallerLeanPath.as_str()),
             "the hash list under an explicit sentinel must carry the invalid-caller reason: {hashes:?}"
         );
     }
@@ -1866,7 +1866,7 @@ mod check_ownership {
             resolve_olean_search_dirs_and_tc(&base.join("we:ird"), Some(entry));
         assert_eq!(
             degraded_search_reason(&bad_key),
-            Some(DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS),
+            Some(DegradeReason::InvalidProjectLibDirs.as_str()),
             "control: a refused non-empty project dir must degrade: {bad_key}"
         );
         assert!(bad_dirs.is_empty(), "a degraded resolve serves no dirs: {bad_dirs:?}");
@@ -1924,6 +1924,28 @@ mod check_ownership {
         assert_eq!(degraded_search_reason("abc123"), None);
         assert!(!hashes_carry_degraded_entry(&["abc123".to_string()]));
         assert_eq!(hashes_degrade_reason(&["abc123".to_string()]), None);
+    }
+
+    /// The degrade reason spellings are wire and store format, so they are pinned here as
+    /// hand-written literals, never read back from the enum or the array: adding or
+    /// renaming a variant fails this test until a human extends the list on purpose. The
+    /// unknown reason is not mintable, and a segment parse is exact.
+    #[test]
+    fn degrade_reason_spellings_are_wire_format() {
+        let wire = [
+            "invalid_caller_lean_path",
+            "invalid_project_lib_dirs",
+            "invalid_caller_lean_path_entry",
+        ];
+        assert_eq!(DegradeReason::ALL.map(DegradeReason::as_str), wire);
+        assert_eq!(KNOWN_DEGRADE_REASONS, wire);
+        for reason in DegradeReason::ALL {
+            assert_eq!(DegradeReason::from_tag(reason.as_str()), Some(reason));
+            assert_eq!(reason.to_string(), reason.as_str());
+        }
+        assert_eq!(DegradeReason::from_tag(UNKNOWN_DEGRADE_REASON), None);
+        assert_eq!(DegradeReason::from_tag(""), None);
+        assert_eq!(DegradeReason::from_tag("invalid_caller_lean_path "), None);
     }
 
     /// The trusted stock-lake guard's fallback is typed: a config the static model read but
