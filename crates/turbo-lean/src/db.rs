@@ -2695,7 +2695,9 @@ impl TurboStore {
     ) -> Result<Vec<BlobEntry>> {
         // `None` needs a lease to fire on; this path passes none (and acquire never
         // mints a marked lease), so the refusal arm is unreachable and the fold-away
-        // keeps the wrapper's shape.
+        // keeps the wrapper's shape. Callers that store blobs here and then publish
+        // under a lease therefore never stage for a marked key: their lease's key is
+        // never marked, so no gate parameter is needed on this path.
         Ok(self
             .stage_blob_batch(items, trust_domain, pin_level, None)?
             .unwrap_or_default())
@@ -3307,7 +3309,9 @@ impl TurboStore {
     pub fn write_singleflight_done(&self, action_key: &str, outputs: &[BlobEntry]) -> Result<()> {
         // Degraded-persist gate, `.done` half (the belt every done-writer funnels
         // through): a marked key can never be read back, so a `.done` for it is a
-        // file that only ever lies to the next leader.
+        // file that only ever lies to the next leader. The refusal is a silent `Ok(())`
+        // on purpose: a bare-key side-writer has no caller that acts on it, and the
+        // action publishers carry the persisted signal (`Option<T>`).
         if crate::lake_build::key_carries_degrade(action_key) {
             return Ok(());
         }
@@ -3627,7 +3631,8 @@ impl TurboStore {
         // Degraded-persist gate, attestation half: a marked key's action row never
         // exists, so an attestation for it would be an orphan that can never be
         // read back with its action. Ahead of the serialization: a refused key does
-        // no work.
+        // no work. A silent `Ok(())` like `write_singleflight_done`'s: a bare-key
+        // side-writer, whose action row's publisher carries the persisted signal.
         if crate::lake_build::key_carries_degrade(action_key) {
             return Ok(());
         }
@@ -5948,6 +5953,8 @@ pub fn batch_get_file_splits(
 /// `store.begin_inflight_publish_theorem_shards(..)?;` warns — a caller that drops the
 /// answer and assumes an open transaction would read a fully filtered (degraded or
 /// empty) batch as published: no transaction is open and a later commit is a no-op.
+/// It answers whether a commit is owed, not whether anything persisted, so it stays its
+/// own type rather than the publishers' `Option<T>` "nothing persisted" convention.
 #[must_use = "a NothingStaged begin opens no transaction; do not assume one"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InflightBegin {
