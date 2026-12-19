@@ -706,14 +706,15 @@ fn invalid_search_dirs_key(reason: DegradeReason) -> String {
 }
 
 /// True when a store key carries the degrade marker anywhere: the one pre-skip predicate
-/// over keys. THE KEY IS THE CARRIER: concatenating derivations keep the marker inline
-/// and hashed ones re-prepend it (`untrusted_cut_store_key`, the theorem-shard key), so
-/// this is a substring test (a prefix read would miss a mid-key marker), and the store
-/// refuses every marked key at its lease gate (`acquire_singleflight`) and its batch
-/// publish entrance. A new hashed key derivation must re-prepend the marker; split-persist
-/// writers, which hold no key yet, read `deps_degraded` / `hashes_carry_degraded_entry`.
+/// over keys, [`degrade_reason_in`]'s `is_some()`. THE KEY IS THE CARRIER: concatenating
+/// derivations keep the marker inline and hashed ones re-prepend it
+/// (`untrusted_cut_store_key`, the theorem-shard key), so the test finds the marker
+/// anywhere (a prefix read would miss a mid-key marker), and the store refuses every marked
+/// key at its lease gate (`acquire_singleflight`) and its batch publish entrance. A new
+/// hashed key derivation must re-prepend the marker; split-persist writers, which hold no
+/// key yet, read [`split_row_degraded`].
 pub(crate) fn key_carries_degrade(key: &str) -> bool {
-    key.contains(INVALID_SEARCH_DIRS_PREFIX)
+    degrade_reason_in(key).is_some()
 }
 
 /// The reasons `invalid_search_dirs_key` can mint, as a closed type: a new degrade arm
@@ -780,13 +781,22 @@ pub(crate) const KNOWN_DEGRADE_REASONS: [&str; 3] = [
 /// so an unknown reason still reads as degraded, never as healthy.
 pub(crate) const UNKNOWN_DEGRADE_REASON: &str = "unknown_degrade_reason";
 
-/// The degrade reason when `s` is a degraded search key or a belt entry minted under one,
-/// else None. Degraded recomputations differ on purpose (the per-call belt entry), so a
-/// comparison site uses this to name the degrade instead of a source divergence.
-/// Detection is the prefix alone: every marked string is Some, a known tag reads as
-/// itself and anything else as `UNKNOWN_DEGRADE_REASON`. Keys use `key_carries_degrade`.
-pub(crate) fn degraded_search_reason(s: &str) -> Option<&'static str> {
-    let rest = s.strip_prefix(INVALID_SEARCH_DIRS_PREFIX)?;
+/// THE one marker read: the degrade reason of `s` when it carries the marker ANYWHERE
+/// (a minted key, which is front-marked; a belt entry; or a composed or derived form that
+/// embeds a degraded component mid-string), else None. Detection is structural: the
+/// marker alone makes `Some`, whatever reason text follows, so a detector routed through
+/// this cannot fail open on a reason it does not know. The allowlist (the enum) chooses
+/// only WHICH reason is named: a known tag reads as itself, anything else as
+/// `UNKNOWN_DEGRADE_REASON`. `is_some()` is the one predicate, so keys
+/// ([`key_carries_degrade`]), dep lists and split rows ([`split_row_degraded`]) share one
+/// matching rule and the gate rule and the store rule cannot diverge.
+///
+/// Degraded recomputations differ on purpose (the per-call belt entry), so a comparison
+/// site uses this to name the degrade instead of a source divergence, and a derivation
+/// re-prepends the `'static` reason onto its hashed output.
+pub(crate) fn degrade_reason_in(s: &str) -> Option<&'static str> {
+    let i = s.find(INVALID_SEARCH_DIRS_PREFIX)?;
+    let rest = &s[i + INVALID_SEARCH_DIRS_PREFIX.len()..];
     let candidate = rest
         .strip_prefix(':')
         // A bare degraded KEY is all reason; a belt entry carries `:nonce` after it.
@@ -799,36 +809,17 @@ pub(crate) fn degraded_search_reason(s: &str) -> Option<&'static str> {
     )
 }
 
-/// The first reason a degraded hash list carries, `'static` so a derivation can
-/// re-prepend it onto its hashed output. `is_some()` is exactly "the list carries a
-/// marked entry", so a `deps_degraded` recorded from it never reads a degrade as healthy.
-pub(crate) fn hashes_degrade_reason<S: AsRef<str>>(hashes: &[S]) -> Option<&'static str> {
-    hashes
-        .iter()
-        .find_map(|h| degraded_search_reason(h.as_ref()))
-}
-
-/// True when a hash list carries a degraded member (the belt marker alone). Persist
-/// sites skip on it: the belt entry is unique to its call, so a row keyed or stamped with
-/// the list can never match a later computation.
-pub(crate) fn hashes_carry_degraded_entry<S: AsRef<str>>(hashes: &[S]) -> bool {
-    hashes
-        .iter()
-        .any(|h| h.as_ref().starts_with(INVALID_SEARCH_DIRS_PREFIX))
-}
-
-/// The reason parsed from the marker wherever it sits in a derived key: the reader paired
-/// with [`key_carries_degrade`], whose composed key forms embed the marker mid-string.
-pub(crate) fn degraded_search_reason_anywhere(s: &str) -> Option<&'static str> {
-    s.find(INVALID_SEARCH_DIRS_PREFIX)
-        .and_then(|i| degraded_search_reason(&s[i..]))
-}
-
-/// The one persist-skip predicate for a split row: a degraded member in its dep list or
-/// the split's own `deps_degraded` flag. The two are set at different stages, so every
+/// The one persist-skip predicate for a split row: a degraded member in its dep list (the
+/// marker anywhere in an entry, through [`degrade_reason_in`]) or the split's own
+/// `deps_degraded` flag. A marked entry is unique to its call, so a row keyed or stamped
+/// with the list could never match a later computation. The split's recorded reason and a
+/// freshly derived dep list travel together but are produced at different stages, so every
 /// shm-split writer and the pr-verify HEAD-tree gate read both through this.
 pub(crate) fn split_row_degraded<S: AsRef<str>>(dep_hashes: &[S], deps_degraded: bool) -> bool {
-    deps_degraded || hashes_carry_degraded_entry(dep_hashes)
+    deps_degraded
+        || dep_hashes
+            .iter()
+            .any(|h| degrade_reason_in(h.as_ref()).is_some())
 }
 
 /// The belt's per-call nonce: start-time nanos and the live pid, so no two runs or forked
@@ -1411,8 +1402,7 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
     // search dirs gets a per-call entry (`degraded_call_nonce`), so it can neither hit a
     // stored list nor collide with another import-blind computation. Import-free sources
     // are the one exception below: they consult no search dir.
-    let degraded_entry = search_key
-        .starts_with(INVALID_SEARCH_DIRS_PREFIX)
+    let degraded_entry = key_carries_degrade(search_key)
         .then(|| format!("{search_key}:{}", degraded_call_nonce()));
     let finish = |mut entries: Vec<String>| -> Vec<String> {
         if let Some(e) = &degraded_entry {

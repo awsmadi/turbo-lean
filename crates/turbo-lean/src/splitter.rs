@@ -17,14 +17,14 @@ pub struct TheoremShard {
     /// Bare hex — or, under a degraded search-dir resolve, the degrade marker and its
     /// KNOWN reason tag PREFIXED onto it (`<INVALID_SEARCH_DIRS_PREFIX>:<reason>:<hex>`),
     /// so a reader of the shard's identity names the cause rather than a digest
-    /// (detection is the marker alone; `degraded_search_reason` NAMES only the known
+    /// (detection is the marker alone; `degrade_reason_in` NAMES only the known
     /// tags and reads any other reason segment as `unknown_degrade_reason`, so a foreign
     /// tag still fails closed). Never slice, truncate or
     /// hex-decode this field without checking the marker first: a truncating consumer
     /// would collide every degraded shard on the shared prefix. The domain has exactly
-    /// these two shapes, read only through `lake_build`'s `degraded_search_reason` (this
-    /// field, a prefix read) and `degraded_search_reason_anywhere` (the keys derived from
-    /// it, which carry the marker mid-string); never parse it by hand or assume 64 hex.
+    /// these two shapes (this field, and the keys derived from it, which carry the marker
+    /// mid-string), both read only through `lake_build`'s `degrade_reason_in`, which finds
+    /// the marker anywhere; never parse it by hand or assume 64 hex.
     pub prefix_env_hash: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cone_env_hash: String,
@@ -1274,7 +1274,8 @@ pub struct SplitResult {
     pub skeleton_source: String,
     pub interface_hash: String,
     /// True when the dep-hash list this split folded carried a degraded-computation
-    /// entry (`lake_build::hashes_carry_degraded_entry`). The entry is unique to its one
+    /// entry (the marker anywhere in an entry, `lake_build::degrade_reason_in`). The entry
+    /// is unique to its one
     /// call, and the dep list feeds each shard's `prefix_env_hash` — the input every
     /// persist key starts from — so those keys can never match another computation's.
     /// `cone_env_hash` hashes the same dep list but keys NO store row (both persist forms
@@ -9462,7 +9463,9 @@ fn split_lean_source_inner(
 
     // One read answers both questions: whether the dep list carries the degrade, and
     // WHICH known reason to ride on the mark (so no unreachable fallback arm exists).
-    let degrade_reason = crate::lake_build::hashes_degrade_reason(dep_interface_hashes);
+    let degrade_reason = dep_interface_hashes
+        .iter()
+        .find_map(|h| crate::lake_build::degrade_reason_in(h));
     let deps_degraded = degrade_reason.is_some();
     if let Some(reason) = degrade_reason {
         // The degraded marker rides IN the shard identity (`key_carries_degrade`: THE KEY

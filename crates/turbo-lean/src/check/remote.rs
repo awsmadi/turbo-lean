@@ -193,7 +193,7 @@ fn prepare_stateless_remote_file(
     // the stateless fast path would spend a remote request on keys the server's own
     // store gates refuse. Decline, and let the full check run and report the degrade (its
     // own remote entrance prints the decline line, so this one stays silent).
-    if crate::lake_build::hashes_degrade_reason(&dep_hashes).is_some() {
+    if crate::lake_build::split_row_degraded(&dep_hashes, false) {
         return Ok(None);
     }
     let split = splitter::split_lean_source_fast_no_cone(&active_src, &dep_hashes);

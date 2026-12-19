@@ -1756,7 +1756,7 @@ mod check_ownership {
         let entry_str = entry.to_str().expect("the entry SPELLING itself is UTF-8");
         let (dirs, key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(entry_str));
         assert!(
-            degraded_search_reason(&key).is_none(),
+            degrade_reason_in(&key).is_none(),
             "an entry the filter drops must not degrade the key: {key}"
         );
         assert!(
@@ -1768,7 +1768,7 @@ mod check_ownership {
         let rel_entry = format!("turbo-dropped-rel-{}", crate::pack::next_tmp_id());
         let (rel_dirs, rel_key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(&rel_entry));
         assert!(
-            degraded_search_reason(&rel_key).is_none(),
+            degrade_reason_in(&rel_key).is_none(),
             "a relative entry the filter drops must not degrade the key: {rel_key}"
         );
         assert!(
@@ -1788,7 +1788,7 @@ mod check_ownership {
         let (_, degraded_key, _) =
             resolve_olean_search_dirs_and_tc(Path::new(""), Some(existing_str));
         assert!(
-            degraded_search_reason(&degraded_key).is_some(),
+            degrade_reason_in(&degraded_key).is_some(),
             "an existing dir whose conversion fails must degrade the key, never silently drop: {degraded_key}"
         );
         Ok(())
@@ -1808,12 +1808,12 @@ mod check_ownership {
         let ctl_entry = format!("turbo-sentinel-ctl-{}", crate::pack::next_tmp_id());
         let (_, ctl_key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(&ctl_entry));
         assert!(
-            degraded_search_reason(&ctl_key).is_none(),
+            degrade_reason_in(&ctl_key).is_none(),
             "control: a relative entry the filter drops must not degrade the key: {ctl_key}"
         );
         let (dirs, key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(sentinel));
         assert_eq!(
-            degraded_search_reason(&key),
+            degrade_reason_in(&key),
             Some(DegradeReason::InvalidCallerLeanPath.as_str()),
             "the sentinel as an explicit lean path must mint the invalid-caller degrade: {key:?}"
         );
@@ -1824,7 +1824,7 @@ mod check_ownership {
             Some(sentinel),
         );
         assert_eq!(
-            hashes_degrade_reason(&hashes),
+            hashes.iter().find_map(|h| degrade_reason_in(h)),
             Some(DegradeReason::InvalidCallerLeanPath.as_str()),
             "the hash list under an explicit sentinel must carry the invalid-caller reason: {hashes:?}"
         );
@@ -1852,7 +1852,7 @@ mod check_ownership {
         let entry = caller_dir.to_str().expect("fixture path is UTF-8");
         let (dirs, key, tc) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(entry));
         assert!(
-            degraded_search_reason(&key).is_none(),
+            degrade_reason_in(&key).is_none(),
             "an empty project dir must not degrade the key: {key}"
         );
         assert_eq!(
@@ -1865,7 +1865,7 @@ mod check_ownership {
         let (bad_dirs, bad_key, _) =
             resolve_olean_search_dirs_and_tc(&base.join("we:ird"), Some(entry));
         assert_eq!(
-            degraded_search_reason(&bad_key),
+            degrade_reason_in(&bad_key),
             Some(DegradeReason::InvalidProjectLibDirs.as_str()),
             "control: a refused non-empty project dir must degrade: {bad_key}"
         );
@@ -1893,37 +1893,73 @@ mod check_ownership {
         Ok(())
     }
 
-    /// The degrade reason parse's contract: detection is the marker alone (an invented
-    /// reason detects as the explicit unknown), the known tags round-trip off both the bare
-    /// key and the belt-entry shape, and an unmarked string is the only None.
+    /// The marker reader's contract: detection is the marker alone, wherever it sits (an
+    /// invented reason detects as the explicit unknown), the known tags round-trip off the
+    /// bare key, the belt-entry shape and a composed form that embeds a marked component
+    /// mid-string, and an unmarked string is the only None. (The `test_reason` fixture
+    /// guards its own foreignness: were it ever a real tag, the unknown asserts below would
+    /// fail.)
     #[test]
     fn degrade_reason_names_known_tags_and_detects_unknown_ones() {
         for tag in KNOWN_DEGRADE_REASONS {
             let key = format!("{INVALID_SEARCH_DIRS_PREFIX}:{tag}");
-            assert_eq!(degraded_search_reason(&key), Some(tag), "bare key: {key}");
+            assert_eq!(degrade_reason_in(&key), Some(tag), "bare key: {key}");
             let belt = format!("{key}:feed-1:call0");
-            assert_eq!(degraded_search_reason(&belt), Some(tag), "belt entry: {belt}");
+            assert_eq!(degrade_reason_in(&belt), Some(tag), "belt entry: {belt}");
+            let mid = format!("deadbeef:{belt}");
+            assert_eq!(degrade_reason_in(&mid), Some(tag), "mid-string marker: {mid}");
         }
         let foreign = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-1:call0");
         assert_eq!(
-            degraded_search_reason(&foreign),
+            degrade_reason_in(&foreign),
             Some(UNKNOWN_DEGRADE_REASON),
             "an unknown reason must detect, never read healthy"
         );
-        assert!(hashes_carry_degraded_entry(std::slice::from_ref(&foreign)));
+        assert!(split_row_degraded(std::slice::from_ref(&foreign), false));
         assert_eq!(
-            hashes_degrade_reason(std::slice::from_ref(&foreign)),
+            std::slice::from_ref(&foreign)
+                .iter()
+                .find_map(|h| degrade_reason_in(h)),
             Some(UNKNOWN_DEGRADE_REASON)
         );
         let bare_marker = INVALID_SEARCH_DIRS_PREFIX.to_string();
         assert_eq!(
-            degraded_search_reason(&bare_marker),
+            degrade_reason_in(&bare_marker),
             Some(UNKNOWN_DEGRADE_REASON),
             "a reasonless marker is still a detection"
         );
-        assert_eq!(degraded_search_reason("abc123"), None);
-        assert!(!hashes_carry_degraded_entry(&["abc123".to_string()]));
-        assert_eq!(hashes_degrade_reason(&["abc123".to_string()]), None);
+        assert_eq!(
+            degrade_reason_in(&format!("deadbeef:{INVALID_SEARCH_DIRS_PREFIX}")),
+            Some(UNKNOWN_DEGRADE_REASON),
+            "a reasonless mid-string marker is still a detection"
+        );
+        assert_eq!(degrade_reason_in("abc123"), None);
+        assert!(!split_row_degraded(&["abc123".to_string()], false));
+        assert_eq!(
+            ["abc123".to_string()]
+                .iter()
+                .find_map(|h| degrade_reason_in(h)),
+            None
+        );
+    }
+
+    /// The split-row persist predicate finds the marker wherever it sits in a dep entry,
+    /// the same rule the key predicate and the store's gates use: a derived form that embeds
+    /// a marked component mid-entry still gates the row. Controls: a front-marked entry
+    /// gates, an unmarked list does not, and the split flag alone gates.
+    #[test]
+    fn degrade_marker_mid_entry_gates_the_split_row() {
+        let mid = format!("deadbeef:{INVALID_SEARCH_DIRS_PREFIX}:invalid_project_lib_dirs:feed-1:call0");
+        assert!(
+            split_row_degraded(std::slice::from_ref(&mid), false),
+            "a dep entry whose marker sits mid-string must gate the split row"
+        );
+        assert_eq!(degrade_reason_in(&mid), Some("invalid_project_lib_dirs"));
+        let front = format!("{INVALID_SEARCH_DIRS_PREFIX}:invalid_project_lib_dirs:feed-1:call0");
+        assert!(split_row_degraded(std::slice::from_ref(&front), false), "control: front-marked");
+        let clean = ["abc123".to_string(), "def456".to_string()];
+        assert!(!split_row_degraded(&clean, false), "control: unmarked list");
+        assert!(split_row_degraded(&clean, true), "control: the split flag alone gates");
     }
 
     /// The degrade reason spellings are wire and store format, so they are pinned here as
@@ -2361,8 +2397,8 @@ mod check_ownership {
         fs::create_dir_all(&dir)?;
         let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
         let degraded = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-1:call0");
-        assert!(hashes_carry_degraded_entry(std::slice::from_ref(&degraded)));
-        assert!(!hashes_carry_degraded_entry(&["abc123".to_string()]));
+        assert!(split_row_degraded(std::slice::from_ref(&degraded), false));
+        assert!(!split_row_degraded(&["abc123".to_string()], false));
         let src = "import App\ndef x : Nat := 1\n";
         let degraded_split =
             crate::splitter::split_lean_source(src, std::slice::from_ref(&degraded));
@@ -2399,6 +2435,49 @@ mod check_ownership {
         assert!(
             !st_flag.exists(),
             "a degraded split must not persist a shm split"
+        );
+        let st_clean = dir.join("st_clean.json");
+        crate::check::write_shm_cached_split(
+            &st_clean,
+            "k".into(),
+            "b3".into(),
+            &clean_split,
+            String::new(),
+            false,
+            vec!["abc123".to_string()],
+        );
+        assert!(
+            st_clean.exists(),
+            "control: a clean list and split still persist"
+        );
+        Ok(())
+    }
+
+    /// The shm-split writer's gate finds the marker wherever it sits in a dep entry: a list
+    /// whose marked entry embeds the marker mid-string never persists beside a clean split.
+    /// Control: the same clean split beside a clean list still persists.
+    #[test]
+    fn mid_entry_marked_list_never_persists_a_shm_split() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("mid-marked-persist-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let mid = format!("deadbeef:{INVALID_SEARCH_DIRS_PREFIX}:invalid_project_lib_dirs:feed-1:call0");
+        let src = "import App\ndef x : Nat := 1\n";
+        let clean_split = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
+        let st_mid = dir.join("st_mid.json");
+        crate::check::write_shm_cached_split(
+            &st_mid,
+            "k".into(),
+            "b3".into(),
+            &clean_split,
+            String::new(),
+            false,
+            vec![mid],
+        );
+        assert!(
+            !st_mid.exists(),
+            "a dep list whose marker sits mid-entry must not persist a shm split"
         );
         let st_clean = dir.join("st_clean.json");
         crate::check::write_shm_cached_split(

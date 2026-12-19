@@ -434,7 +434,7 @@ pub enum SingleflightOutcome {
     /// computation VERIFIES but persists nothing. No lock file, no `.done`, no row and
     /// no lease, so a lease's key is never marked. It carries no key: the caller passed
     /// the key in and still holds it, so the cause is read from that key
-    /// (`degraded_search_reason_anywhere`).
+    /// (`degrade_reason_in`).
     VerifyOnly,
 }
 

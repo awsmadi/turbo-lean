@@ -1738,7 +1738,7 @@ fn note_wire_receipts_persisted(
     let reason = degraded.then(|| {
         items
             .iter()
-            .find_map(|i| crate::lake_build::degraded_search_reason_anywhere(&i.shard_key))
+            .find_map(|i| crate::lake_build::degrade_reason_in(&i.shard_key))
             .unwrap_or(crate::lake_build::UNKNOWN_DEGRADE_REASON)
     });
     let (persisted, state) = if degraded {
@@ -1845,13 +1845,13 @@ where
 }
 
 /// The degrade reason a split carries on its marked shards (the split writes
-/// `<PREFIX>:<reason>:<hex>` onto each), for the summary helper above. Read through the
-/// ANYWHERE form, the one reason reader the check module uses for marked strings.
+/// `<PREFIX>:<reason>:<hex>` onto each), for the summary helper above. Read through
+/// [`crate::lake_build::degrade_reason_in`], the one marker reader.
 fn split_degrade_reason(split: &splitter::SplitResult) -> Option<&str> {
     split
         .shards
         .iter()
-        .find_map(|s| crate::lake_build::degraded_search_reason_anywhere(&s.prefix_env_hash))
+        .find_map(|s| crate::lake_build::degrade_reason_in(&s.prefix_env_hash))
 }
 
 /// ONE derivation of a remote check request's `LEAN_PATH`, shared by the file arm and
@@ -1965,7 +1965,10 @@ pub(crate) fn untrusted_cut_store_key(
     let base = format!("untrusted-cuts-v5:{key}");
     // The import-digest hash above would destroy the degraded marker the digests carry;
     // re-prepend it, with the list's own reason tag (`key_carries_degrade`'s doc).
-    if let Some(reason) = crate::lake_build::hashes_degrade_reason(imports) {
+    if let Some(reason) = imports
+        .iter()
+        .find_map(|h| crate::lake_build::degrade_reason_in(h))
+    {
         return format!(
             "{}:{reason}:{base}",
             crate::lake_build::INVALID_SEARCH_DIRS_PREFIX

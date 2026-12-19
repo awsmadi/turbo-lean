@@ -700,18 +700,14 @@ pub(super) fn check_directory(
     // marked keys never go on the wire (the server's store refuses them as the local one
     // does, so a remote verify could seed no shared cache; the local cross and per-file
     // paths verify fail-closed and skip the mint), which one stderr line says when a remote
-    // is configured. The reason
-    // parse rides the keys' own reason segments, through the ANYWHERE wrapper: the key test
-    // is a contains (derived key forms embed the marker mid-string), so a prefix-anchored
-    // reason read beside it could answer "degraded, reason None" on exactly those keys.
-    let any_degraded_key = uncached_files
-        .iter()
-        .flat_map(|(_, _, file_uncached, _)| file_uncached.iter())
-        .any(|(k, _)| crate::lake_build::key_carries_degrade(k));
+    // is configured. One read answers both: the marker reader finds the marker anywhere in
+    // a key (derived key forms embed it mid-string) and names the reason it carries, so
+    // "degraded" and "which reason" cannot disagree.
     let dir_degrade_reason = uncached_files
         .iter()
         .flat_map(|(_, _, file_uncached, _)| file_uncached.iter())
-        .find_map(|(k, _)| crate::lake_build::degraded_search_reason_anywhere(k));
+        .find_map(|(k, _)| crate::lake_build::degrade_reason_in(k));
+    let any_degraded_key = dir_degrade_reason.is_some();
     // Shards a remote cross-file verify covered that have NO row under a key this arm's
     // lookup reads (plain keys; the offload helper mints only the client-attested form):
     // all of them on the remote path, 0 on every local path.

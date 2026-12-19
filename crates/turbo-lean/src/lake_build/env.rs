@@ -1683,9 +1683,9 @@ pub(crate) fn compute_shard_key_with_args(
     // refuses marker-carrying keys. (The fission key concatenates `prefix_env_hash`
     // verbatim, so it needs no such carry.)
     if super::cache::key_carries_degrade(&shard.prefix_env_hash) {
-        // The anywhere parse matches the guard's reach; under the guard it always finds
-        // the marker, so the `unwrap_or` is a belt.
-        let reason = super::cache::degraded_search_reason_anywhere(&shard.prefix_env_hash)
+        // The guard is this reader's `is_some()`, so under it the read always finds the
+        // marker and the `unwrap_or` is a belt.
+        let reason = super::cache::degrade_reason_in(&shard.prefix_env_hash)
             .unwrap_or(super::cache::UNKNOWN_DEGRADE_REASON);
         return format!(
             "{}:{reason}:{key}",
