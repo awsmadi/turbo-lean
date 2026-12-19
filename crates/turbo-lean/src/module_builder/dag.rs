@@ -8803,43 +8803,53 @@ pub(super) struct SourceImports {
 }
 
 impl SourceImports {
-    /// Memoized per process (H-B3: a warm `check --decl` parsed cedar's root lakefile 7 times, and
-    /// each `meta if` gate re-read every root source). A hit requires every directory the walk read
-    /// and every source it parsed to keep its stat signature (dev, inode, size, mtime, ctime: an
-    /// added, removed, renamed or rewritten file changes one of them). A result whose inputs are
-    /// newer than the stat trust window, or on a filesystem without subsecond timestamps, or that
-    /// could not read everything, is never memoized. A dangling symlink the walk read as empty is
-    /// watched as absent: its target appearing is a miss.
+    /// Memoized per process and per package root (H-B3: a warm `check --decl` parsed cedar's root
+    /// lakefile 7 times, and each `meta if` gate re-read every root source). A root's entry is a hit
+    /// while every directory its walk read and every source it parsed keeps its stat signature (dev,
+    /// inode, size, mtime, ctime: an added, removed, renamed or rewritten file changes one of them).
+    /// A root whose inputs are newer than the stat trust window, or on a filesystem without
+    /// subsecond timestamps, or that could not read everything, is never memoized. A dangling
+    /// symlink the walk read as empty is watched as absent: its target appearing is a miss. The
+    /// answer for several roots is the union of each root's, so a caller that grows its root set
+    /// walks only the roots it added.
     pub(super) fn of_packages<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Self {
-        type Memo = HashMap<Vec<PathBuf>, (Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>, SourceImports)>;
-        static MEMO: std::sync::OnceLock<std::sync::Mutex<Memo>> = std::sync::OnceLock::new();
+        type Watch = Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>;
+        static MEMO: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, (Watch, SourceImports)>>> = std::sync::OnceLock::new();
         let sig = |p: &Path| fs::metadata(p).ok().map(|m| crate::zygote::OleanFileStatSig::from_meta(&m));
-        let roots: Vec<PathBuf> = roots.into_iter().map(Path::to_path_buf).collect();
         let memo = MEMO.get_or_init(Default::default);
-        if let Some((watch, hit)) = memo.lock().ok().and_then(|m| m.get(&roots).cloned()) {
-            if watch.iter().all(|(p, s)| sig(p) == *s) { return hit; }
-        }
-        #[cfg(test)]
-        SOURCE_IMPORT_WALKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(test)]
-        SOURCE_IMPORT_WALKS_ON_THREAD.with(|c| c.set(c.get() + 1));
-        let (mut out, mut watched) = (SourceImports { read_all: true, ..Default::default() }, Vec::new());
-        let started = crate::zygote::wall_clock_ns();
-        for root in &roots {
-            let (mut ok, mut dirs, mut files) = (true, Vec::new(), Vec::new());
-            ok &= walk_lean_names_watched(root, &mut |f, _| { ok &= out.add_file(f); if f.extension().is_some_and(|e| e == "lean") { files.push(f.to_path_buf()); } }, &mut Some(&mut dirs));
-            out.read_all &= ok;
-            watched.extend(dirs.into_iter().chain(files));
-        }
-        // A path without a signature is kept (as absent) only when it is a symlink the walk could
-        // have read as empty; any other input that vanished under the walk is never memoized.
-        let watch: Option<Vec<_>> = watched.into_iter().map(|p| match sig(&p) {
-            Some(s) => Some((p, Some(s))),
-            None => (!p.extension().is_some_and(|x| x == "lean" || x == "olean")
-                && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())).then_some((p, None)),
-        }).collect();
-        if let Some(watch) = watch.filter(|w| out.read_all && w.iter().all(|(_, s)| s.as_ref().is_none_or(|s| crate::module_builder::olean_stat_sig_trusted_at(s, started)))) {
-            if let Ok(mut m) = memo.lock() { if m.len() >= 64 { m.clear(); } m.insert(roots, (watch, out.clone())); }
+        let mut out = SourceImports { read_all: true, ..Default::default() };
+        for root in roots {
+            let hit = memo.lock().ok().and_then(|m| m.get(root).cloned()).filter(|(watch, _)| watch.iter().all(|(p, s)| sig(p) == *s));
+            let one = match hit {
+                Some((_, one)) => one,
+                None => {
+                    #[cfg(test)]
+                    SOURCE_IMPORT_WALKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    #[cfg(test)]
+                    SOURCE_IMPORT_WALKS_ON_THREAD.with(|c| c.set(c.get() + 1));
+                    let mut one = SourceImports::default();
+                    // The trust window is this root's: its signatures count from when its own read began.
+                    let started = crate::zygote::wall_clock_ns();
+                    let (mut ok, mut dirs, mut files) = (true, Vec::new(), Vec::new());
+                    ok &= walk_lean_names_watched(root, &mut |f, _| { ok &= one.add_file(f); if f.extension().is_some_and(|e| e == "lean") { files.push(f.to_path_buf()); } }, &mut Some(&mut dirs));
+                    one.read_all = ok;
+                    // A path without a signature is kept (as absent) only when it is a symlink the
+                    // walk could have read as empty; any other input that vanished under the walk
+                    // is never memoized.
+                    let watch: Option<Watch> = dirs.into_iter().chain(files).map(|p| match sig(&p) {
+                        Some(s) => Some((p, Some(s))),
+                        None => (!p.extension().is_some_and(|x| x == "lean" || x == "olean")
+                            && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())).then_some((p, None)),
+                    }).collect();
+                    if let Some(watch) = watch.filter(|w| one.read_all && w.iter().all(|(_, s)| s.as_ref().is_none_or(|s| crate::module_builder::olean_stat_sig_trusted_at(s, started)))) {
+                        if let Ok(mut m) = memo.lock() { if m.len() >= 64 { m.clear(); } m.insert(root.to_path_buf(), (watch, one.clone())); }
+                    }
+                    one
+                }
+            };
+            out.rels.extend(one.rels);
+            out.heads.extend(one.heads);
+            out.read_all &= one.read_all;
         }
         out
     }
@@ -8923,8 +8933,8 @@ pub(super) static SOURCE_IMPORT_WALKS: std::sync::atomic::AtomicUsize = std::syn
 
 #[cfg(test)]
 thread_local! {
-    /// The walks `SourceImports::of_packages` ran on this thread: exact while other tests walk in
-    /// parallel, which the process-wide count is not.
+    /// The root walks (one per memo miss) `SourceImports::of_packages` ran on this thread: exact
+    /// while other tests walk in parallel, which the process-wide count is not.
     pub(super) static SOURCE_IMPORT_WALKS_ON_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -16544,6 +16554,79 @@ mod tests {
         fs::write(modular.join("A.lean"), "import Foo\n")?;
         std::os::unix::fs::symlink(outside.join("missing.lean"), modular.join("B.lean"))?;
         assert!(!SourceImports::of_packages([modular.as_path()]).read_all, "a dangling module file is unknown");
+        Ok(())
+    }
+
+    /// Two aged package roots under a fresh temp dir, `a` importing `Foo` and `b` importing `Bar`.
+    fn two_source_roots(tag: &str) -> Result<(TempDirGuard, PathBuf, PathBuf)> {
+        let base = TempDirGuard(std::env::temp_dir().join(format!("tl-{tag}-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        let (a, b) = (base.0.join("a"), base.0.join("b"));
+        fs::create_dir_all(&a)?;
+        fs::create_dir_all(&b)?;
+        fs::write(a.join("A.lean"), "import Foo\n")?;
+        fs::write(b.join("B.lean"), "import Bar\n")?;
+        std::thread::sleep(std::time::Duration::from_millis(2300));
+        Ok((base, a, b))
+    }
+
+    /// The memo is keyed per package root and a call answers the union of its roots' entries, so
+    /// a caller that grows its root set (the source-import fixpoint) walks only the roots it added.
+    #[test]
+    fn source_imports_memo_is_per_root() -> Result<()> {
+        let (_base, a, b) = two_source_roots("srcimp-per-root")?;
+        let rels = |si: &SourceImports| { let mut v: Vec<String> = si.rels.iter().filter(|r| *r != "Init").cloned().collect(); v.sort(); v };
+        let walks = || SOURCE_IMPORT_WALKS_ON_THREAD.with(|c| c.get());
+        let w0 = walks();
+        assert_eq!(rels(&SourceImports::of_packages([a.as_path()])), ["Foo"]);
+        let both = SourceImports::of_packages([a.as_path(), b.as_path()]);
+        assert!(both.read_all);
+        assert_eq!(rels(&both), ["Bar", "Foo"], "the answer is the union of the roots' imports");
+        assert_eq!(rels(&SourceImports::of_packages([a.as_path(), b.as_path()])), ["Bar", "Foo"]);
+        assert_eq!(rels(&SourceImports::of_packages([b.as_path()])), ["Bar"]);
+        assert_eq!(walks() - w0, 2, "each root is walked once, whichever root set asks for it");
+        Ok(())
+    }
+
+    /// A root the walk cannot read fully makes the union incomplete without poisoning a sibling:
+    /// that root is never memoized, and the sibling's entry still answers.
+    #[cfg(unix)]
+    #[test]
+    fn source_imports_union_read_all_and_isolation() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (_base, a, b) = two_source_roots("srcimp-isolation")?;
+        fs::create_dir_all(b.join("Locked"))?;
+        fs::write(b.join("Locked/C.lean"), "import Baz\n")?;
+        let walks = || SOURCE_IMPORT_WALKS_ON_THREAD.with(|c| c.get());
+        assert!(SourceImports::of_packages([a.as_path()]).read_all);
+        fs::set_permissions(b.join("Locked"), fs::Permissions::from_mode(0o000))?;
+        let denied = fs::read_dir(b.join("Locked")).is_err();
+        let both = SourceImports::of_packages([a.as_path(), b.as_path()]);
+        fs::set_permissions(b.join("Locked"), fs::Permissions::from_mode(0o755))?;
+        if !denied {
+            eprintln!("SKIP source_imports_union_read_all_and_isolation: chmod 0o000 does not make a directory unreadable here (running as root?)");
+            return Ok(());
+        }
+        assert!(!both.read_all, "one incomplete root makes the union incomplete");
+        let w = walks();
+        assert!(SourceImports::of_packages([a.as_path()]).read_all);
+        assert_eq!(walks() - w, 0, "the sibling's entry still answers");
+        Ok(())
+    }
+
+    /// The stat trust window holds per root: an aged root is memoized beside a fresh one, and only
+    /// the fresh one is walked again.
+    #[test]
+    fn source_imports_fresh_root_never_memoized_per_root() -> Result<()> {
+        let (base, a, _b) = two_source_roots("srcimp-fresh")?;
+        let fresh = base.0.join("fresh");
+        fs::create_dir_all(&fresh)?;
+        fs::write(fresh.join("C.lean"), "import Baz\n")?;
+        let walks = || SOURCE_IMPORT_WALKS_ON_THREAD.with(|c| c.get());
+        let w0 = walks();
+        SourceImports::of_packages([a.as_path(), fresh.as_path()]);
+        assert_eq!(walks() - w0, 2, "both roots are walked");
+        SourceImports::of_packages([a.as_path(), fresh.as_path()]);
+        assert_eq!(walks() - w0, 3, "the aged root is memoized, the fresh one is walked again");
         Ok(())
     }
 
