@@ -639,8 +639,9 @@ mod check_ownership {
     }
 
     /// A cached row that no longer deserializes heals like one that no longer validates: the
-    /// read warns, deletes the row and answers a miss, so the resolve falls through to a
-    /// fresh spawn. Real SQLite errors stay fatal; this covers only the row's own JSON.
+    /// store's read is pure and names it unreadable, and the resolvers' read warns, deletes
+    /// the row and answers a miss, so the resolve falls through to a fresh spawn. Real
+    /// SQLite errors stay fatal; this covers only the row's own bytes.
     #[test]
     fn an_unreadable_cached_lake_env_row_heals_to_a_miss() -> Result<()> {
         let fixture_root = crate::pack::tests::session_fixture_root();
@@ -649,20 +650,33 @@ mod check_ownership {
         let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
         let store = TurboStore::open(Some(&dir.join("store")))?;
         store.put_lake_env_raw_for_tests("k", "{not json")?;
+        // The store's read names the row unreadable, with the exact bytes it read, and
+        // leaves it: the heal is the resolvers' to make.
         assert!(
-            store.get_lake_env("k", &dir)?.is_none(),
+            matches!(
+                store.get_lake_env("k")?,
+                LakeEnvRowRead::Unreadable { raw: Some(ref b), .. } if b.as_slice() == b"{not json"
+            ),
+            "the store's read must name an unparsable row unreadable, with its bytes"
+        );
+        assert!(
+            store.lake_env_row_bytes_for_tests("k")?.is_some(),
+            "the store's read must not delete the row"
+        );
+        assert!(
+            read_lake_env_row(&store, "k", &dir)?.is_none(),
             "an unreadable row must read as a miss, not an error"
         );
         assert!(
             store.lake_env_row_bytes_for_tests("k")?.is_none(),
-            "the unreadable row must be DELETED by the read, not skipped"
+            "the unreadable row must be DELETED by the resolvers' read, not skipped"
         );
         // A row whose value is not UTF-8 text heals the same way: the byte-tolerant read
-        // warns, deletes by byte compare (a string compare never matches a BLOB), and
-        // answers a miss.
+        // names it, the resolvers' read deletes it by byte compare (a string compare never
+        // matches a BLOB), and answers a miss.
         store.put_lake_env_bytes_for_tests("kb", b"\xff\xfe-not-utf8")?;
         assert!(
-            store.get_lake_env("kb", &dir)?.is_none(),
+            read_lake_env_row(&store, "kb", &dir)?.is_none(),
             "a non-UTF-8 BLOB row must read as a miss, not an error"
         );
         assert!(
@@ -676,8 +690,7 @@ mod check_ownership {
             "{\"LEAN_PATH\":\"/abs\",\"LEAN_SRC_PATH\":\"/src\",\"LD_LIBRARY_PATH\":\"/ld\"}",
         )?;
         assert_eq!(
-            store
-                .get_lake_env("ctl", &dir)?
+            read_lake_env_row(&store, "ctl", &dir)?
                 .and_then(|row| row.cache_form_lean_path().map(str::to_owned))
                 .as_deref(),
             Some("/abs"),
@@ -870,7 +883,8 @@ mod check_ownership {
         );
         let row = fx
             .store
-            .get_lake_env(&fx.key, &fx.dir)?
+            .get_lake_env(&fx.key)?
+            .into_hit()
             .expect("the resolve cached a row");
         assert!(
             row.cache_form_map()["LEAN_PATH"]
@@ -975,7 +989,7 @@ mod check_ownership {
         let msg = format!("{err:#}");
         assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
         assert!(
-            fx.store.get_lake_env(&fx.key, &fx.dir)?.is_none(),
+            fx.store.get_lake_env(&fx.key)?.is_miss(),
             "the invalid cached row must be discarded by the failed resolve"
         );
         // With a caller LEAN_PATH: the same rejection on a bad HIT. The bad row is
@@ -991,7 +1005,7 @@ mod check_ownership {
             "{err:#}"
         );
         assert!(
-            fx.store.get_lake_env(&fx.key, &fx.dir)?.is_none(),
+            fx.store.get_lake_env(&fx.key)?.is_miss(),
             "the caller-set heal must also discard the invalid row"
         );
         Ok(())
@@ -1020,7 +1034,8 @@ mod check_ownership {
         );
         let row = fx
             .store
-            .get_lake_env(&fx.key, &fx.dir)?
+            .get_lake_env(&fx.key)?
+            .into_hit()
             .expect("the heal must re-seed the cache from the fresh spawn");
         assert!(
             std::env::split_paths(&row.cache_form_map()["LEAN_PATH"]).all(|p| p.is_absolute()),
@@ -1157,7 +1172,8 @@ mod check_ownership {
         );
         let row = fx
             .store
-            .get_lake_env(&fx.key, &fx.dir)?
+            .get_lake_env(&fx.key)?
+            .into_hit()
             .expect("the LD heal must re-seed the cache from the fresh spawn");
         assert!(
             std::env::split_paths(&row.cache_form_map()["LD_LIBRARY_PATH"])
@@ -1207,7 +1223,8 @@ mod check_ownership {
         );
         let row = fx
             .store
-            .get_lake_env(&fx.key, &fx.dir)?
+            .get_lake_env(&fx.key)?
+            .into_hit()
             .expect("the keyless heal must re-seed the cache from the fresh spawn");
         for var in ["LEAN_PATH", "LEAN_SRC_PATH", "LD_LIBRARY_PATH"] {
             assert!(
@@ -1510,7 +1527,7 @@ mod check_ownership {
         // No resolve has run yet, so neither store holds anything; the remove is a belt.
         let _ = fs::remove_file(&fx.shm_env_path);
         assert!(
-            store.get_lake_env(key, dir)?.is_none(),
+            store.get_lake_env(key)?.is_miss(),
             "fixture: the first resolve must start from an empty cache"
         );
         std::env::set_var("LEAN_PATH", &caller_dir);
@@ -1522,7 +1539,8 @@ mod check_ownership {
             served["LEAN_PATH"]
         );
         let row = store
-            .get_lake_env(key, dir)?
+            .get_lake_env(key)?
+            .into_hit()
             .expect("the fresh resolve must store the raw env");
         assert!(
             !std::env::split_paths(&row.cache_form_map()["LEAN_PATH"]).any(|p| p == caller_dir),
@@ -1583,7 +1601,8 @@ mod check_ownership {
             "the healed serve carries this process's override, never the planted value"
         );
         let reseeded = store
-            .get_lake_env(key, dir)?
+            .get_lake_env(key)?
+            .into_hit()
             .expect("the heal must re-seed the cache from the fresh spawn");
         assert!(
             !reseeded.cache_form_map().contains_key("LEAN_STACK_SIZE_KB"),
@@ -1610,12 +1629,12 @@ mod check_ownership {
         // row back.
         let _ = fs::remove_file(&fx.shm_env_path);
         assert!(
-            fx.store.get_lake_env(&fx.key, &fx.dir)?.is_none(),
+            fx.store.get_lake_env(&fx.key)?.is_miss(),
             "fixture: the cache must start empty"
         );
         resolve_and_warm_after_build(&mut fx.store, &fx.dir);
         assert!(
-            fx.store.get_lake_env(&fx.key, &fx.dir)?.is_some(),
+            fx.store.get_lake_env(&fx.key)?.into_hit().is_some(),
             "a daemon-disabled build must still leave the env row for the store-backed readers"
         );
         Ok(())
@@ -3090,7 +3109,7 @@ mod check_ownership {
                 env["LD_LIBRARY_PATH"]
             );
             assert!(
-                fx.store.get_lake_env(&key, &dir)?.is_none(),
+                fx.store.get_lake_env(&key)?.is_miss(),
                 "a spawn that skipped a declared dir must not leave a SQLite row"
             );
             assert!(
@@ -3157,7 +3176,7 @@ mod check_ownership {
             env["LD_LIBRARY_PATH"]
         );
         assert!(
-            fx.store.get_lake_env(&key, &dir)?.is_none(),
+            fx.store.get_lake_env(&key)?.is_miss(),
             "a spawn that skipped a declared dir must not leave a SQLite row"
         );
         assert!(

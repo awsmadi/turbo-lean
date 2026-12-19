@@ -955,6 +955,88 @@ impl CachedLakeEnvRow {
     }
 }
 
+/// What a `lake_env_cache` read found (`TurboStore::get_lake_env`). The read is pure: it
+/// names an unreadable row and leaves it, and the resolvers decide what that costs
+/// (`read_lake_env_row`), so the one heal lives beside the resolver's other heal instead of
+/// inside a getter.
+pub(crate) enum LakeEnvRowRead {
+    Miss,
+    Hit(CachedLakeEnvRow),
+    /// The row exists but cannot be read (NULL, not UTF-8, unparsable JSON). `raw` is the
+    /// exact bytes read (None for the schema-impossible NULL), so the heal's byte-compare
+    /// delete names exactly the row that was read; `cause` says why it is unreadable.
+    Unreadable { raw: Option<Vec<u8>>, cause: String },
+}
+
+impl LakeEnvRowRead {
+    /// Test-only: the row a read found, when it found a readable one.
+    #[cfg(test)]
+    pub(crate) fn into_hit(self) -> Option<CachedLakeEnvRow> {
+        match self {
+            Self::Hit(row) => Some(row),
+            Self::Miss | Self::Unreadable { .. } => None,
+        }
+    }
+    /// Test-only: true when no row exists under the key at all.
+    #[cfg(test)]
+    pub(crate) fn is_miss(&self) -> bool {
+        matches!(self, Self::Miss)
+    }
+}
+
+/// The resolvers' row read: an unreadable row is healed (`heal_lake_env_row`) and reads as
+/// a miss, so the resolve falls through to a fresh spawn and only a real SQLite failure
+/// propagates. Both store-backed readers (the resolver tiers and the remote-path read) go
+/// through it, so they share one error policy.
+pub(crate) fn read_lake_env_row(
+    store: &TurboStore,
+    key: &str,
+    dir: &Path,
+) -> Result<Option<CachedLakeEnvRow>> {
+    Ok(match store.get_lake_env(key)? {
+        LakeEnvRowRead::Miss => None,
+        LakeEnvRowRead::Hit(row) => Some(row),
+        LakeEnvRowRead::Unreadable { raw, cause } => {
+            heal_lake_env_row(store, key, dir, "unreadable", raw.as_deref(), &cause);
+            None
+        }
+    })
+}
+
+/// The resolvers' ONE warn-and-delete for a row they will not serve: an unreadable one
+/// (`read_lake_env_row`) or a readable one that fails validation (the SQLite tier), with
+/// `adjective` naming which. It compares and deletes exactly the BYTES that were read, so a
+/// concurrent writer's fresh row is never taken, and names the cause (`dir` names the
+/// project, where the hashed key would tell a reader nothing). A row with no bytes to
+/// compare (`raw: None`, the schema-impossible NULL) is warned and served as a miss but
+/// LEFT IN PLACE: byte-compare-or-miss is the whole delete rule, and a second delete shape
+/// would be a second rule to keep precise. A delete failure is a note, never an error: the
+/// caller serves the miss either way.
+fn heal_lake_env_row(
+    store: &TurboStore,
+    key: &str,
+    dir: &Path,
+    adjective: &str,
+    raw: Option<&[u8]>,
+    cause: &str,
+) {
+    let drop_note = match raw {
+        Some(bytes) => match store.delete_lake_env(key, bytes) {
+            Ok(()) => String::new(),
+            Err(del) => {
+                format!("; the row could not be deleted and will be re-read: {del:#}")
+            }
+        },
+        None => "; the row holds no bytes to compare, so it is left in place and will \
+                 be re-read as a miss"
+            .to_string(),
+    };
+    eprintln!(
+        "[turbo-lean] warning: discarding an {adjective} cached Lake env for `{}`: {cause}{drop_note}",
+        dir.display()
+    );
+}
+
 /// The exact key set `spawn_lake_env_with_pairs` produces: the three search-path variables
 /// plus `ToolchainExecutables::apply_env`'s tool pins. A row carrying any other key heals
 /// like a keyless one, since the serve-side sanitize/apply overwrite only their own keys
@@ -1071,7 +1153,7 @@ fn resolve_env_tiers(
     let shm_env_path = lake_env_shm_path(store, key);
     let key = key.as_str();
 
-    if let Some(row) = store.get_lake_env(key, canon_dir)? {
+    if let Some(row) = read_lake_env_row(store, key, canon_dir)? {
         let CachedLakeEnvRow {
             map: cached,
             raw_json,
@@ -1084,11 +1166,14 @@ fn resolve_env_tiers(
             Err(e) => {
                 // Self-healing: a row that stopped validating is discarded and the resolve
                 // falls through.
-                eprintln!(
-                    "[turbo-lean] warning: discarding an invalid cached Lake env for `{}`: {e:#}",
-                    canon_dir.display()
+                heal_lake_env_row(
+                    store,
+                    key,
+                    canon_dir,
+                    "invalid",
+                    Some(raw_json.as_bytes()),
+                    &format!("{e:#}"),
                 );
-                let _ = store.delete_lake_env(key, raw_json.as_bytes());
             }
         }
     }
@@ -1467,8 +1552,9 @@ pub(crate) fn resolve_remote_lean_path_from_cache_form(
 /// row (when the store opened warm) feeding the resolve above. The bool is "the checked row
 /// contributed to a resolve that succeeded". The key derives as the row's writer derived it
 /// (`absolute_project_dir`); a dir the rule rejects answers no-hit plus the sentinel, with
-/// the cause printed. A row that fails to parse heals to `None` inside `get_lake_env`, so
-/// an `Err` here is a real SQLite failure and propagates.
+/// the cause printed. A row the store reads as unreadable is healed by the resolvers' one
+/// heal (`read_lake_env_row`) and reads as no cached path, so an `Err` here is a real
+/// SQLite failure and propagates.
 pub(crate) fn remote_lean_path_from_store(
     store: &TurboStore,
     canon_dir: &Path,
@@ -1486,8 +1572,7 @@ pub(crate) fn remote_lean_path_from_store(
     };
     let cached_lean_path = if db_warm_on_open {
         let project_key = LakeEnvKey::for_dir(&canon_dir);
-        store
-            .get_lake_env(project_key.as_str(), &canon_dir)?
+        read_lake_env_row(store, project_key.as_str(), &canon_dir)?
             .as_ref()
             .and_then(|row| row.cache_form_lean_path().map(str::to_owned))
     } else {

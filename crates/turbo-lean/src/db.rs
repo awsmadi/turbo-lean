@@ -1654,14 +1654,15 @@ impl TurboStore {
         hasher.finalize().to_hex().to_string()
     }
 
-    /// `project_dir` names the project in the heal warning, where the opaque
-    /// hashed key would tell a reader nothing; the lookup itself stays by
-    /// `project_key` alone.
+    /// A PURE read of a project's cached Lake env row: an unreadable one (NULL, not UTF-8,
+    /// unparsable JSON) is named and left in place (`LakeEnvRowRead::Unreadable`), and the
+    /// resolvers decide what it costs (`lake_build::read_lake_env_row`, the one heal). Only a
+    /// real SQLite failure is an `Err`.
     pub(crate) fn get_lake_env(
         &self,
         project_key: &str,
-        project_dir: &Path,
-    ) -> Result<Option<crate::lake_build::CachedLakeEnvRow>> {
+    ) -> Result<crate::lake_build::LakeEnvRowRead> {
+        use crate::lake_build::LakeEnvRowRead;
         // CAST so a BLOB, INTEGER or REAL row reads as its bytes: a plain String read fails
         // with a column-type error that `.optional()` keeps, which the heal could never
         // reach.
@@ -1674,85 +1675,41 @@ impl TurboStore {
             )
             .optional()?;
         let bytes = match env_bytes {
-            None => return Ok(None),
+            None => return Ok(LakeEnvRowRead::Miss),
             Some(None) => {
                 // Unreachable under the current schema (`env_json` is declared NOT NULL);
-                // kept as a warn-and-miss in case an older or foreign writer ever leaves a
-                // NULL. No delete: the heal's ONE delete rule is the byte compare, and a
-                // row with no bytes has nothing for that rule to name.
-                self.warn_and_heal_lake_env_row(
-                    project_key,
-                    project_dir,
-                    None,
-                    "the stored value is NULL",
-                );
-                return Ok(None);
+                // read as unreadable in case an older or foreign writer ever leaves a NULL.
+                // There are no bytes for the heal's byte-compare delete to name.
+                return Ok(LakeEnvRowRead::Unreadable {
+                    raw: None,
+                    cause: "the stored value is NULL".to_string(),
+                });
             }
             Some(Some(b)) => b,
         };
-        // Non-UTF-8 bytes heal like an unparsable row (below), through the one
-        // warn-and-delete helper.
+        // Non-UTF-8 bytes read as unreadable like an unparsable row (below).
         let env_json = match String::from_utf8(bytes) {
             Ok(s) => s,
             Err(e) => {
-                let raw = e.into_bytes();
-                self.warn_and_heal_lake_env_row(
-                    project_key,
-                    project_dir,
-                    Some(&raw),
-                    "the stored value is not UTF-8 text",
-                );
-                return Ok(None);
+                return Ok(LakeEnvRowRead::Unreadable {
+                    raw: Some(e.into_bytes()),
+                    cause: "the stored value is not UTF-8 text".to_string(),
+                });
             }
         };
-        match serde_json::from_str::<std::collections::HashMap<String, String>>(&env_json) {
-            Ok(map) => Ok(Some(crate::lake_build::CachedLakeEnvRow::from_cache(
-                map, env_json,
-            ))),
-            Err(e) => {
-                // A row that no longer deserializes heals like one that no longer
-                // validates: warn, drop it, and let the resolve fall through to a fresh
-                // spawn. Only real SQLite errors stay fatal.
-                self.warn_and_heal_lake_env_row(
-                    project_key,
-                    project_dir,
-                    Some(env_json.as_bytes()),
-                    &e.to_string(),
-                );
-                Ok(None)
-            }
-        }
-    }
-
-    /// The heal's ONE warn-and-delete (all three unreadable-row arms above run it, so the
-    /// wording and the delete rule cannot drift): compare-and-delete exactly the BYTES that
-    /// were read, so a concurrent writer's fresh row is never taken, and name the cause. A
-    /// row with no bytes to compare (`raw: None`, the schema-impossible NULL) is warned and
-    /// served as a miss but LEFT IN PLACE: byte-compare-or-miss is the whole delete rule,
-    /// and a second delete shape would be a second rule to keep precise. A delete failure
-    /// is a note, never an error: the caller serves the miss either way.
-    fn warn_and_heal_lake_env_row(
-        &self,
-        project_key: &str,
-        project_dir: &Path,
-        raw: Option<&[u8]>,
-        cause: &str,
-    ) {
-        let drop_note = match raw {
-            Some(bytes) => match self.delete_lake_env(project_key, bytes) {
-                Ok(()) => String::new(),
-                Err(del) => {
-                    format!("; the row could not be deleted and will be re-read: {del:#}")
-                }
+        Ok(
+            match serde_json::from_str::<std::collections::HashMap<String, String>>(&env_json) {
+                Ok(map) => LakeEnvRowRead::Hit(crate::lake_build::CachedLakeEnvRow::from_cache(
+                    map, env_json,
+                )),
+                // A row that no longer deserializes heals like one that no longer validates:
+                // the resolver drops it and falls through to a fresh spawn.
+                Err(e) => LakeEnvRowRead::Unreadable {
+                    raw: Some(env_json.into_bytes()),
+                    cause: e.to_string(),
+                },
             },
-            None => "; the row holds no bytes to compare, so it is left in place and will \
-                     be re-read as a miss"
-                .to_string(),
-        };
-        eprintln!(
-            "[turbo-lean] warning: discarding an unreadable cached Lake env for `{}`: {cause}{drop_note}",
-            project_dir.display()
-        );
+        )
     }
 
     /// Takes the cache-form newtype, never a bare map: only the resolver's spawn and
@@ -9992,7 +9949,7 @@ mod tests {
 
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
         let key1 = TurboStore::compute_lake_env_key(&proj_dir);
-        assert!(store.get_lake_env(&key1, &proj_dir)?.is_none());
+        assert!(store.get_lake_env(&key1)?.is_miss());
         // All three spawn keys: `cache_form_lean_path` below runs the form check, which
         // requires them present and non-empty (a keyless row heals instead of serving).
         store.put_lake_env(
@@ -10005,14 +9962,15 @@ mod tests {
         )?;
         assert_eq!(
             store
-                .get_lake_env(&key1, &proj_dir)?
+                .get_lake_env(&key1)?
+                .into_hit()
                 .and_then(|row| row.cache_form_lean_path().map(str::to_owned)),
             Some("/tmp/test/lib".to_string())
         );
 
         fs::write(proj_dir.join("lakefile.lean"), "import Lake\n-- modified\n")?;
         let key2 = TurboStore::compute_lake_env_key(&proj_dir);
-        assert!(key1 != key2 && store.get_lake_env(&key2, &proj_dir)?.is_none());
+        assert!(key1 != key2 && store.get_lake_env(&key2)?.is_miss());
         let _ = fs::remove_dir_all(&tmp_dir);
         Ok(())
     }
@@ -12840,7 +12798,7 @@ mod tests {
         let uv: i64 = migrated.conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
         assert_eq!(uv, STATE_DB_SCHEMA_VERSION);
         assert!(
-            migrated.get_lake_env("proj_v8", Path::new("/test/proj_v8"))?.is_some(),
+            migrated.get_lake_env("proj_v8")?.into_hit().is_some(),
             "v8 -> v9 keeps non-authority caches"
         );
         let n: i64 = migrated.conn.query_row("SELECT COUNT(*) FROM kernel_replayed_oleans_auth", [], |r| r.get(0))?;
@@ -12917,7 +12875,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))?;
         assert_eq!(uv, STATE_DB_SCHEMA_VERSION);
-        assert!(migrated.get_lake_env("proj_v7", Path::new("/test/proj_v7"))?.is_none());
+        assert!(migrated.get_lake_env("proj_v7")?.is_miss());
         assert!(migrated
             .batch_get_file_splits(&["split_v7".to_string()])?
             .is_empty());
