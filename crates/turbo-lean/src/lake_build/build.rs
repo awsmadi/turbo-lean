@@ -2219,7 +2219,7 @@ impl BuildCoverage {
 /// best-effort warm the local zygote daemon from it.
 ///
 /// The resolve runs on every publishing build, NOT only when the daemon is
-/// enabled: `resolve_or_share_lake_env` is what writes the project's env row
+/// enabled: `resolve_lake_env_for_dir` is what writes the project's env row
 /// into the cache, so a daemon-disabled build with a RESOLVABLE CALLER ENV
 /// still leaves that row for the readers that resolve from the cache instead
 /// of spawning Lake (a bad caller `LEAN_PATH` refuses before any side effect,
@@ -2254,7 +2254,7 @@ pub(crate) fn resolve_and_warm_after_build(store: &mut TurboStore, project_dir: 
             return;
         }
     };
-    match resolve_or_share_lake_env(store, &canon_dir) {
+    match resolve_lake_env_for_dir(store, &canon_dir) {
         Ok(ev) => {
             if !crate::zygote::daemon_disabled() {
                 pack::warm_local_zygote_daemon_nonblocking(store, &ev);

@@ -1147,15 +1147,17 @@ fn validated_lake_env(map: HashMap<String, String>) -> Result<ValidatedLakeEnv> 
 /// persists unvalidated, and an invalid row or shm file is discarded with a warning so the
 /// resolve falls through to the spawn, whose own validation is the floor. The returned map
 /// is served; what persists is always the raw cache form. The bool is "the SQLite tier
-/// answered", `resolve_lake_env`'s public hit flag.
+/// answered", `resolve_lake_env`'s public hit flag. The row key is cut HERE, from the dir
+/// it resolves (`LakeEnvKey::for_dir`), so the two wrappers share every step after their
+/// caller read and neither can hand the tiers a key for another dir.
 fn resolve_env_tiers(
     store: &TurboStore,
     canon_dir: &ProjectDir,
-    key: &LakeEnvKey,
     // Read once by the wrapper before any side effect, so a bad caller LEAN_PATH refuses
     // before anything is mutated.
     caller_lp: Option<&str>,
 ) -> Result<(HashMap<String, String>, bool)> {
+    let key = &LakeEnvKey::for_dir(canon_dir);
     let shm_env_path = lake_env_shm_path(store, key);
 
     if let Some(row) = read_lake_env_row(store, key, canon_dir)? {
@@ -1247,20 +1249,21 @@ pub(crate) fn resolve_lake_env(
     // The mint: the key and every tier read this one spelling (`ProjectDir`).
     let canon_dir = absolute_project_dir(project_dir)?;
     let _ = auto_hardlink_worktree_oleans_from_main_repo(&canon_dir);
-    let project_key = LakeEnvKey::for_dir(&canon_dir);
-    resolve_env_tiers(store, &canon_dir, &project_key, caller_lp.as_deref())
+    resolve_env_tiers(store, &canon_dir, caller_lp.as_deref())
 }
 
-/// The resolve for a caller that already holds a minted dir (the post-build warm). The key
-/// is cut here, from that dir, so it always names this dir's own row. It answers the map
-/// alone: the tiers' hit flag has no reader on this path.
-pub(crate) fn resolve_or_share_lake_env(
+/// The resolve for a caller that already holds a minted dir (the post-build warm). It answers
+/// the map alone: the tiers' hit flag has no reader on this path. Both resolvers are thin
+/// wrappers over `resolve_env_tiers`, which owns the key cut and every tier, so the two can
+/// differ only in what runs BEFORE the tiers. `resolve_lake_env` does not call this one,
+/// because its caller read must come before its hardlink and this function reads the caller's
+/// value itself: a call through here would read it a second time, after the worktree mutation.
+pub(crate) fn resolve_lake_env_for_dir(
     store: &TurboStore,
     canon_dir: &ProjectDir,
 ) -> Result<HashMap<String, String>> {
     let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
-    let key = LakeEnvKey::for_dir(canon_dir);
-    Ok(resolve_env_tiers(store, canon_dir, &key, caller_lp.as_deref())?.0)
+    Ok(resolve_env_tiers(store, canon_dir, caller_lp.as_deref())?.0)
 }
 
 /// Ignore executable/PATH values from cached or project-provided Lake environments.

@@ -879,7 +879,7 @@ mod check_ownership {
             "fixture: the project lib dir must not exist yet (the fresh-clone shape)"
         );
         let _ = fs::remove_file(&fx.shm_env_path);
-        let served = resolve_or_share_lake_env(&fx.store, &absolute_project_dir(&fx.dir)?)?;
+        let served = resolve_lake_env_for_dir(&fx.store, &absolute_project_dir(&fx.dir)?)?;
         assert!(
             std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == fx.lib),
             "the served env must carry the unbuilt project lib dir: {}",
@@ -1521,7 +1521,7 @@ mod check_ownership {
     /// (no-caller) resolve is a hit that serves without it.
     #[cfg(unix)]
     #[test]
-    fn resolve_or_share_caches_the_raw_env_not_the_caller_merged_one() -> Result<()> {
+    fn resolve_lake_env_for_dir_caches_the_raw_env_not_the_caller_merged_one() -> Result<()> {
         let Some(fx) = HealFixture::with_extra_unsets("rawput", &["LEAN_STACK_SIZE_KB"])? else {
             return Ok(());
         };
@@ -1535,7 +1535,7 @@ mod check_ownership {
             "fixture: the first resolve must start from an empty cache"
         );
         std::env::set_var("LEAN_PATH", &caller_dir);
-        let served = resolve_or_share_lake_env(store, &canon)?;
+        let served = resolve_lake_env_for_dir(store, &canon)?;
         std::env::remove_var("LEAN_PATH");
         assert!(
             std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == caller_dir),
@@ -1551,7 +1551,7 @@ mod check_ownership {
             "the stored env must not carry the caller entry: {}",
             row.cache_form_map()["LEAN_PATH"]
         );
-        let served2 = resolve_or_share_lake_env(store, &canon)?;
+        let served2 = resolve_lake_env_for_dir(store, &canon)?;
         assert!(
             !std::env::split_paths(&served2["LEAN_PATH"]).any(|p| p == caller_dir),
             "a no-caller hit must not serve the earlier caller's entry: {}",
@@ -1570,7 +1570,7 @@ mod check_ownership {
             "with no override the serve must apply the default stack size"
         );
         let _restore_stack2 = crate::pack::tests::ScopedEnvVar::set("LEAN_STACK_SIZE_KB", "999999");
-        let served3 = resolve_or_share_lake_env(store, &canon)?;
+        let served3 = resolve_lake_env_for_dir(store, &canon)?;
         assert_eq!(
             served3.get("LEAN_STACK_SIZE_KB").map(String::as_str),
             Some("999999"),
@@ -2745,7 +2745,7 @@ mod check_ownership {
             crate::module_builder::ToolchainExecutables::resolve(&dir, &detect_toolchain(&dir))?;
         let (cached, hit) = resolve_lake_env(&store, &dir)?;
         assert!(hit);
-        let shared = resolve_or_share_lake_env(&store, &absolute_project_dir(&dir)?)?;
+        let shared = resolve_lake_env_for_dir(&store, &absolute_project_dir(&dir)?)?;
         for env in [cached, shared] {
             assert_eq!(env["PATH"], tools.path());
             for (name, path) in [
@@ -3243,7 +3243,7 @@ mod check_ownership {
         if std::env::var_os("TURBO_TEST_MISSING_LEAN").is_some() {
             for err in [
                 resolve_lake_env(&store, &project).unwrap_err(),
-                resolve_or_share_lake_env(&store, &canon).unwrap_err(),
+                resolve_lake_env_for_dir(&store, &canon).unwrap_err(),
             ] {
                 assert!(
                     err.to_string().contains("fail-closed toolchain gate"),
@@ -3261,7 +3261,7 @@ mod check_ownership {
                 store.delete_lake_env(key.as_str(), &bytes)?;
             }
             let _ = fs::remove_file(lake_env_shm_path(&store, &key));
-            let shared = resolve_or_share_lake_env(&store, &canon)?;
+            let shared = resolve_lake_env_for_dir(&store, &canon)?;
             let prefix = fs::read_to_string(root.join("prefix"))?;
             for env in [&env, &shared] {
                 assert_eq!(env["LAKE"], format!("{}/bin/lake", prefix.trim()));
