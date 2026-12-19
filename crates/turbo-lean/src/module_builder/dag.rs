@@ -9187,6 +9187,39 @@ pub(crate) fn ensure_lake_may_load_workspace(cfg: &ProjectConfig) -> Result<()> 
     Ok(())
 }
 
+/// The remedy the trusted stock-lake guard names when it refuses a package it never read.
+pub(crate) const UNREAD_LAKE_PACKAGE_REMEDY: &str =
+    "fetch the workspace's dependencies first, or verify it with `--mode untrusted`, which builds in the sandbox";
+
+/// The trusted stock-lake guard: [`ensure_lake_may_load_workspace`], plus every manifest entry
+/// must be a package the resolve read. Lake loads every manifest entry, cloning a git entry
+/// whose directory is missing at its pinned revision first, so an entry the resolve skipped (a
+/// dependency not fetched yet, one a statement snapshot did not seed, a directory with no Lake
+/// config) would run a config the gate never classed. Only the trusted stock-lake arm calls
+/// this; the other callers of [`ensure_lake_may_load_workspace`] keep its narrower answer.
+pub(crate) fn ensure_trusted_stock_lake_read_every_package(cfg: &ProjectConfig) -> Result<()> {
+    ensure_lake_may_load_workspace(cfg)?;
+    let roots: HashSet<&Path> = cfg.dep_pkgs.iter().map(|p| p.pkg_root.as_path()).collect();
+    for mp in &cfg.manifest_packages {
+        let d = canonicalize_dir_cached(&mp.dir).unwrap_or_else(|| mp.dir.clone());
+        if roots.contains(d.as_path()) {
+            continue;
+        }
+        let why = if d.is_dir() {
+            "its package directory holds no Lake config"
+        } else {
+            "its package directory is missing (not fetched yet, or not seeded into a statement snapshot)"
+        };
+        let _ = c_abi::verify_static_lake_config(true, true, false, false);
+        anyhow::bail!(
+            "Lake would load dependency `{}` ({}), whose Lake config the gate never read: {why}; {UNREAD_LAKE_PACKAGE_REMEDY}: fail-closed static Lake config gate",
+            mp.name,
+            mp.dir.display()
+        );
+    }
+    Ok(())
+}
+
 fn resolve_project_config_impl(
     project_dir: &Path,
     is_untrusted: bool,

@@ -6528,24 +6528,23 @@ fn statement_toolchain_command(
         .join("lib");
     if !is_untrusted {
         // Lake loads every package: a workspace whose config resolves must pass the
-        // refused-dep check, and its failure is fatal. A config the static gate cannot
-        // model is the case this trusted stock-lake arm exists for (lake loads the
-        // workspace itself), so the check that needs the model is impossible rather than
-        // skipped, and is said once with the cause. `lean` and `leanc` run single files
-        // and stay outside the guard.
+        // refused-dep check, and every manifest entry must be a package the resolve read
+        // (Lake clones a missing git entry and loads its config, so an unfetched or unseeded
+        // entry would run a config the gate never classed); either failure is fatal. A
+        // config the static gate cannot model is the case this trusted stock-lake arm exists
+        // for (lake loads the workspace itself), so the check that needs the model is
+        // impossible rather than skipped, and is said once with the cause. `lean` and
+        // `leanc` run single files and stay outside the guard.
         if tool == "lake" {
             match crate::module_builder::resolve_project_config(project) {
-                Ok(cfg) => crate::module_builder::ensure_lake_may_load_workspace(&cfg)?,
+                Ok(cfg) => crate::module_builder::ensure_trusted_stock_lake_read_every_package(&cfg)?,
                 // The fallback is typed and opt-in: only the model's own can't-represent
                 // marker (attached at the can't-model sites: `unsupported_lake_field`'s
                 // fail-closed arm, the lexical guard's wrap) warns and lets the trusted
                 // stock lake run. Every unclassified failure stays fatal: I/O, permission,
-                // a malformed manifest, every soundness refusal, the refused-dep check
-                // above. An unfetched workspace is none of these: an absent manifest reads
-                // as no packages, and a manifest entry whose directory is not checked out
-                // is skipped here and by the refused-dep check, so stock lake fetches it.
-                // The test is `anyhow`'s own downcast, which finds the marker whether it is
-                // the error itself or sits under context a caller added.
+                // a malformed manifest, every soundness refusal, the checks above. The test
+                // is `anyhow`'s own downcast, which finds the marker whether it is the error
+                // itself or sits under context a caller added.
                 Err(e)
                     if e.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>()
                         .is_some() =>
@@ -17330,6 +17329,108 @@ root = "Spoof"
             "the project lean executable must not bypass standalone stock compilation"
         );
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// The trusted stock-lake guard refuses a manifest entry the resolve never read. Lake would
+    /// clone a missing git entry at its pinned revision and load its lakefile, a config the gate
+    /// never classed, while the refused-dependency check (which keys on present directories)
+    /// passes the workspace. A directory with no Lake config is refused the same way.
+    #[test]
+    fn trusted_stock_lake_refuses_an_unfetched_manifest_entry() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("unfetched_manifest_entry_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(
+            dir.join("lake-manifest.json"),
+            r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "git", "scope": "", "name": "ghost", "manifestFile": "lake-manifest.json", "inherited": false, "url": "https://example.invalid/ghost.git", "configFile": "lakefile.lean"}]}"#,
+        )?;
+        fs::write(dir.join("App.lean"), "theorem ok : True := trivial\n")?;
+        let refusal = |label: &str| -> Result<()> {
+            let cfg = crate::module_builder::resolve_project_config(&dir)?;
+            assert!(cfg.dep_pkgs.is_empty(), "{label}: the resolve skips the entry");
+            crate::module_builder::ensure_lake_may_load_workspace(&cfg)?;
+            let err = match statement_lake_command(&dir, false) {
+                Ok(_) => panic!("{label}: trusted stock lake must refuse the unread entry"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                err.contains("`ghost`")
+                    && err.contains(crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY),
+                "{label}: {err}"
+            );
+            Ok(())
+        };
+        refusal("missing package directory")?;
+        fs::create_dir_all(dir.join(".lake/packages/ghost"))?;
+        refusal("package directory with no Lake config")?;
+        Ok(())
+    }
+
+    /// The trusted head snapshot seeds only the packages the resolve read, so a dependency the
+    /// gate refused and left out (nothing imports it) is absent there while the manifest still
+    /// lists it. The refused-dependency check passes the snapshot, and Lake would clone and load
+    /// the refused config; the trusted stock-lake guard refuses it instead. The source tree,
+    /// where the refused config is present, is refused by the refused-dependency check.
+    #[test]
+    fn trusted_stock_lake_refuses_a_refused_dependency_the_snapshot_did_not_seed() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("unseeded_refused_dep_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let (proj, snap) = (dir.join("app"), dir.join("snapshot"));
+        let manifest = r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "verso", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/verso", "configFile": "lakefile.lean"}]}"#;
+        for root in [&proj, &snap] {
+            fs::create_dir_all(root.join("App"))?;
+            fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(
+                root.join("lakefile.toml"),
+                "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"verso\"\npath = \".lake/packages/verso\"\n[[lean_lib]]\nname = \"App\"\n",
+            )?;
+            fs::write(root.join("lake-manifest.json"), manifest)?;
+            fs::write(root.join("App.lean"), "import App.A\n")?;
+            fs::write(root.join("App/A.lean"), "def a := 1\n")?;
+        }
+        // A `macro` makes the gate refuse verso's lakefile, and nothing imports verso, so the
+        // trusted resolve of the source tree leaves it out.
+        let dep = proj.join(".lake/packages/verso");
+        fs::create_dir_all(dep.join("src/verso/Verso"))?;
+        fs::write(
+            dep.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage verso where\n  srcDir := \"src/verso\"\ndef «x» := 1\nmacro \"m\" : command => `(def y := 1)\n",
+        )?;
+        fs::write(dep.join("src/verso/Verso/Doc.lean"), "")?;
+        let cfg = crate::module_builder::resolve_project_config(&proj)?;
+        assert!(cfg.dep_pkgs.is_empty(), "the unimported refused dependency is left out");
+        seed_trusted_statement_dependencies(&snap, &cfg)?;
+        assert!(
+            !snap.join(".lake/packages/verso").exists(),
+            "the snapshot seeds only packages the resolve read"
+        );
+        let snap_cfg = crate::module_builder::resolve_project_config(&snap)?;
+        crate::module_builder::ensure_lake_may_load_workspace(&snap_cfg)?;
+        for (root, needle) in [
+            (&proj, "whose Lake config the gate refuses"),
+            (&snap, crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY),
+        ] {
+            let err = match statement_lake_command(root, false) {
+                Ok(_) => panic!("trusted stock lake must refuse verso in {}", root.display()),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                err.contains("`verso`") && err.contains(needle),
+                "{}: {err}",
+                root.display()
+            );
+        }
         Ok(())
     }
 
