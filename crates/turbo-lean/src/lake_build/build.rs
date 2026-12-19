@@ -2235,11 +2235,9 @@ impl BuildCoverage {
 /// knows, and its warm clause appears only when a warm was actually owed
 /// (the daemon enabled).
 pub(crate) fn resolve_and_warm_after_build(store: &mut TurboStore, project_dir: &Path) {
-    // The resolver's derivation rule (`absolute_project_dir`) runs HERE, not at the
-    // build's entry: this dir feeds the cache key, where a raw relative spelling kept on
-    // canonicalize failure would share one key across every cwd that builds it — and a
-    // refusal here (a separator-carrying project path, an unreadable cwd) is this
-    // helper's to absorb, per the doc above: the resolve never aborts a finished build.
+    // The mint (`ProjectDir`) runs HERE, not at the build's entry, so a refusal (a
+    // separator-carrying project path, an unreadable cwd) is this helper's to absorb, per
+    // the doc above: the resolve never aborts a finished build.
     // The warm clause tells the reader only what was really lost: with the daemon
     // disabled no warm was owed, so claiming one was "skipped" would read as a second
     // failure. Stderr is the whole record here — the build already printed its result,
@@ -2256,9 +2254,7 @@ pub(crate) fn resolve_and_warm_after_build(store: &mut TurboStore, project_dir: 
             return;
         }
     };
-    let canon_dir = canon_dir.as_path();
-    let env_key = TurboStore::compute_lake_env_key(canon_dir);
-    match resolve_or_share_lake_env(store, canon_dir, &env_key) {
+    match resolve_or_share_lake_env(store, &canon_dir) {
         Ok(ev) => {
             if !crate::zygote::daemon_disabled() {
                 pack::warm_local_zygote_daemon_nonblocking(store, &ev);

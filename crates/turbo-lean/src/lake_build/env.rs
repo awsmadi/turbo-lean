@@ -147,6 +147,22 @@ fn ensure_project_dir_representable(p: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A `lake_env_cache` key cut from a `ProjectDir` through the one derivation
+/// (`TurboStore::compute_lake_env_key`: the build epoch, the dir and its four config
+/// files). Buildable only from a `ProjectDir`, so a key and the raw spelling of another
+/// cwd's dir cannot name one row two ways. The store's own key parameters stay `&str`
+/// (`as_str`); the resolver side is where a key is cut, so that is where it is typed.
+pub(crate) struct LakeEnvKey(String);
+
+impl LakeEnvKey {
+    pub(crate) fn for_dir(dir: &ProjectDir) -> Self {
+        Self(TurboStore::compute_lake_env_key(dir.as_path()))
+    }
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Test-only: the raw spawn without a serve, for tests that pin the cache form itself
 /// (the contract lives on `spawn_lake_env_with_pairs`). It mints the dir it is handed, so
 /// tests reach the spawn the way a resolver does.
@@ -1018,11 +1034,11 @@ impl CacheFormLakeEnv {
 
 /// The staging filename of a project's shared Lake-env copy, the one place the format
 /// lives (tests use it too).
-pub(crate) fn lake_env_shm_path(store: &TurboStore, key: &str) -> PathBuf {
+pub(crate) fn lake_env_shm_path(store: &TurboStore, key: &LakeEnvKey) -> PathBuf {
     store.fast_staging_dir().join(format!(
         "lake_env_v2_{}_{}.json",
         crate::build_epoch_short(),
-        key
+        key.as_str()
     ))
 }
 
@@ -1047,12 +1063,13 @@ fn validated_cache_form(
 fn resolve_env_tiers(
     store: &TurboStore,
     canon_dir: &ProjectDir,
-    key: &str,
+    key: &LakeEnvKey,
     // Read once by the wrapper before any side effect, so a bad caller LEAN_PATH refuses
     // before anything is mutated.
     caller_lp: Option<&str>,
 ) -> Result<(HashMap<String, String>, bool)> {
     let shm_env_path = lake_env_shm_path(store, key);
+    let key = key.as_str();
 
     if let Some(row) = store.get_lake_env(key, canon_dir)? {
         let CachedLakeEnvRow {
@@ -1131,22 +1148,20 @@ pub(crate) fn resolve_lake_env(
     // The mint: the key and every tier read this one spelling (`ProjectDir`).
     let canon_dir = absolute_project_dir(project_dir)?;
     let _ = auto_hardlink_worktree_oleans_from_main_repo(&canon_dir);
-    let project_key = TurboStore::compute_lake_env_key(&canon_dir);
+    let project_key = LakeEnvKey::for_dir(&canon_dir);
     resolve_env_tiers(store, &canon_dir, &project_key, caller_lp.as_deref())
 }
 
-/// The shared-key resolve for callers that bring their own cache key. It answers the map
+/// The resolve for a caller that already holds a minted dir (the post-build warm). The key
+/// is cut here, from that dir, so it always names this dir's own row. It answers the map
 /// alone: the tiers' hit flag has no reader on this path.
 pub(crate) fn resolve_or_share_lake_env(
     store: &TurboStore,
-    canon_dir: &Path,
-    env_key: &str,
+    canon_dir: &ProjectDir,
 ) -> Result<HashMap<String, String>> {
     let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
-    // The key is the caller's own, but the dir still derives through the front door: it
-    // names heal warnings, anchors the toolchain sanitize and feeds the validators.
-    let canon_dir = absolute_project_dir(canon_dir)?;
-    Ok(resolve_env_tiers(store, &canon_dir, env_key, caller_lp.as_deref())?.0)
+    let key = LakeEnvKey::for_dir(canon_dir);
+    Ok(resolve_env_tiers(store, canon_dir, &key, caller_lp.as_deref())?.0)
 }
 
 /// Ignore executable/PATH values from cached or project-provided Lake environments.
@@ -1470,9 +1485,9 @@ pub(crate) fn remote_lean_path_from_store(
         }
     };
     let cached_lean_path = if db_warm_on_open {
-        let project_key = TurboStore::compute_lake_env_key(&canon_dir);
+        let project_key = LakeEnvKey::for_dir(&canon_dir);
         store
-            .get_lake_env(&project_key, &canon_dir)?
+            .get_lake_env(project_key.as_str(), &canon_dir)?
             .as_ref()
             .and_then(|row| row.cache_form_lean_path().map(str::to_owned))
     } else {
@@ -1752,17 +1767,21 @@ mod slice1b_leanpath_tests {
         fs::create_dir_all(&cwd_b)?;
         let cwd_guard2 = crate::pack::tests::ScopedCwd::new()?;
         std::env::set_current_dir(&cwd_a)?;
-        let key_a = TurboStore::compute_lake_env_key(&absolute_project_dir(Path::new(
-            "relkey-nonexistent",
-        ))?);
+        let key_a = LakeEnvKey::for_dir(&absolute_project_dir(Path::new("relkey-nonexistent"))?);
         std::env::set_current_dir(&cwd_b)?;
-        let key_b = TurboStore::compute_lake_env_key(&absolute_project_dir(Path::new(
-            "relkey-nonexistent",
-        ))?);
+        let key_b = LakeEnvKey::for_dir(&absolute_project_dir(Path::new("relkey-nonexistent"))?);
         drop(cwd_guard2);
         assert_ne!(
-            key_a, key_b,
+            key_a.as_str(),
+            key_b.as_str(),
             "a relative project dir resolved from two cwds must key separately"
+        );
+        // And the converse: two spellings of ONE existing dir key one row, since the key
+        // is cut from the mint.
+        assert_eq!(
+            LakeEnvKey::for_dir(&absolute_project_dir(&base.join("."))?).as_str(),
+            LakeEnvKey::for_dir(&absolute_project_dir(&base)?).as_str(),
+            "two spellings of one dir must key one row"
         );
         // A project path carrying `:` fails up front with the real cause.
         let bad = base.join("we:ird");

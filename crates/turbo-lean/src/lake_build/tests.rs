@@ -802,8 +802,9 @@ mod check_ownership {
                  otherwise): {}",
                 seeded["LEAN_PATH"]
             );
-            let key = TurboStore::compute_lake_env_key(&dir);
-            let shm_env_path = lake_env_shm_path(&store, &key);
+            let env_key = LakeEnvKey::for_dir(&absolute_project_dir(&dir)?);
+            let shm_env_path = lake_env_shm_path(&store, &env_key);
+            let key = env_key.as_str().to_owned();
             let shm_cleanup = crate::pack::tests::RemoveFileOnDrop(shm_env_path.clone());
             Ok(Some(Self {
                 dir,
@@ -838,9 +839,11 @@ mod check_ownership {
         /// callers, so macOS sees no dead-code warning.
         #[cfg(target_os = "linux")]
         fn current_key(&self) -> (String, PathBuf) {
-            let key = TurboStore::compute_lake_env_key(&self.dir);
+            let key = LakeEnvKey::for_dir(
+                &absolute_project_dir(&self.dir).expect("the fixture dir mints"),
+            );
             let shm = lake_env_shm_path(&self.store, &key);
-            (key, shm)
+            (key.as_str().to_owned(), shm)
         }
     }
 
@@ -859,7 +862,7 @@ mod check_ownership {
             "fixture: the project lib dir must not exist yet (the fresh-clone shape)"
         );
         let _ = fs::remove_file(&fx.shm_env_path);
-        let served = resolve_or_share_lake_env(&fx.store, &fx.dir, &fx.key)?;
+        let served = resolve_or_share_lake_env(&fx.store, &absolute_project_dir(&fx.dir)?)?;
         assert!(
             std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == fx.lib),
             "the served env must carry the unbuilt project lib dir: {}",
@@ -1502,6 +1505,7 @@ mod check_ownership {
             return Ok(());
         };
         let (store, key, dir) = (&fx.store, &fx.key, &fx.dir);
+        let canon = absolute_project_dir(dir)?;
         let caller_dir = dir.join("caller/ext");
         // No resolve has run yet, so neither store holds anything; the remove is a belt.
         let _ = fs::remove_file(&fx.shm_env_path);
@@ -1510,7 +1514,7 @@ mod check_ownership {
             "fixture: the first resolve must start from an empty cache"
         );
         std::env::set_var("LEAN_PATH", &caller_dir);
-        let served = resolve_or_share_lake_env(store, dir, key)?;
+        let served = resolve_or_share_lake_env(store, &canon)?;
         std::env::remove_var("LEAN_PATH");
         assert!(
             std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == caller_dir),
@@ -1525,7 +1529,7 @@ mod check_ownership {
             "the stored env must not carry the caller entry: {}",
             row.cache_form_map()["LEAN_PATH"]
         );
-        let served2 = resolve_or_share_lake_env(store, dir, key)?;
+        let served2 = resolve_or_share_lake_env(store, &canon)?;
         assert!(
             !std::env::split_paths(&served2["LEAN_PATH"]).any(|p| p == caller_dir),
             "a no-caller hit must not serve the earlier caller's entry: {}",
@@ -1544,7 +1548,7 @@ mod check_ownership {
             "with no override the serve must apply the default stack size"
         );
         let _restore_stack2 = crate::pack::tests::ScopedEnvVar::set("LEAN_STACK_SIZE_KB", "999999");
-        let served3 = resolve_or_share_lake_env(store, dir, key)?;
+        let served3 = resolve_or_share_lake_env(store, &canon)?;
         assert_eq!(
             served3.get("LEAN_STACK_SIZE_KB").map(String::as_str),
             Some("999999"),
@@ -2718,7 +2722,7 @@ mod check_ownership {
             crate::module_builder::ToolchainExecutables::resolve(&dir, &detect_toolchain(&dir))?;
         let (cached, hit) = resolve_lake_env(&store, &dir)?;
         assert!(hit);
-        let shared = resolve_or_share_lake_env(&store, &dir, &key)?;
+        let shared = resolve_or_share_lake_env(&store, &absolute_project_dir(&dir)?)?;
         for env in [cached, shared] {
             assert_eq!(env["PATH"], tools.path());
             for (name, path) in [
@@ -3212,10 +3216,11 @@ mod check_ownership {
         let project = root.join("project");
         let before = snapshot(&project)?;
         let store = TurboStore::open(Some(&root.join("env-cache")))?;
+        let canon = absolute_project_dir(&project)?;
         if std::env::var_os("TURBO_TEST_MISSING_LEAN").is_some() {
             for err in [
                 resolve_lake_env(&store, &project).unwrap_err(),
-                resolve_or_share_lake_env(&store, &project, "uncached-share").unwrap_err(),
+                resolve_or_share_lake_env(&store, &canon).unwrap_err(),
             ] {
                 assert!(
                     err.to_string().contains("fail-closed toolchain gate"),
@@ -3225,7 +3230,15 @@ mod check_ownership {
         } else {
             let (env, cached) = resolve_lake_env(&store, &project)?;
             assert!(!cached, "fixture must miss both environment caches");
-            let shared = resolve_or_share_lake_env(&store, &project, "uncached-share")?;
+            // The shared resolve cuts the dir's own key, so drop the row and the staging
+            // copy the first resolve wrote: the shared resolve then takes the fresh spawn
+            // too, and both answers below come from a spawn.
+            let key = LakeEnvKey::for_dir(&canon);
+            if let Some(bytes) = store.lake_env_row_bytes_for_tests(key.as_str())? {
+                store.delete_lake_env(key.as_str(), &bytes)?;
+            }
+            let _ = fs::remove_file(lake_env_shm_path(&store, &key));
+            let shared = resolve_or_share_lake_env(&store, &canon)?;
             let prefix = fs::read_to_string(root.join("prefix"))?;
             for env in [&env, &shared] {
                 assert_eq!(env["LAKE"], format!("{}/bin/lake", prefix.trim()));
