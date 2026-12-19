@@ -5378,8 +5378,9 @@ pub fn run_ci_verify_command(
                     prepared.publish(store, guard, &mut reg_blobs)?;
                 }
                 // `None` here is a refused publish (an untrusted run over a trusted row;
-                // the key is unmarked, gated above). The report reads its status from the
-                // build and verification, not from this answer.
+                // the key is unmarked, gated above): no action row and no CI-gate
+                // attestation land for it. The report reads its status from the build and
+                // verification, not from this answer.
                 let _persisted = store.publish_ingested_worktree_action(
                     lease_opt.as_ref(),
                     &action_key,

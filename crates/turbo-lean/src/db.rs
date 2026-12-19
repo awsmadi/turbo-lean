@@ -4186,9 +4186,11 @@ impl TurboStore {
     /// cache-form newtype is the write gate. Answers `Some((manifest_hash, linked))` IFF
     /// this call published the action row, the same `Option` convention as the action
     /// publishers: `None` when the degraded-persist gate refused it (nothing persisted),
-    /// and when an untrusted publish is refused over a trusted row — whose blob
-    /// registrations and worktree bookkeeping still land (they describe this worktree),
-    /// so `None` means "no action published", not "no rows written".
+    /// and when an untrusted publish is refused over a trusted row. That refusal still
+    /// lands the blob registrations and the worktree bookkeeping (`worktrees`,
+    /// `worktree_file_blobs`, `worktree_installations`), which describe this worktree,
+    /// but no `action_outputs`, no attestation and no `.done`, which describe the action
+    /// row: `None` means "no action published", not "no rows written".
     #[allow(clippy::too_many_arguments)]
     pub fn publish_ingested_worktree_action(
         &mut self,
@@ -4379,7 +4381,11 @@ impl TurboStore {
 
             // No `lake_env_cache` write here (the fn doc's contract): the resolvers'
             // validated copy through `put_lake_env` is the only cache write.
-            if let Some((checker_name, checker_version, axioms, signature)) = attestation {
+            // An attestation describes the action row this call published. A publish
+            // refused over a trusted row (an untrusted run; no row updated) records none:
+            // the attestation table is keyed by action key alone, so that run's gate claim
+            // would otherwise attach to, or overwrite, the trusted row's.
+            if let Some((checker_name, checker_version, axioms, signature)) = attestation.filter(|_| act_updated > 0) {
                 let axioms_json = serde_json::to_string(axioms)?;
                 tx.execute(
                     "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
@@ -9365,6 +9371,51 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(outputs, trusted_out.blob_hash, "the trusted row keeps its outputs");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A worktree publish refused over a trusted row records no attestation: the table is
+    /// keyed by action key, so an untrusted run's CI-gate claim must not attach to the
+    /// trusted row. The control, an untrusted publish of a fresh key with the same
+    /// attestation, records it.
+    #[test]
+    fn refused_worktree_publish_records_no_attestation() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_refused_attestation")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trusted_out = entry(b"trusted-attested-olean", "trusted")?;
+        let untrusted_out = entry(b"untrusted-attested-olean", "untrusted:ci")?;
+        let axioms: Vec<String> = Vec::new();
+        let gate = Some(("turbo-lean-ci-gate", "test", axioms.as_slice(), None));
+        let attestations = |st: &TurboStore, key: &str| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = ?1", [key], |r| r.get(0))?)
+        };
+        let landed = store.publish_ingested_worktree_action(
+            None, "wt_attested", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&trusted_out),
+            1, "trusted", 0, None,
+        )?;
+        assert!(landed.is_some(), "control: the trusted worktree publish answers Some");
+        let refused = store.publish_ingested_worktree_action(
+            None, "wt_attested", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&untrusted_out),
+            1, "untrusted:ci", 0, gate,
+        )?;
+        assert_eq!(refused, None, "the untrusted publish is refused over the trusted row");
+        assert_eq!(attestations(&store, "wt_attested")?, 0, "a refused publish must record no attestation");
+        let fresh = store.publish_ingested_worktree_action(
+            None, "wt_attested_fresh", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&untrusted_out),
+            1, "untrusted:ci", 0, gate,
+        )?;
+        assert!(fresh.is_some(), "control: an untrusted publish of a fresh key answers Some");
+        assert_eq!(attestations(&store, "wt_attested_fresh")?, 1, "control: a published row records its attestation");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
