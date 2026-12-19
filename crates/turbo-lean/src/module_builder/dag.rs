@@ -3416,6 +3416,23 @@ pub(super) fn classify_lake_field(scope: LakeScope, key: &str, val: &str) -> Lak
         _ => LakeField::Unknown,
     }
 }
+/// The Lean-option fields of a package or target. Their values pass the option allowlist
+/// (`check_allowed_args` and `check_allowed_opts` in `finalize_package_config`), a soundness
+/// gate whose refusals stay unmarked.
+pub(super) const LEAN_OPTION_FIELDS: [&str; 3] = ["leanOptions", "moreLeanArgs", "weakLeanArgs"];
+/// Whether a lakefile field carries a value the model can refuse on soundness, so a parse that
+/// never classed it must not reach the trusted stock-lake fallback: a field `classify_lake_field`
+/// refuses as `Unsupported` in some scope (asked directly, at a value every allowance refuses, so
+/// that table stays the one list), a Lean-option field (`LEAN_OPTION_FIELDS`), or `srcDir` (a
+/// refused one is a soundness record, `target_src_dir`).
+pub(super) fn lake_field_is_soundness_bearing(key: &str) -> bool {
+    const REFUSED_BY_EVERY_ALLOWANCE: &str = "\u{0}";
+    LEAN_OPTION_FIELDS.contains(&key)
+        || key == "srcDir"
+        || [LakeScope::Package, LakeScope::Lib, LakeScope::Exe]
+            .into_iter()
+            .any(|scope| matches!(classify_lake_field(scope, key, REFUSED_BY_EVERY_ALLOWANCE), LakeField::Unsupported))
+}
 /// How a fail-closed refusal through [`unsupported_lake_field`] classes for the trusted
 /// stock-lake fallback, as the caller states it. `CantModel` is a shape the static model
 /// cannot represent (an unknown field, a dynamic construct), the class the fallback exists
@@ -5976,15 +5993,15 @@ pub(super) fn lexical_guard_errors(src: &str, is_root_pkg: bool, first: GuardRef
 }
 
 /// Whether a lakefile's code (`code` has comments and string literals stripped by the splitter;
-/// interpolations stay code) names `buildType` or `backend` as an identifier piece, wherever it
-/// sits: a dotted name, a guillemet name and a name literal all count. These are the fields the
-/// model refuses by class rather than readability (`buildType` is refused at any value, `backend`
-/// at any but the default), so a refusal of a file naming one must not reach the trusted
-/// stock-lake fallback. The test over-matches on purpose (a target or a definition named
-/// `backend` counts too); an over-match only keeps a can't-model refusal fatal.
+/// interpolations stay code) names a soundness-bearing field ([`lake_field_is_soundness_bearing`])
+/// as an identifier piece, wherever it sits: a dotted name, a guillemet name, a name literal and a
+/// trailing `?` or `!` all count. A parse that stops before classing such a field cannot know its
+/// value, so a refusal of a file naming one must not reach the trusted stock-lake fallback. The
+/// test over-matches on purpose (a target or a definition named `backend` counts too); an
+/// over-match only keeps a can't-model refusal fatal.
 pub(super) fn lean_code_names_soundness_field(code: &str) -> bool {
     code.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?')))
-        .any(|piece| matches!(piece.trim_end_matches(['!', '?']), "buildType" | "backend"))
+        .any(|piece| lake_field_is_soundness_bearing(piece.trim_end_matches(['!', '?'])))
 }
 
 /// The dynamic Lake constructs (`meta if`, `run_cmd`, `script`, process spawns, ...) of a
@@ -6065,7 +6082,8 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
             // refusing line whole and stops after 16, so a field composed on a refused line (or
             // past the 16th refusal) is never classed. The splitter's view, comments and string
             // literals stripped by a lexer the guard did not run, answers whether the file names
-            // a soundness field at all; naming one makes the refusal a soundness refusal.
+            // a soundness-bearing field at all; naming one makes the refusal a soundness refusal,
+            // since the parse that would have classed its value never runs.
             if lean_code_names_soundness_field(&code) {
                 class = RefusalClass::Soundness;
             }
@@ -6076,8 +6094,8 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                 more.iter().map(|m| format!(";\n  {m}")).collect::<String>()
             );
             // The wrap routes on the classes the guard stated at its refusals and on the
-            // splitter's view above. A soundness refusal (`buildType`, refused by class, not
-            // readability) stays unmarked and fatal in the trusted stock-lake guard, whatever
+            // splitter's view above. A soundness refusal (a soundness-bearing field the parse
+            // never classed) stays unmarked and fatal in the trusted stock-lake guard, whatever
             // unmodelable error sits beside it and whether or not the guard reached it.
             // Everything else is Lean syntax the static lexer cannot read: the model's
             // limitation, which real lake loads, so it carries the opt-in can't-model marker
@@ -6101,7 +6119,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
     // The root reports every dynamic construct at once; a dependency records the first.
     let hits = dynamic_lake_constructs(&clean, is_root_pkg, lean_path);
     if lean_option_bindings.scoped {
-        let has_opt_tok = tokens_per_line.iter().any(|l| l.iter().any(|t| matches!(*t, "leanOptions" | "moreLeanArgs" | "weakLeanArgs")));
+        let has_opt_tok = tokens_per_line.iter().any(|l| l.iter().any(|t| LEAN_OPTION_FIELDS.contains(t)));
         if has_opt_tok || (tokens_per_line.iter().any(|l| l.contains(&"needs")) && (is_root_pkg || !lakefile_is_plain_with_policy(&clean, is_root_pkg))) {
             let at = match lakefile_first_non_plain_line(&clean, is_root_pkg) {
                 Some(n) => format!(" at line {n} (`{}`)", raw.lines().nth(n - 1).unwrap_or_default().trim()),
@@ -16442,7 +16460,7 @@ mod tests {
         // A soundness field composed on a line the guard refuses for something else is blanked
         // with that line, so the guard never reaches it; the splitter's view still classes it.
         for (tag, field) in [("guard-same-line-bt", "buildType := .debug"), ("guard-same-line-be", "backend := .llvm")] {
-            let (same, marked) = lean_config_refusal(tag, &format!("{head}package app where\n  moreLeanArgs := #[\"-a\"]; {field}\n"), true)?;
+            let (same, marked) = lean_config_refusal(tag, &format!("{head}package app where\n  libName := \"a\"; {field}\n"), true)?;
             assert!(same.contains("`;` (line 4)") && !same.contains("(line 5)"), "the guard names only the `;` on the composed line: {same}");
             assert!(!marked, "a soundness field on a refused line stays unmarked: {same}");
         }
@@ -16453,9 +16471,9 @@ mod tests {
         assert!(!marked, "a soundness field past the 16th refusal stays unmarked: {capped}");
         // Controls: a composed line without a soundness field, and the field named only in a
         // comment or a string literal, keep the can't-model class.
-        let (plain, marked) = lean_config_refusal("guard-same-line-plain", &format!("{head}package app where\n  moreLeanArgs := #[\"-a\"]; precompileModules := true\n"), true)?;
+        let (plain, marked) = lean_config_refusal("guard-same-line-plain", &format!("{head}package app where\n  libName := \"a\"; precompileModules := true\n"), true)?;
         assert!(marked, "control: a composed line with no soundness field carries the marker: {plain}");
-        let (mention, marked) = lean_config_refusal("guard-mention", &format!("{head}-- buildType := .debug\npackage app where\n  moreLeanArgs := #[\"backend\"]; precompileModules := true\n"), true)?;
+        let (mention, marked) = lean_config_refusal("guard-mention", &format!("{head}-- buildType := .debug\npackage app where\n  libName := \"backend\"; precompileModules := true\n"), true)?;
         assert!(marked, "control: a comment or string naming the field carries the marker: {mention}");
         Ok(())
     }
@@ -16466,11 +16484,46 @@ mod tests {
     #[test]
     fn guard_class_is_the_refusals_own_not_its_text() -> Result<()> {
         let head = "import Lake\nopen Lake DSL\npackage app where\n";
-        let (spelled, marked) = lean_config_refusal("guard-spelled", &format!("{head}  moreLeanArgs := #[\"{{x `buildType` y}}\"]\n"), true)?;
+        // `description` is a passive field: the file names no soundness-bearing field in code.
+        let (spelled, marked) = lean_config_refusal("guard-spelled", &format!("{head}  description := \"{{x `buildType` y}}\"\n"), true)?;
         assert!(spelled.contains("string braces") && spelled.contains("`buildType`"), "control: the refusal message spells the word: {spelled}");
         assert!(marked, "a can't-model refusal that only spells the word keeps its class: {spelled}");
-        let (set, marked) = lean_config_refusal("guard-set", &format!("{head}  moreLeanArgs := #[\"{{x `buildType` y}}\"]\n  buildType := .debug\n"), true)?;
+        let (set, marked) = lean_config_refusal("guard-set", &format!("{head}  description := \"{{x `buildType` y}}\"\n  buildType := .debug\n"), true)?;
         assert!(!marked, "the field itself is a soundness refusal and dominates: {set}");
+        Ok(())
+    }
+
+    /// Every soundness-bearing field, composed after a field the guard refuses the line for, is
+    /// classed by name: the parse that would read its value never runs, so the refusal stays
+    /// unmarked whichever field it is. One table decides the set: the fields `classify_lake_field`
+    /// refuses as `Unsupported`, the Lean-option fields, and `srcDir`. Control: the same line with a
+    /// field outside the set carries the marker.
+    #[test]
+    fn guard_classes_every_soundness_bearing_field_by_name() -> Result<()> {
+        let head = "import Lake\nopen Lake DSL\npackage app where\n  libName := \"a\"; ";
+        for field in [
+            "precompileImports := true",
+            "bootstrap := true",
+            "plugins := #[p]",
+            "dynlibs := #[d]",
+            "extraDepTargets := #[`t]",
+            "downloadCacheService? := some \"svc\"",
+            "needs := #[n]",
+            "leanOptions := #[]",
+            "moreLeanArgs := #[\"-a\"]",
+            "weakLeanArgs := #[\"-a\"]",
+            "srcDir := \"x\"",
+            "buildType := .debug",
+            "backend := .llvm",
+        ] {
+            assert!(lean_code_names_soundness_field(field), "the splitter's view names the field in `{field}`");
+            let (msg, marked) = lean_config_refusal("guard-field-by-name", &format!("{head}{field}\n"), true)?;
+            assert!(msg.contains("(line 4)"), "the guard refuses the composed line: {msg}");
+            assert!(!marked, "`{field}` on the refused line stays unmarked: {msg}");
+        }
+        assert!(!lean_code_names_soundness_field("roots := #[`A]"), "control: `roots` is outside the set");
+        let (plain, marked) = lean_config_refusal("guard-field-plain", &format!("{head}roots := #[`A]\n"), true)?;
+        assert!(marked, "control: a field outside the set carries the marker: {plain}");
         Ok(())
     }
 
@@ -16485,7 +16538,10 @@ mod tests {
         let (msg, marked) = lean_config_refusal("blk-semi-field", body, false)?;
         assert!(msg.contains("`;` inside declaration block at line 5: fail-closed static Lake config gate"), "the block parser's arm: {msg}");
         assert!(marked, "a dependency's `;` in a declaration block is a can't-model refusal: {msg}");
-        let (root, marked) = lean_config_refusal("blk-semi-field-root", body, true)?;
+        // The root's control names no soundness-bearing field (`srcDir` is one), so the wrap's
+        // class is the guard's own.
+        let root_body = "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  libName := \"a\"; roots := #[`A]\n";
+        let (root, marked) = lean_config_refusal("blk-semi-field-root", root_body, true)?;
         assert!(marked && root.contains("`;` (line 5)"), "control: the root's `;` is the guard's refusal, marked by the wrap: {root}");
         Ok(())
     }
