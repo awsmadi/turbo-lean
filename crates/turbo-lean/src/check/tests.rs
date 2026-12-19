@@ -471,7 +471,7 @@ fn wire_receipts_note_derives_from_the_keys() {
     assert!(!note_wire_receipts_persisted(&mut out, &items, 1, subject));
     assert_receipts_fields(&out, false, "skipped_degraded");
     assert_eq!(out["degrade_reason"], reason);
-    let foreign = [item(&marked_test_key("not-a-known-tag"))];
+    let foreign = [item(&marked_test_key(FOREIGN_DEGRADE_TAG))];
     let mut out = serde_json::json!({});
     assert!(!note_wire_receipts_persisted(&mut out, &foreign, 0, subject));
     assert_receipts_fields(&out, false, "skipped_degraded");
@@ -1129,10 +1129,10 @@ fn test_verify_subshards_out_of_core_disk_checkpoint_resume() {
 
 const CUTS_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 const CUTS_PREFIX: &str = "namespace UntrustedCuts\ndef doubleNat (n : Nat) : Nat := n + n\n";
-/// A reason tag OUTSIDE `KNOWN_DEGRADE_REASONS`, on purpose and shared by both degraded-key
-/// tests here: detection is the marker alone (structural), so a foreign tag must still mark
-/// the derived key and be refused by the store's gates — these tests prove the gates never
-/// key on the tag text. The reason parse names such a tag `unknown_degrade_reason`.
+/// A reason tag OUTSIDE `KNOWN_DEGRADE_REASONS`, on purpose and shared by every test here
+/// that needs one: detection is the marker alone (structural), so a foreign tag must still
+/// mark the derived key and be refused by the store's gates — these tests prove the gates
+/// never key on the tag text. The reason parse names such a tag `unknown_degrade_reason`.
 const FOREIGN_DEGRADE_TAG: &str = "no-usable-search-dirs";
 
 /// The foreign tag must stay foreign, or the tests that use it stop testing that the
