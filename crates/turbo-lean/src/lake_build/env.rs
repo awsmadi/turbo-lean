@@ -1423,7 +1423,9 @@ fn push_declared_ld(ld_parts: &mut Vec<String>, dir: &Path) {
 
 /// A scanned `.lake/packages` dir that was skipped, with the check's own error as the
 /// cause. Once per path per process (the scan runs on every resolve), in its own latch.
-fn warn_scan_skip_once(lib: &Path, e: &anyhow::Error) {
+/// The zygote pool's own scan of the same folder warns through here too, so one stray
+/// prints one line whichever reader meets it first.
+pub(crate) fn warn_scan_skip_once(lib: &Path, e: &anyhow::Error) {
     static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
     if WARNED.first_time(format!("{:?}", lib.as_os_str()), "scan-skip") {
         eprintln!(
