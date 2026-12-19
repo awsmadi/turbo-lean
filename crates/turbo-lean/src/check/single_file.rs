@@ -943,11 +943,11 @@ pub(super) fn check_single_file(
     );
     let remote_shape =
         hygiene_strictly_clean && split.eligible_for_sharding && !uncached_shards.is_empty();
-    // The shared entrance: a degrade declines first, then a kernel a remote verify cannot
-    // stand for (`remote_serves_kernel`; this arm's keys carry the run's kernel digest), each
-    // with its stderr line, and only then is a request possible.
+    // The shared entrance: a degrade declines, with its stderr line, and only then is a
+    // request possible. (A kernel a remote verify cannot stand for was declined before this
+    // arm ran, so `remote_http` is already `None` under one.)
     let remote_url = if remote_shape {
-        super::remote_entrance(remote_http, wire_degraded, kernel_prov)
+        super::remote_entrance(remote_http, wire_degraded)
             .announce(file, super::split_degrade_reason(split))
     } else {
         None
@@ -1702,10 +1702,10 @@ pub(super) fn check_single_file(
             }
         }
         // This arm verified locally: a run that sent its request returned from the remote
-        // arm above, so none reaches here. A configured remote that was declined (a degrade,
-        // a kernel it does not serve, or an unresolved search path) or never applied is a
-        // local run, and the next run of the same file declines the same way, so the local
-        // daemon is warmed for it.
+        // arm above, so none reaches here. A configured remote that was declined (a degrade
+        // or an unresolved search path) or never applied is a local run, and the next run of
+        // the same file declines the same way, so the local daemon is warmed for it. (One
+        // declined for the kernel reaches this arm as no remote at all.)
         if !fast_verified_batch && !crate::zygote::daemon_disabled() {
             let ev = if env_vars.is_empty() {
                 resolve_lake_env(store, canon_dir)

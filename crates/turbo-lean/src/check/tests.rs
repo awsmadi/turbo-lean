@@ -5893,47 +5893,29 @@ fn alien_emit_publishes_deferred_shards_only_on_an_accepted_verdict() -> Result<
 #[test]
 fn directory_remote_declines_the_search_path_sentinel() {
     use super::directory::{directory_remote, DirectoryRemote};
-    use crate::kernel::ResolvedKernelEngine as E;
     let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
     let resolved = "/proj/.lake/build/lib/lean";
     let url = "http://127.0.0.1:1";
-    let standard = test_kernel_prov(E::Standard, true);
-    let con_leche = test_kernel_prov(E::ConLeche, true);
     assert_eq!(
-        directory_remote(Some(url), false, &standard, sentinel),
+        directory_remote(Some(url), false, sentinel),
         DirectoryRemote::DeclinedForSearchPath
     );
     assert_eq!(
-        directory_remote(Some(url), true, &standard, sentinel),
+        directory_remote(Some(url), true, sentinel),
         DirectoryRemote::DeclinedForDegrade,
         "a degrade decides first"
     );
     assert_eq!(
-        directory_remote(Some(url), true, &standard, resolved),
+        directory_remote(Some(url), true, resolved),
         DirectoryRemote::DeclinedForDegrade
     );
     assert_eq!(
-        directory_remote(Some(url), false, &con_leche, resolved),
-        DirectoryRemote::DeclinedForKernel(E::ConLeche),
-        "a kernel the remote cannot stand for keeps the batch local"
-    );
-    assert_eq!(
-        directory_remote(Some(url), false, &con_leche, sentinel),
-        DirectoryRemote::DeclinedForKernel(E::ConLeche),
-        "the kernel decides before the search path"
-    );
-    assert_eq!(
-        directory_remote(Some(url), true, &con_leche, resolved),
-        DirectoryRemote::DeclinedForDegrade,
-        "and the degrade before the kernel"
-    );
-    assert_eq!(
-        directory_remote(Some(url), false, &standard, resolved),
+        directory_remote(Some(url), false, resolved),
         DirectoryRemote::Send(url),
-        "control: a healthy standard-kernel run with a resolved path sends"
+        "control: a healthy run with a resolved path sends"
     );
     assert_eq!(
-        directory_remote(None, false, &con_leche, sentinel),
+        directory_remote(None, false, sentinel),
         DirectoryRemote::NotConfigured
     );
 }
@@ -5979,15 +5961,21 @@ fn remote_serves_only_the_standard_kernel() {
     }
 }
 
-/// The `--emit-olean` + ConLeche + configured-remote shape at the shared entrance the file,
-/// `--decl` and directory arms read. Such a run keys its shards with the con-leche digest,
-/// so a remote verify would publish attested rows under con-leche keys before the engine's
-/// verdict, rows no fallback can take back: the entrance declines and gives no remote to
-/// send to. A degrade still decides first, and a standard-kernel run sends (the control).
+/// The run's one kernel decision about its remote, on the `--emit-olean` + ConLeche +
+/// configured-remote shape. Such a run keys its shards with the con-leche digest, so a
+/// remote verify would publish attested rows under con-leche keys before the engine's
+/// verdict, rows no fallback can take back. The decision drops the remote, so every arm
+/// downstream sees none: the file and `--decl` entrances read `NotConfigured`, and so does
+/// the directory decision, which is what keeps the directory's build shortcut, fast paths
+/// and warm (their gates read `remote_http.is_none()`) and gives its sub-runs no remote to
+/// decline again. A standard-kernel run keeps its remote (the control).
 #[test]
-fn remote_entrance_declines_a_non_standard_kernel() {
+fn remote_for_kernel_drops_the_remote_before_any_arm() {
+    use super::directory::{directory_remote, DirectoryRemote};
     use crate::kernel::ResolvedKernelEngine as E;
     let url = "http://127.0.0.1:1";
+    let resolved = "/proj/.lake/build/lib/lean";
+    let subject = Path::new("A.lean");
     let con_leche = test_kernel_prov(E::ConLeche, true);
     let standard = test_kernel_prov(E::Standard, true);
     // The premise: the ConLeche run's keys are not the standard ones.
@@ -6002,34 +5990,36 @@ fn remote_entrance_declines_a_non_standard_kernel() {
         )
     };
     assert_ne!(key(&con_leche), key(&standard), "fixture: engine keys differ");
+    let declined = remote_for_kernel(Some(url.to_string()), &con_leche, subject);
+    assert_eq!(declined, None, "the ConLeche run has no remote after the decision");
     assert_eq!(
-        remote_entrance(Some(url), false, &con_leche),
-        RemoteEntrance::DeclinedForKernel(E::ConLeche)
+        remote_entrance(declined.as_deref(), false),
+        RemoteEntrance::NotConfigured,
+        "the file and --decl entrances see no remote"
     );
     assert_eq!(
-        remote_entrance(Some(url), false, &con_leche).announce(Path::new("A.lean"), None),
-        None,
-        "a declined entrance gives no remote to send to"
+        directory_remote(declined.as_deref(), false, resolved),
+        DirectoryRemote::NotConfigured,
+        "the directory sees no remote, so its no-remote gates hold"
     );
     for engine in [E::Both, E::Alien, E::BothAlien] {
         assert_eq!(
-            remote_entrance(Some(url), false, &test_kernel_prov(engine, true)),
-            RemoteEntrance::DeclinedForKernel(engine)
+            remote_for_kernel(Some(url.to_string()), &test_kernel_prov(engine, true), subject),
+            None,
+            "{engine:?}"
         );
     }
+    assert_eq!(remote_for_kernel(None, &con_leche, subject), None);
+    let kept = remote_for_kernel(Some(url.to_string()), &standard, subject);
+    assert_eq!(kept.as_deref(), Some(url), "control: the standard kernel keeps its remote");
+    assert_eq!(remote_entrance(kept.as_deref(), false), RemoteEntrance::Send(url));
     assert_eq!(
-        remote_entrance(Some(url), true, &con_leche),
+        remote_entrance(kept.as_deref(), true),
         RemoteEntrance::DeclinedForDegrade,
-        "a degrade decides first"
-    );
-    assert_eq!(remote_entrance(None, false, &con_leche), RemoteEntrance::NotConfigured);
-    assert_eq!(
-        remote_entrance(Some(url), false, &standard),
-        RemoteEntrance::Send(url),
-        "control: the standard kernel sends"
+        "the entrance keeps its degrade duty"
     );
     assert_eq!(
-        remote_entrance(Some(url), false, &standard).announce(Path::new("A.lean"), None),
+        remote_entrance(kept.as_deref(), false).announce(subject, None),
         Some(url)
     );
 }

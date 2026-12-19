@@ -266,10 +266,10 @@ pub fn try_stateless_remote_check(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &detect_toolchain(&inferred_canon_dir),
     )?;
-    // The shared kernel rule every remote arm reads (`remote_serves_kernel`). This arm also
-    // builds its keys with no digest at all, so under another kernel its rows would land
-    // under keys the full check under that kernel never reads; it declines silently and
-    // the full check runs, whose own entrance names the decline.
+    // The same kernel rule the full check decides once by (`remote_serves_kernel`). This arm
+    // also builds its keys with no digest at all, so under another kernel its rows would
+    // land under keys the full check under that kernel never reads; it declines silently
+    // and the full check runs, whose one kernel decision (`remote_for_kernel`) names it.
     if !super::remote_serves_kernel(&kernel_prov) {
         return Ok(false);
     }
