@@ -395,16 +395,17 @@ struct UnitStage {
 }
 
 /// A leader's lease on one action key. Its key, toolchain and kind are fixed when the
-/// store grants it and are read-only outside the store: the publishers trust a lease's
-/// key as the one `acquire_singleflight` checked, so no caller can point a granted lease
-/// at another key. The worktree publisher, which also takes the key as an argument,
-/// refuses a lease that leads a different key.
+/// store grants it and are read-only outside the store. The lease-taking writers
+/// (`publish_action`, `publish_action_with_blob`, `commit_inflight_publish_for_lease`)
+/// take the key from the lease, so no caller can point a granted lease at another key; the
+/// worktree publisher, which also takes key, toolchain and kind as arguments, refuses a
+/// lease that does not match all three. (Each publisher draws its own fencing token from
+/// the store's counter; a lease carries none.)
 pub struct SingleflightLease {
     unit_stage: Option<UnitStage>,
     action_key: String,
     toolchain: String,
     kind: String,
-    pub fencing_token: i64,
     lock_file: File,
 }
 
@@ -2450,7 +2451,6 @@ impl TurboStore {
             action_key: action_key.to_string(),
             toolchain: toolchain.to_string(),
             kind: kind.to_string(),
-            fencing_token: 0,
             lock_file,
         }))
     }
@@ -3313,8 +3313,11 @@ impl TurboStore {
         self.commit_inflight_publish_inner(None)
     }
 
-    pub fn commit_inflight_publish_for_lease(&self, action_key: &str) -> Result<()> {
-        self.commit_inflight_publish_inner(Some(action_key))
+    /// Commits the staged theorem-shard batch for `lease`'s singleflight: the waiters it
+    /// seals, the hit count it credits and the `.done` it writes all name the LEASE's key,
+    /// so the call cannot complete another key's singleflight.
+    pub fn commit_inflight_publish_for_lease(&self, lease: &SingleflightLease) -> Result<()> {
+        self.commit_inflight_publish_inner(Some(lease.action_key()))
     }
 
     pub fn rollback_inflight_publish(&self) {
@@ -3359,7 +3362,7 @@ impl TurboStore {
         count
     }
 
-    pub fn write_singleflight_done(&self, action_key: &str, outputs: &[BlobEntry]) -> Result<()> {
+    fn write_singleflight_done(&self, action_key: &str, outputs: &[BlobEntry]) -> Result<()> {
         // Degraded-persist gate, `.done` half (the belt every done-writer funnels
         // through): a marked key can never be read back, so a `.done` for it is a
         // file that only ever lies to the next leader. The refusal is a silent `Ok(())`
@@ -4257,11 +4260,21 @@ impl TurboStore {
     ) -> Result<Option<(String, usize)>> {
         // A lease, when given, must lead this very key: the waiters sealed and the `.done`
         // written below both name `action_key`, so a lease for another key would seal and
-        // complete the wrong singleflight. Refused like any other bad input, with the
-        // journal rolled back.
+        // complete the wrong singleflight. It must also match the toolchain and kind the
+        // row is written with: the row's kind decides what the borrow check admits (a
+        // `module_unit` row is borrowable with no attestation). Refused like any other bad
+        // input, with the journal rolled back.
         if let Some(lease) = lease_opt.filter(|l| l.action_key() != action_key) {
             self.rollback_cas_journal(false);
             anyhow::bail!("Refusing to publish ingested action {action_key}: its lease leads {}", lease.action_key());
+        }
+        if let Some(lease) = lease_opt.filter(|l| l.toolchain != toolchain || l.kind != kind) {
+            self.rollback_cas_journal(false);
+            anyhow::bail!(
+                "Refusing to publish ingested action {action_key} as ({toolchain}, {kind}): its lease was granted for ({}, {})",
+                lease.toolchain,
+                lease.kind
+            );
         }
         // Input validation runs BEFORE the degrade gate, so malformed outputs fail the
         // same way on a degraded run as on a healthy one (a refused call must not
@@ -9620,7 +9633,6 @@ mod tests {
                 action_key: key.to_string(),
                 toolchain: "tc".into(),
                 kind: kind.into(),
-                fencing_token: 0,
                 lock_file: File::create(dir.join(format!("lease_handle_{handles}")))?,
             })
         };
@@ -9696,6 +9708,57 @@ mod tests {
             1, "trusted", 0, None,
         )?;
         assert!(landed.is_some(), "control: the lease's own key publishes");
+        drop(lease);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The worktree publisher refuses a lease granted for the same key under another
+    /// toolchain or another kind: the row's kind decides what the borrow check admits, so a
+    /// lease must not let a caller write its key as a kind it was not granted for. Neither
+    /// mismatch lands a row; the control publishes the granted toolchain and kind with the
+    /// same lease.
+    #[test]
+    fn worktree_publish_refuses_a_lease_for_another_toolchain_or_kind() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_lease_tc_kind")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let bytes = b"lease-tc-kind-olean";
+        let out = BlobEntry {
+            rel_path: ".lake/build/lib/lean/A.olean".into(),
+            blob_hash: store.store_immutable_blob(bytes, "olean", "trusted", 0)?,
+            kind: "olean".into(),
+            size_bytes: bytes.len() as u64,
+        };
+        let SingleflightOutcome::Leader(lease) =
+            store.acquire_singleflight("wt_lease_k", "tc", "module_full", "trusted")?
+        else {
+            panic!("precondition: a fresh key must lead");
+        };
+        let rows = |st: &TurboStore| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM actions WHERE action_key = 'wt_lease_k'", [], |r| r.get(0))?)
+        };
+        let err = store
+            .publish_ingested_worktree_action(
+                Some(&lease), "wt_lease_k", "tc_other", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
+                1, "trusted", 0, None,
+            )
+            .expect_err("a lease for another toolchain must be refused");
+        assert!(format!("{err:#}").contains("its lease was granted for (tc, module_full)"), "{err:#}");
+        assert_eq!(rows(&store)?, 0, "no row lands under the other toolchain");
+        let err = store
+            .publish_ingested_worktree_action(
+                Some(&lease), "wt_lease_k", "tc", "module_unit", &root, "proj", &[], std::slice::from_ref(&out),
+                1, "trusted", 0, None,
+            )
+            .expect_err("a lease for another kind must be refused");
+        assert!(format!("{err:#}").contains("its lease was granted for (tc, module_full)"), "{err:#}");
+        assert_eq!(rows(&store)?, 0, "no row lands as the other kind");
+        let landed = store.publish_ingested_worktree_action(
+            Some(&lease), "wt_lease_k", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
+            1, "trusted", 0, None,
+        )?;
+        assert!(landed.is_some(), "control: the granted toolchain and kind publish");
         drop(lease);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -9806,7 +9869,6 @@ mod tests {
             action_key: marked.clone(),
             toolchain: "tc".into(),
             kind: "zygote".into(),
-            fencing_token: 0,
             lock_file: File::create(&handle_path)?,
         };
         let bytes = b"belt-bytes";
@@ -11040,8 +11102,20 @@ mod tests {
         rollback_store.commit_inflight_publish()?;
         assert!(!concurrent_writer.has_cached_action_readonly("rollback_key_1", "trusted")?);
 
+        // The commit takes its key from a lease; these leases are built by hand, as the
+        // store's grant would build them, so the test needs no live singleflight.
+        let hand_lease = |key: &str| -> Result<SingleflightLease> {
+            Ok(SingleflightLease {
+                unit_stage: None,
+                action_key: key.to_string(),
+                toolchain: "leanprover/lean4:v4.36.0".into(),
+                kind: "theorem_shard".into(),
+                lock_file: File::create(tmp_dir.join(format!("{key}.lease_handle")))?,
+            })
+        };
+
         // Now complete the inflight publish and verify atomic visibility + `.done` marker on lease commit.
-        client_store.commit_inflight_publish_for_lease("inflight_key_1")?;
+        client_store.commit_inflight_publish_for_lease(&hand_lease("inflight_key_1")?)?;
         assert!(concurrent_writer.has_cached_action_readonly("inflight_key_1", "trusted")?);
         assert!(cache_dir.join("locks").join("inflight_key_1.done").exists());
 
@@ -11064,7 +11138,7 @@ mod tests {
         )?;
         assert_eq!(begin, InflightBegin::Staged);
         assert!(client_store
-            .commit_inflight_publish_for_lease("auto_rollback_key_1")
+            .commit_inflight_publish_for_lease(&hand_lease("auto_rollback_key_1")?)
             .is_err());
         let sync_mode: i64 = client_store
             .conn

@@ -5972,7 +5972,7 @@ pub(super) fn check_single_decl(
             let wrote = if inflight_tx_open {
                 match &lease_opt {
                     Some(lease) => {
-                        store.commit_inflight_publish_for_lease(lease.action_key())?;
+                        store.commit_inflight_publish_for_lease(lease)?;
                         true
                     }
                     // The staged batch opens only on an unmarked key, which leads, so a
