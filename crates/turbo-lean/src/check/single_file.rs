@@ -1051,12 +1051,22 @@ pub(super) fn check_single_file(
             // its re-checks, and the offload helper publishes LOCAL
             // `client-attested-v1:<shard_key>` rows through the gated batch entrance (the
             // attested key concatenates the shard key, so a marker rides into it), but only
-            // for items the reply attested. So the stored half reads BACK, under both forms,
-            // whether this file's own lookup would serve each item (its attested-receipt
-            // test, not row presence), and a failed read reports the receipts as not
-            // persisted rather than failing a verified file; the degrade half reads the
-            // wire keys, which the entrance above keeps unmarked.
-            let unstored = super::keys_without_rows(store, &req_items, file);
+            // for items the reply attested. So the stored half reads BACK whether this
+            // file's own lookup would serve each item (its attested-receipt test on each
+            // shard's `decl_name()`, and the attested form only where the lookup reads it:
+            // strictly clean, no `--allow-sorry`), and a failed read reports the receipts
+            // as not persisted rather than failing a verified file; the degrade half reads
+            // the wire keys, which the entrance above keeps unmarked.
+            let lookups: Vec<(&pack::CheckShardBatchItem, &str)> = req_items
+                .iter()
+                .zip(uncached_shards.iter().map(|(_, s)| s.decl_name()))
+                .collect();
+            let unstored = super::items_lookup_would_not_serve(
+                store,
+                &lookups,
+                hygiene_strictly_clean && !allow_sorry,
+                file,
+            );
             let persisted =
                 super::note_wire_receipts_persisted(&mut out_json, &req_items, unstored, file);
             crate::phase_timing::record_active_span_since("elaboration", elab_started);

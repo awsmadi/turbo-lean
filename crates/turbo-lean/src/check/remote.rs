@@ -457,10 +457,16 @@ pub fn try_stateless_remote_check(
     kernel_prov.insert_json_fields(&mut out_json);
     // The degrade half reads the wire keys, like the publish gate above, and the stored
     // half reads the published rows back (this arm publishes plain keys; the read-back
-    // applies the full check's attested-receipt test to either form that lookup reads, and
-    // a failed read reports the receipts as not persisted); nothing ties it to the split
-    // flag any more.
-    let unstored = super::keys_without_rows(&store, &req_items, file);
+    // applies the full check's attested-receipt test, on each shard's `decl_name()`, to
+    // either form that lookup reads, and a failed read reports the receipts as not
+    // persisted); nothing ties it to the split flag any more. The file is clean for
+    // certification and the CLI admits no `--allow-sorry` here, so the lookup reads the
+    // attested form too.
+    let lookups: Vec<(&pack::CheckShardBatchItem, &str)> = req_items
+        .iter()
+        .zip(split.shards.iter().map(|s| s.decl_name()))
+        .collect();
+    let unstored = super::items_lookup_would_not_serve(&store, &lookups, true, file);
     let persisted =
         super::note_wire_receipts_persisted(&mut out_json, &req_items, unstored, file);
     super::debug_assert_receipts_fields(&out_json);

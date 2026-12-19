@@ -2852,10 +2852,32 @@ impl TurboStore {
         expected_decl: &str,
         expected_kernel_type_hash: &str,
     ) -> bool {
-        let Ok(Some(entries)) = self.get_cached_action_no_hit_bump(action_key, trust_domain) else {
-            return false;
-        };
-        self.outputs_have_attested_decl_receipt(&entries, expected_decl, expected_kernel_type_hash)
+        self.try_has_attested_decl_receipt(
+            action_key,
+            trust_domain,
+            expected_decl,
+            expected_kernel_type_hash,
+        )
+        .unwrap_or(false)
+    }
+
+    /// [`Self::has_attested_decl_receipt`] with the read's error kept, for a caller that
+    /// reports a failed read rather than reading it as a miss.
+    pub fn try_has_attested_decl_receipt(
+        &self,
+        action_key: &str,
+        trust_domain: &str,
+        expected_decl: &str,
+        expected_kernel_type_hash: &str,
+    ) -> Result<bool> {
+        Ok(match self.get_cached_action_no_hit_bump(action_key, trust_domain)? {
+            Some(entries) => self.outputs_have_attested_decl_receipt(
+                &entries,
+                expected_decl,
+                expected_kernel_type_hash,
+            ),
+            None => false,
+        })
     }
 
     pub fn outputs_have_attested_decl_receipt(

@@ -5157,15 +5157,31 @@ fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
         healthy_actions > 0 && healthy_outputs > 0,
         "control: the healthy attested row is in both raw tables"
     );
-    // The read-back a keyed remote summary rests on, over the same reply. It applies the
-    // single-file lookup's own test to either key form, so the healthy item counts as
-    // stored through its attested row and only the marked one is missing: that arm notes
-    // partial, never stored.
-    assert_eq!(keys_without_rows(&store, &items, &dir), 1);
+    // The read-back a keyed remote summary rests on, over the same reply. Each item rides
+    // with its shard's `decl_name()` (the item carries the rooted name), as the arms pass it.
+    let lookup = |store: &TurboStore, its: &[pack::CheckShardBatchItem], attested: bool| {
+        let pairs: Vec<(&pack::CheckShardBatchItem, &str)> = its
+            .iter()
+            .map(|i| (i, i.decl_name.strip_prefix("_root_.").unwrap_or(&i.decl_name)))
+            .collect();
+        items_lookup_would_not_serve(store, &pairs, attested, &dir)
+    };
+    // It applies the single-file lookup's own test to either key form, so the healthy item
+    // counts as stored through its attested row and only the marked one is missing: that
+    // arm notes partial, never stored.
+    assert_eq!(lookup(&store, &items, true), 1);
+    // Where the lookup reads no attested form (a file checked with `--allow-sorry`), the
+    // healthy item's attested row serves nothing, so it is missing too.
+    assert_eq!(
+        lookup(&store, &items, false),
+        2,
+        "an attested row the lookup does not read is not a stored receipt"
+    );
     // A row is not a receipt: a planted plain-key row whose receipt records another kernel
     // type hash is one the lookup would invalidate and re-verify, so the read-back counts
     // its item as missing, though the row is there. Controls: the same row read with the
-    // hash it records (rooted or not) serves, and an item with no expected hash never does.
+    // hash it records serves, under either attested setting since it is the plain form, and
+    // an item with no expected hash never does.
     let stale_kth = "3".repeat(64);
     let stale_key = "stale-shard-key";
     let stale_receipt = make_attested_shard_receipt_bytes(
@@ -5186,33 +5202,30 @@ fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
     assert!(store.has_theorem_shard(stale_key), "fixture: the planted row is there");
     let wanted_kth = "4".repeat(64);
     assert_eq!(
-        keys_without_rows(&store, &[item(stale_key, "_root_.Off.stale", &wanted_kth)], &dir),
+        lookup(&store, &[item(stale_key, "_root_.Off.stale", &wanted_kth)], true),
         1,
         "a row whose receipt records another kernel type hash is not stored"
     );
-    assert_eq!(
-        keys_without_rows(&store, &[item(stale_key, "_root_.Off.stale", &stale_kth)], &dir),
-        0,
-        "control: the same row read with the hash it records serves"
-    );
-    assert_eq!(
-        keys_without_rows(&store, &[item(stale_key, "Off.stale", &stale_kth)], &dir),
-        0,
-        "control: the decl name compares de-rooted"
-    );
+    for attested in [true, false] {
+        assert_eq!(
+            lookup(&store, &[item(stale_key, "_root_.Off.stale", &stale_kth)], attested),
+            0,
+            "control: the same plain row read with the hash it records serves"
+        );
+    }
     let mut no_hash = item(stale_key, "Off.stale", &stale_kth);
     no_hash.expected_kernel_type_hash = None;
-    assert_eq!(keys_without_rows(&store, &[no_hash], &dir), 1);
+    assert_eq!(lookup(&store, &[no_hash], true), 1);
     // A read-back that fails (the table it reads is gone) counts every item as missing,
     // so a verified healthy batch notes partial instead of failing the check.
     let healthy_only = &items[..1];
     assert_eq!(
-        keys_without_rows(&store, healthy_only, &dir),
+        lookup(&store, healthy_only, true),
         0,
         "control: the healthy row reads back before the table is dropped"
     );
     store.conn.execute_batch("DROP TABLE action_outputs")?;
-    let unstored = keys_without_rows(&store, healthy_only, &dir);
+    let unstored = lookup(&store, healthy_only, true);
     assert_eq!(unstored, healthy_only.len());
     let mut out = serde_json::json!({});
     assert!(!note_wire_receipts_persisted(
