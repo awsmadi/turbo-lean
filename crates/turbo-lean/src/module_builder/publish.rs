@@ -8912,18 +8912,22 @@ fn build_project_modules_native_inner(
                         continue;
                     }
                     match res {
-                        Ok(hashed_items) => {
-                            if let Err(e) = commit_staged_module_cas_entry(
-                                store,
-                                &mod_key,
-                                &cfg.toolchain,
-                                trust_domain,
-                                pin_level,
-                                dur_ms,
-                                hashed_items,
-                            ) {
+                        Ok(hashed_items) => match commit_staged_module_cas_entry(
+                            store,
+                            &mod_key,
+                            &cfg.toolchain,
+                            trust_domain,
+                            pin_level,
+                            dur_ms,
+                            hashed_items,
+                        ) {
+                            Err(e) => {
                                 fatal_err = Some(e);
-                            } else if kernel_audit && !is_untrusted && trust_domain == "trusted" {
+                            }
+                            // Nothing persisted locally (a degrade-marked key, or a refused
+                            // publish): there is no local row for the remote push to send.
+                            Ok(None) => {}
+                            Ok(Some(_)) if kernel_audit && !is_untrusted && trust_domain == "trusted" => {
                                 if let Some(ref rem_url) = remote_cache_url {
                                     let replay_dig = dag.nodes.get(&mod_name).and_then(|n| {
                                         compute_replayed_olean_ilean_digest(&n.olean_path).ok()
@@ -8941,7 +8945,8 @@ fn build_project_modules_native_inner(
                                     );
                                 }
                             }
-                        }
+                            Ok(Some(_)) => {}
+                        },
                         Err(e) => {
                             fatal_err = Some(e);
                         }
