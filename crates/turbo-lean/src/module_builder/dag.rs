@@ -6116,6 +6116,13 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
     let clean: String = raw.char_indices().map(|(b, c)| if flat.as_bytes()[b] == raw.as_bytes()[b] { c } else { ' ' }).collect();
     let lean_option_bindings = collect_lakefile_abbrevs_with_policy(&clean, is_root_pkg);
     let tokens_per_line = lean_tokens_by_line(&clean);
+    // The block parser's aborts (a `;` in a declaration block, a dependency's multi-line string)
+    // discard the parse: the records already made and every field after the abort go unread. A
+    // file whose code names a soundness-bearing field keeps the abort a soundness refusal, by the
+    // same name test the guard wrap uses; anything else is the parser's can't-model limit.
+    let abort_class = || {
+        if lean_code_names_soundness_field(&splitter::strip_string_literals(&raw)) { RefusalClass::Soundness } else { RefusalClass::CantModel }
+    };
     // The root reports every dynamic construct at once; a dependency records the first.
     let hits = dynamic_lake_constructs(&clean, is_root_pkg, lean_path);
     if lean_option_bindings.scoped {
@@ -6332,13 +6339,14 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported statement `{trimmed}` inside declaration block in {} at line {line_no}", lean_path.display()))?;
                     current_block = DeclBlock::Unknown; continue;
                 }
-                // Can't-model, stated: the line-based field reader cannot model a `;` inside a
-                // declaration block (on the root the guard already refuses `;` and the wrap marks
-                // it; a dependency's reaches here), nor a dependency's multi-line string in a
-                // field below. Real lake reads both, so these refusals carry the marker; the
-                // root's multi-line string stays fatal (see there).
+                // The line-based field reader cannot model a `;` inside a declaration block (on
+                // the root the guard already refuses `;`; a dependency's reaches here), nor a
+                // dependency's multi-line string in a field below. Real lake reads both, so these
+                // are can't-model refusals carrying the marker, unless the file names a
+                // soundness-bearing field the abort leaves unread (`abort_class`); the root's
+                // multi-line string stays fatal (see there).
                 if tokens_per_line.get(line_no - 1).is_some_and(|l| l.contains(&";")) {
-                    return Err(RefusalClass::CantModel.mint(format!("Unsupported Lean syntax in {}: `;` inside declaration block at line {line_no}: fail-closed static Lake config gate", lean_path.display())));
+                    return Err(abort_class().mint(format!("Unsupported Lean syntax in {}: `;` inside declaration block at line {line_no}: fail-closed static Lake config gate", lean_path.display())));
                 }
                 let Some((k_raw, v_start)) = trimmed.split_once(":=") else {
                     let _ = scope.on_scope_cmd(trimmed);
@@ -6366,7 +6374,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     if (braced && next_t == "}" && complete) || next_indent == 0 || (next_indent < indent && complete) || (next_indent == indent && complete && !starts_with_cont_op(next_t)) { break; }
                     check_embedded_cmd(lines[i + off], i + off, dsl, &mut pkg)?;
                     if tokens_per_line.get(i + off).is_some_and(|l| l.contains(&";")) {
-                        return Err(RefusalClass::CantModel.mint(format!("Unsupported Lean syntax in {}: `;` inside declaration block at line {}: fail-closed static Lake config gate", lean_path.display(), i + off + 1)));
+                        return Err(abort_class().mint(format!("Unsupported Lean syntax in {}: `;` inside declaration block at line {}: fail-closed static Lake config gate", lean_path.display(), i + off + 1)));
                     }
                     let ok = match field_es {
                         None => next_indent > indent && ExprState::from_rhs(next_t, next_indent, indent, indent, false, dsl).flatten().map(|es| field_es = Some(es)).is_some(),
@@ -6384,8 +6392,9 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     // value, and a root field the model did not read can change which sources or
                     // options it verified (`srcDir` decides the sources), so the trusted stock-lake
                     // fallback must not build the root on a model that skipped it. A dependency's
-                    // is the parser's can't-model limit and carries the marker.
-                    let class = if is_root_pkg { RefusalClass::Soundness } else { RefusalClass::CantModel };
+                    // is the parser's can't-model limit and carries the marker, unless its file
+                    // names a soundness-bearing field the abort leaves unread (`abort_class`).
+                    let class = if is_root_pkg { RefusalClass::Soundness } else { abort_class() };
                     return Err(class.mint(format!("Unsupported multi-line string in field `{}` in {} at line {}: fail-closed static Lake config gate", key, lean_path.display(), line_no)));
                 }
                 let location = || format!("{} at line {}", lean_path.display(), line_no);
@@ -16527,33 +16536,51 @@ mod tests {
         Ok(())
     }
 
-    /// The block parser's can't-model refusals carry the marker with their message: a `;` on a
-    /// declaration block's field line reaches the parser on a dependency (the root's `;` is the
-    /// guard's refusal, which the wrap already marks). The fixtures name no option field
-    /// (`leanOptions`, `moreLeanArgs`, `weakLeanArgs`, `needs`): with a `;` in the file those
-    /// trip the scoped-options gate first (pinned by `dep_semicolon_with_option_field_draws_the_scoped_options_gate`).
+    /// A `;` on a declaration block's field line reaches the block parser on a dependency (the
+    /// root's `;` is the guard's refusal) and aborts the parse: the fields already read and every
+    /// field after it go unread. The abort carries the can't-model marker only when the file names
+    /// no soundness-bearing field; one on the `;` line, before it or after it keeps the abort fatal
+    /// and unmarked. The fixtures name no option field (`leanOptions`, `moreLeanArgs`,
+    /// `weakLeanArgs`) and no `needs`: with a `;` in the file those trip the scoped-options gate
+    /// first (pinned by `dep_semicolon_with_option_field_draws_the_scoped_options_gate`).
     #[test]
-    fn dep_semicolon_on_block_field_line_carries_marker() -> Result<()> {
-        let body = "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  libName := \"a\"; srcDir := \"x\"\n";
-        let (msg, marked) = lean_config_refusal("blk-semi-field", body, false)?;
+    fn dep_semicolon_on_block_field_line_classes_by_the_file() -> Result<()> {
+        let head = "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n";
+        for (tag, block, which) in [
+            ("blk-semi-field-be", "  libName := \"a\"; backend := .llvm\n", "`backend` on the `;` line"),
+            ("blk-semi-field-src", "  libName := \"a\"; srcDir := \"x\"\n", "`srcDir` on the `;` line"),
+            ("blk-semi-field-before", "  precompileImports := true\n  libName := \"a\"; roots := #[`A]\n", "a field read before the `;`"),
+            ("blk-semi-field-after", "  libName := \"a\"; roots := #[`A]\n  plugins := #[p]\n", "a field after the `;`"),
+        ] {
+            let (msg, marked) = lean_config_refusal(tag, &format!("{head}{block}"), false)?;
+            assert!(msg.contains("`;` inside declaration block at line"), "the block parser's arm: {msg}");
+            assert!(!marked, "{which} keeps the abort unmarked: {msg}");
+        }
+        let body = format!("{head}  libName := \"a\"; roots := #[`A]\n");
+        let (msg, marked) = lean_config_refusal("blk-semi-field", &body, false)?;
         assert!(msg.contains("`;` inside declaration block at line 5: fail-closed static Lake config gate"), "the block parser's arm: {msg}");
-        assert!(marked, "a dependency's `;` in a declaration block is a can't-model refusal: {msg}");
-        // The root's control names no soundness-bearing field (`srcDir` is one), so the wrap's
-        // class is the guard's own.
-        let root_body = "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  libName := \"a\"; roots := #[`A]\n";
-        let (root, marked) = lean_config_refusal("blk-semi-field-root", root_body, true)?;
+        assert!(marked, "control: with no soundness-bearing field the abort is a can't-model refusal: {msg}");
+        let (root, marked) = lean_config_refusal("blk-semi-field-root", &body, true)?;
         assert!(marked && root.contains("`;` (line 5)"), "control: the root's `;` is the guard's refusal, marked by the wrap: {root}");
         Ok(())
     }
 
-    /// A `;` on a continuation line a field's value consumed is the same can't-model refusal (a
-    /// non-option field, for the reason the field-line test states).
+    /// A `;` on a continuation line a field's value consumed is the same abort, classed the same
+    /// way (non-option fields, for the reason the field-line test states).
     #[test]
-    fn dep_semicolon_on_block_continuation_carries_marker() -> Result<()> {
-        let body = "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  moreLinkArgs := #[\"-a\",\n    \"-b\"]; foo\n";
-        let (msg, marked) = lean_config_refusal("blk-semi-cont", body, false)?;
+    fn dep_semicolon_on_block_continuation_classes_by_the_file() -> Result<()> {
+        let head = "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n";
+        for (tag, block, which) in [
+            ("blk-semi-cont-dyn", "  dynlibs := #[\"-a\",\n    \"-b\"]; foo\n", "the continued field itself"),
+            ("blk-semi-cont-after", "  moreLinkArgs := #[\"-a\",\n    \"-b\"]; foo\n  backend := .llvm\n", "a field after the `;`"),
+        ] {
+            let (msg, marked) = lean_config_refusal(tag, &format!("{head}{block}"), false)?;
+            assert!(msg.contains("`;` inside declaration block at line 6: fail-closed static Lake config gate"), "the continuation arm: {msg}");
+            assert!(!marked, "{which}, soundness-bearing, keeps the abort unmarked: {msg}");
+        }
+        let (msg, marked) = lean_config_refusal("blk-semi-cont", &format!("{head}  moreLinkArgs := #[\"-a\",\n    \"-b\"]; foo\n"), false)?;
         assert!(msg.contains("`;` inside declaration block at line 6: fail-closed static Lake config gate"), "the continuation arm: {msg}");
-        assert!(marked, "a `;` on a consumed continuation line is a can't-model refusal: {msg}");
+        assert!(marked, "control: a `;` on a consumed continuation line of a passive field is a can't-model refusal: {msg}");
         Ok(())
     }
 
@@ -16576,13 +16603,23 @@ mod tests {
     }
 
     /// A dependency's multi-line string in a field (the guard collects these rather than
-    /// refusing them) reaches the block parser and carries the marker.
+    /// refusing them) reaches the block parser and aborts it before the field's value is classed.
+    /// In a soundness-bearing field (`srcDir`, or `moreLeanArgs` ahead of the option allowlist) the
+    /// abort stays fatal and unmarked; in a passive field it carries the marker.
     #[test]
-    fn dep_multiline_string_in_field_carries_marker() -> Result<()> {
-        let body = "import Lake\nopen Lake DSL\npackage demo where\n  srcDir := \"s\\\n    rc\"\n";
-        let (msg, marked) = lean_config_refusal("blk-mls-dep", body, false)?;
-        assert!(msg.contains("Unsupported multi-line string in field `srcDir`") && msg.contains("at line 4: fail-closed static Lake config gate"), "{msg}");
-        assert!(marked, "a dependency's multi-line string in a field is a can't-model refusal: {msg}");
+    fn dep_multiline_string_in_field_classes_by_the_file() -> Result<()> {
+        let head = "import Lake\nopen Lake DSL\npackage demo where\n";
+        for (tag, field, value) in [
+            ("blk-mls-dep-src", "srcDir", "\"s\\\n    rc\""),
+            ("blk-mls-dep-args", "moreLeanArgs", "#[\"-Da\\\n    b\"]"),
+        ] {
+            let (msg, marked) = lean_config_refusal(tag, &format!("{head}  {field} := {value}\n"), false)?;
+            assert!(msg.contains(&format!("Unsupported multi-line string in field `{field}`")) && msg.contains("at line 4: fail-closed static Lake config gate"), "{msg}");
+            assert!(!marked, "a multi-line string in `{field}` keeps the abort unmarked: {msg}");
+        }
+        let (msg, marked) = lean_config_refusal("blk-mls-dep", &format!("{head}  description := \"s\\\n    rc\"\n"), false)?;
+        assert!(msg.contains("Unsupported multi-line string in field `description`") && msg.contains("at line 4: fail-closed static Lake config gate"), "{msg}");
+        assert!(marked, "control: a dependency's multi-line string in a passive field is a can't-model refusal: {msg}");
         Ok(())
     }
 
