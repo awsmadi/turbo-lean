@@ -905,9 +905,16 @@ pub(crate) fn checked_ld_dir_entry(dir: &Path, builder: &str) -> Option<String> 
 /// A toolchain's search-path entries through the arms its variables' builders share: its
 /// `lib/lean` takes the hard LEAN_PATH arm (`checked_lean_path_entry`), and its `lib/lean`
 /// and `lib` take the best-effort LD arm (`checked_ld_dir_entry`, `builder` naming the
-/// dropper). Every site that appends a toolchain's dirs to a value it joins itself goes
-/// through here, so a `:`-carrying toolchain root is refused with the dir named the same
-/// way everywhere, never hand-joined into a value that splits it into a relative piece.
+/// dropper). The sites that append a toolchain's dirs to a value they join themselves take
+/// these arms in one of three shapes, so a `:`-carrying toolchain root is refused with the
+/// dir named the same way everywhere, never hand-joined into a value that splits it into a
+/// relative piece. A site that builds both variables goes through this helper (the Lake-env
+/// spawn, the trusted identity reader, the parser gate). A site that builds LEAN_PATH alone
+/// takes the hard arm itself (the server's toolchain append, the zygote worker's compile
+/// env), since the LD arm warns as it drops and such a site builds no loader path. A site
+/// that joins its entries' RESOLVED text (the zygote's request-time resolve and its pool)
+/// takes the resolve-then-check helper instead (`canonicalized_checked_lean_path_entry`),
+/// since a symlink target's text is what it joins.
 pub(crate) fn checked_toolchain_search_entries(
     tc_lib_lean: &Path,
     tc_lib: &Path,

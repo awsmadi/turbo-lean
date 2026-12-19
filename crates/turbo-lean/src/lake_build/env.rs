@@ -284,20 +284,20 @@ fn spawn_lake_env_with_pairs(canon_proj: &ProjectDir) -> Result<SpawnedLakeEnv> 
             }
         }
     }
-    // The toolchain's LEAN_PATH entry is held to the declared-entry rule, so a bad root
-    // fails here with the toolchain dir named.
-    lean_path_parts.push(
-        crate::module_builder::path_to_utf8_lean_path_entry(&tc_lib_lean)
-            .and_then(|s| checked_entry(s, SearchPathVar::LeanPath))
-            .with_context(|| {
-                format!(
-                    "toolchain directory `{}` cannot be a LEAN_PATH entry",
-                    tc_lib_lean.display()
-                )
-            })?,
-    );
-    push_declared_ld(&mut ld_parts, &tc_lib_lean);
-    push_declared_ld(&mut ld_parts, &tc_lib);
+    // The toolchain's dirs take the arms every toolchain-append site shares
+    // (`checked_toolchain_search_entries`): its `lib/lean` the hard LEAN_PATH arm, so a bad
+    // root fails here with the dir named, and its `lib/lean` and `lib` the best-effort LD arm.
+    let (tc_lean_path, tc_ld) = crate::module_builder::checked_toolchain_search_entries(
+        &tc_lib_lean,
+        &tc_lib,
+        "a Lake env",
+    )?;
+    lean_path_parts.extend(tc_lean_path);
+    for s in tc_ld {
+        if !ld_parts.contains(&s) {
+            ld_parts.push(s);
+        }
+    }
     // The inherited LD_LIBRARY_PATH is per process, so it stays out of the cached map;
     // `ValidatedLakeEnv::into_served` appends it on every serve.
 

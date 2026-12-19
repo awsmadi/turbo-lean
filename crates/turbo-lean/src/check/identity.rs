@@ -540,10 +540,11 @@ fn untrusted_reader_lean_path(
 /// toolchain's `lib/lean` and `lib`. Every dir this function joins takes the rule its
 /// variable's builders share. The scratch dir takes the hard LEAN_PATH arm
 /// (`checked_lean_path_entry`), and the toolchain's dirs go through
-/// `checked_toolchain_search_entries`, the shape every site that appends a toolchain
-/// shares: `lib/lean` takes the same hard arm, so a `:`-carrying prefix fails with the dir
-/// named instead of splitting the search path into a relative piece that would resolve
-/// against the reader's cwd, and the two library dirs take the best-effort arm
+/// `checked_toolchain_search_entries`, the shape every site that appends a toolchain to
+/// both variables shares: `lib/lean` takes the same hard arm, so a `:`-carrying prefix
+/// fails with the dir named instead of splitting the search path into a relative piece
+/// that would resolve against the reader's cwd, and the two library dirs take the
+/// best-effort arm
 /// (`checked_ld_dir_entry`), which drops a dir the loader would split (a `;` in it) with
 /// its warning. A non-UTF-8 prefix is refused outright: a lossy read would name no dir at
 /// all.
