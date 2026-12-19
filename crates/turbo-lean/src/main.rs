@@ -2684,17 +2684,18 @@ fn run(cli: Cli) -> Result<()> {
             };
             let declares_inputs = declared_inputs_tag.is_some();
             // What the tag stands for, so both refusals below say what the workspace really
-            // declares. The reason reads the same resolve the tag pass ran; the neutral
-            // wording covers a resolve that no longer answers.
-            let declared_reason = if declares_inputs {
+            // declares. It is read only when one of them fires: the reason resolves the
+            // workspace again, which a tagged evaluation that goes on never needs (that resolve
+            // is not memoized for every workspace). The neutral wording covers a resolve that no
+            // longer answers.
+            let declared_reason = || {
                 module_builder::resolve_project_config(&proj_dir)
                     .ok()
                     .and_then(|cfg| module_builder::workspace_lake_inputs_reason(&cfg))
-            } else {
-                None
             };
-            let declared_claim = declared_reason
-                .map_or("whose Lake workspace declares inputs or recipes", |r| r.claim());
+            let declared_claim = |reason: Option<module_builder::LakeInputsReason>| {
+                reason.map_or("whose Lake workspace declares inputs or recipes", |r| r.claim())
+            };
             let toolchain = lake_build::detect_toolchain(&proj_dir);
             if !server::is_toolchain_installed(&toolchain) {
                 eprintln!("error: toolchain '{}' is not installed", toolchain);
@@ -2722,11 +2723,12 @@ fn run(cli: Cli) -> Result<()> {
                 // scan false positive, which gates there, is offered this flag by the
                 // hint (keyed on this same tag), and evaluates here.
                 if declares_inputs {
+                    let reason = declared_reason();
                     anyhow::bail!(
                         "--lean-path cannot evaluate `{}`, {}: {}",
                         proj_dir.display(),
-                        declared_claim,
-                        declared_reason.map_or(
+                        declared_claim(reason),
+                        reason.map_or(
                             "the resolved Lake environment binds them into the module keys, not a search path, and nothing ties the oleans an explicit path names to them",
                             |r| r.why_not_a_search_path()
                         )
@@ -2852,7 +2854,7 @@ fn run(cli: Cli) -> Result<()> {
                                 "Failed to resolve Lake environment for `{}`{}: fail-closed eval gate{}",
                                 proj_dir.display(),
                                 if declares_inputs {
-                                    format!(" {declared_claim}")
+                                    format!(" {}", declared_claim(declared_reason()))
                                 } else {
                                     String::new()
                                 },
