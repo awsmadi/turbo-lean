@@ -3034,6 +3034,43 @@ pub(crate) fn is_clean_pinned_git_checkout(
     expected_rev: &str,
     pkg_opt: Option<&PackageConfig>,
 ) -> bool {
+    clean_pinned_git_checkout_in_scope(pkg_root, expected_rev, PinScope::Root(pkg_opt))
+}
+
+/// The part of a Git checkout a clean-pin check vouches for.
+#[derive(Clone, Copy)]
+enum PinScope<'a> {
+    /// The checkout root is the package root. With `None` (no resolved package config) every
+    /// gitlink fails and no build directory is exempt.
+    Root(Option<&'a PackageConfig>),
+    /// The package is the Lake package at `dir`, a manifest `subDir` relative to the checkout
+    /// root. Every gitlink in the checkout fails. Untracked non-`.lean` files under
+    /// `dir/<buildDir>` are exempt the way a root package's own build directory is; everything
+    /// else in the whole checkout must be clean, since the pin covers the whole repository.
+    SubDir {
+        dir: &'a Path,
+        pkg: Option<&'a PackageConfig>,
+    },
+}
+
+/// `p` without `.` components, if it is relative and has no `..`, root or prefix component.
+fn plain_relative_path(p: &Path) -> Option<PathBuf> {
+    let mut norm = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(c) => norm.push(c),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(norm)
+}
+
+fn clean_pinned_git_checkout_in_scope(
+    checkout_root: &Path,
+    expected_rev: &str,
+    scope: PinScope<'_>,
+) -> bool {
     let expected = expected_rev.trim();
     if expected.is_empty()
         || expected.starts_with('-')
@@ -3042,16 +3079,30 @@ pub(crate) fn is_clean_pinned_git_checkout(
     {
         return false;
     }
-    let Some(canon) = canonicalize_dir_cached(pkg_root) else {
+    let Some(canon) = canonicalize_dir_cached(checkout_root) else {
         return false;
     };
     if !canon.join(".git").exists() {
-        return TRUSTED_SNAPSHOT_GIT_PIN_DIRS
-            .get()
-            .and_then(|s| s.lock().ok())
-            .is_some_and(|g| g.contains(&(canon, expected.to_ascii_lowercase())));
+        // A trusted snapshot is recorded for a package root, never for the repository around a
+        // `subDir` package.
+        return matches!(scope, PinScope::Root(_))
+            && TRUSTED_SNAPSHOT_GIT_PIN_DIRS
+                .get()
+                .and_then(|s| s.lock().ok())
+                .is_some_and(|g| g.contains(&(canon, expected.to_ascii_lowercase())));
     }
-    let cfg_tag = pkg_opt.map(|p| p.config_digest.clone()).unwrap_or_default();
+    let (pkg_opt, gitlink_pkg) = match scope {
+        PinScope::Root(pkg) => (pkg, pkg),
+        PinScope::SubDir { pkg, .. } => (pkg, None),
+    };
+    let cfg_tag = match scope {
+        PinScope::Root(pkg) => pkg.map(|p| p.config_digest.clone()).unwrap_or_default(),
+        PinScope::SubDir { dir, pkg } => format!(
+            "\0subdir\0{}\0{}",
+            dir.to_string_lossy(),
+            pkg.map(|p| p.config_digest.as_str()).unwrap_or_default()
+        ),
+    };
     let window = current_memo_window();
     let key = (
         canon.clone(),
@@ -3072,7 +3123,7 @@ pub(crate) fn is_clean_pinned_git_checkout(
             &[expected],
             Path::new("."),
             |rel| {
-                let touches = pkg_opt.is_none_or(|pkg| package_gitlink_touches_lean(rel, pkg));
+                let touches = gitlink_pkg.is_none_or(|pkg| package_gitlink_touches_lean(rel, pkg));
                 if !touches {
                     allowed_gitlinks.push(rel.to_path_buf());
                 }
@@ -3120,16 +3171,17 @@ pub(crate) fn is_clean_pinned_git_checkout(
         if !st_out.status.success() {
             return Some(false);
         }
+        // The package's own Lake build directory, relative to the checkout root.
         let build_dir_rel: Option<PathBuf> = pkg_opt.and_then(|pkg| {
-            let mut norm = PathBuf::new();
-            for comp in pkg.build_dir.components() {
-                match comp {
-                    std::path::Component::Normal(c) => norm.push(c),
-                    std::path::Component::CurDir => {}
-                    _ => return None,
+            let build_dir =
+                plain_relative_path(&pkg.build_dir).filter(|b| !b.as_os_str().is_empty())?;
+            match scope {
+                PinScope::Root(_) => Some(build_dir),
+                PinScope::SubDir { dir, .. } => {
+                    let dir = plain_relative_path(dir).filter(|d| !d.as_os_str().is_empty())?;
+                    Some(dir.join(build_dir))
                 }
             }
-            (!norm.as_os_str().is_empty()).then_some(norm)
         });
         let entries = st_out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
         for rec in entries {
@@ -5437,11 +5489,15 @@ pub(super) fn is_clean_git_pinned_pkg(
     if is_root_pkg { return false; }
     let Some(rev) = manifest_pinned_git_rev_for_pkg(cfg, pkg_name, pkg_base_name, pkg_root)
         else { return false };
-    if is_clean_pinned_git_checkout(pkg_root, rev, package_by_root(cfg, pkg_root)) {
+    let pkg = package_by_root(cfg, pkg_root);
+    if is_clean_pinned_git_checkout(pkg_root, rev, pkg) {
         return true;
     }
     // A subDir is clean only if its exact manifest checkout is clean, the
     // package is a tree in that commit, and no link redirects the package.
+    // The checkout is the whole repository: every gitlink in it fails, and only
+    // the package's own build directory under the subDir may hold untracked
+    // build outputs, as for a package at the root of its checkout.
     let Some(mp) = cfg.manifest_packages.iter().find(|mp| mp.pkg_type == "git"
         && mp.dir == pkg_root && mp.rev.as_deref() == Some(rev)) else { return false };
     let repo = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir)
@@ -5449,7 +5505,8 @@ pub(super) fn is_clean_git_pinned_pkg(
     let Ok(prefix) = pkg_root.strip_prefix(&repo) else { return false };
     let Some(path) = prefix.to_str() else { return false };
     if path.is_empty() || pkg_root.canonicalize().ok().as_deref() != Some(pkg_root)
-        || !repo.join(".git").is_dir() || !is_clean_pinned_git_checkout(&repo, rev, None)
+        || !repo.join(".git").is_dir()
+        || !clean_pinned_git_checkout_in_scope(&repo, rev, PinScope::SubDir { dir: prefix, pkg })
     { return false; }
     crate::trusted_tools::git_readonly_checkout(&repo).is_ok_and(|mut git| {
         git.arg("-C").arg(&repo).args(["cat-file", "-t", &format!("{rev}:{path}")])
@@ -11908,6 +11965,279 @@ lean_lib Smoke where
         );
 
         let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    /// A manifest-pinned Git checkout `<proj>/.lake/packages/plainlib` whose Lake package is the
+    /// `subDir` `lean/` of a larger repository. The pinned commit also holds `README.md`,
+    /// `docs/notes.txt`, a committed symlink `alias -> lean`, a `.gitignore` that ignores `/gen/`,
+    /// and a tracked `lean/.lake/build/kept.txt`. Removed on drop.
+    #[cfg(unix)]
+    struct SubdirPinFixture {
+        dir: PathBuf,
+        proj: PathBuf,
+        repo: PathBuf,
+        rev: String,
+    }
+
+    #[cfg(unix)]
+    impl Drop for SubdirPinFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    fn subdir_pin_git(repo: &Path, args: &[&str]) -> Result<String> {
+        let git_bin = std::env::var_os("TURBO_LEAN_GIT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("git"));
+        let out = std::process::Command::new(git_bin)
+            .args(args)
+            .current_dir(repo)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?.trim().to_string())
+    }
+
+    /// `packages_link`: `<proj>/.lake/packages` is a symlink to the directory that holds the
+    /// checkout. `gitlink`: the pinned commit also records a gitlink at `vendor/tests`.
+    #[cfg(unix)]
+    fn subdir_pin_fixture(tag: &str, packages_link: bool, gitlink: bool) -> Result<SubdirPinFixture> {
+        let base = std::env::temp_dir().join(format!(
+            "turbo_subdir_pin_{tag}_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+        let dir = base.canonicalize()?;
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join(".lake"))?;
+        let pkgs = if packages_link {
+            let elsewhere = dir.join("elsewhere");
+            fs::create_dir_all(&elsewhere)?;
+            std::os::unix::fs::symlink(&elsewhere, proj.join(".lake/packages"))?;
+            elsewhere
+        } else {
+            proj.join(".lake/packages")
+        };
+        let real_repo = pkgs.join("plainlib");
+        for (rel, body) in [
+            ("lean/lakefile.toml", "name = \"plainlib\"\n[[lean_lib]]\nname = \"PlainLib\"\n"),
+            ("lean/PlainLib.lean", "def plainConst : Nat := 1\n"),
+            ("lean/.lake/build/kept.txt", "tracked\n"),
+            ("README.md", "monorepo\n"),
+            ("docs/notes.txt", "notes\n"),
+            (".gitignore", "/gen/\n"),
+        ] {
+            let path = real_repo.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, body)?;
+        }
+        std::os::unix::fs::symlink("lean", real_repo.join("alias"))?;
+        // `add -f`: a user's global excludes file must not leave a fixture file untracked.
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.com"],
+            &["config", "user.name", "Test"],
+            &["add", "-f", "."],
+            &["commit", "-q", "--no-gpg-sign", "-m", "base"],
+        ] {
+            subdir_pin_git(&real_repo, args)?;
+        }
+        if gitlink {
+            let first = subdir_pin_git(&real_repo, &["rev-parse", "HEAD"])?;
+            let entry = format!("160000,{first},vendor/tests");
+            subdir_pin_git(&real_repo, &["update-index", "--add", "--cacheinfo", &entry])?;
+            subdir_pin_git(&real_repo, &["commit", "-q", "--no-gpg-sign", "-m", "gitlink"])?;
+            fs::create_dir_all(real_repo.join("vendor/tests"))?;
+        }
+        let rev = subdir_pin_git(&real_repo, &["rev-parse", "HEAD"])?;
+        Ok(SubdirPinFixture {
+            repo: proj.join(".lake/packages/plainlib"),
+            dir,
+            proj,
+            rev,
+        })
+    }
+
+    /// A workspace whose manifest pins `plainlib` at the fixture's commit with package directory
+    /// `<checkout>/<sub>`, and that package's root.
+    #[cfg(unix)]
+    fn subdir_pin_cfg(fx: &SubdirPinFixture, sub: &str) -> (ProjectConfig, PathBuf) {
+        let pkg_root = fx.repo.join(sub);
+        let mut root = make_test_pkg(fx.proj.clone(), Vec::new(), Vec::new());
+        root.name = "app".to_string();
+        root.base_name = "app".to_string();
+        let lib = make_test_lean_lib(
+            "PlainLib",
+            vec![GlobSpec::One("PlainLib".to_string())],
+            Vec::new(),
+        );
+        let mut dep = make_test_pkg(pkg_root.clone(), vec![lib], Vec::new());
+        dep.name = "plainlib".to_string();
+        dep.base_name = "plainlib".to_string();
+        let cfg = ProjectConfig {
+            toolchain: "leanprover/lean4:v4.36.0".to_string(),
+            lean_bin: PathBuf::from("lean"),
+            lean_githash: String::new(),
+            toolchain_lib_lean: PathBuf::new(),
+            toolchain_lib: PathBuf::new(),
+            root_pkg: root,
+            manifest_packages: vec![ManifestPackageEntry {
+                name: "plainlib".to_string(),
+                pkg_type: "git".to_string(),
+                dir: pkg_root.clone(),
+                rev: Some(fx.rev.clone()),
+                url: None,
+                config_file: None,
+                inherited: false,
+            }],
+            dep_pkgs: vec![dep],
+            canonical_config_digest: String::new(),
+            is_untrusted: false,
+        };
+        (cfg, pkg_root)
+    }
+
+    #[cfg(unix)]
+    fn subdir_pin_verdict(fx: &SubdirPinFixture, sub: &str) -> bool {
+        let (cfg, pkg_root) = subdir_pin_cfg(fx, sub);
+        is_clean_git_pinned_pkg(&cfg, false, "plainlib", "plainlib", &pkg_root)
+    }
+
+    /// Building a `subDir` package leaves untracked outputs under `<subDir>/.lake/build`. The
+    /// whole-repository check exempts them the way it exempts a root package's own build dir.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_with_build_outputs_is_clean() -> Result<()> {
+        let unbuilt = subdir_pin_fixture("unbuilt", false, false)?;
+        assert!(
+            subdir_pin_verdict(&unbuilt, "lean"),
+            "control: an unbuilt subDir package at its pin is clean"
+        );
+        let built = subdir_pin_fixture("built", false, false)?;
+        let out = built.repo.join("lean/.lake/build/lib/lean");
+        fs::create_dir_all(&out)?;
+        for name in ["PlainLib.olean", "PlainLib.ilean", "PlainLib.trace", "PlainLib.olean.hash"] {
+            fs::write(out.join(name), b"artifact")?;
+        }
+        assert!(
+            subdir_pin_verdict(&built, "lean"),
+            "untracked build outputs under the subDir's build dir must not make the pin dirty"
+        );
+        Ok(())
+    }
+
+    /// Inside the `subDir` package only build outputs are exempt: an untracked `.lean` source,
+    /// a `.lean` file under the build dir, and any modified tracked file still fail closed.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_untracked_source_or_modified_file_is_dirty() -> Result<()> {
+        for (rel, body) in [
+            ("lean/Extra.lean", "def extra : Nat := 2\n"),
+            ("lean/.lake/build/lib/lean/Gen.lean", "def gen : Nat := 3\n"),
+            ("lean/PlainLib.lean", "def plainConst : Nat := 10\n"),
+            ("lean/.lake/build/kept.txt", "tracked, then edited\n"),
+        ] {
+            let fx = subdir_pin_fixture("dirty", false, false)?;
+            let path = fx.repo.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, body)?;
+            assert!(
+                !subdir_pin_verdict(&fx, "lean"),
+                "{rel} must make the subDir pin dirty"
+            );
+        }
+        Ok(())
+    }
+
+    /// The pin covers the whole repository, so the rule for a package at the root of its
+    /// checkout (anything untracked outside the package's own build dir fails) also holds for
+    /// the files beside a `subDir` package, including a build dir at the repository root.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_untracked_file_elsewhere_in_repo_is_dirty() -> Result<()> {
+        for rel in ["docs/draft.txt", "Sibling.lean", ".lake/build/lib/lean/Root.olean"] {
+            let fx = subdir_pin_fixture("elsewhere", false, false)?;
+            let path = fx.repo.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, "untracked\n")?;
+            assert!(
+                !subdir_pin_verdict(&fx, "lean"),
+                "untracked {rel} outside the subDir's build dir must make the pin dirty"
+            );
+        }
+        Ok(())
+    }
+
+    /// A `subDir` package reached through a link fails closed: a committed symlink naming the
+    /// package directory, and a checkout reached through a symlinked packages directory.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_through_symlink_fails_closed() -> Result<()> {
+        let fx = subdir_pin_fixture("alias", false, false)?;
+        assert!(
+            subdir_pin_verdict(&fx, "lean"),
+            "control: the package directory itself is clean"
+        );
+        assert!(
+            !subdir_pin_verdict(&fx, "alias"),
+            "a committed symlink to the package directory must not pass"
+        );
+        let linked = subdir_pin_fixture("pkgs_link", true, false)?;
+        assert!(linked.repo.join("lean/PlainLib.lean").is_file());
+        assert!(
+            !subdir_pin_verdict(&linked, "lean"),
+            "a checkout reached through a symlinked packages dir must not pass"
+        );
+        Ok(())
+    }
+
+    /// The package must be a directory of the pinned commit: a gitignored directory (which
+    /// `git status` reports clean but the commit lacks) and a tracked file both fail closed.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_path_not_a_tree_fails_closed() -> Result<()> {
+        let fx = subdir_pin_fixture("not_tree", false, false)?;
+        fs::create_dir_all(fx.repo.join("gen"))?;
+        fs::write(fx.repo.join("gen/lakefile.toml"), "name = \"plainlib\"\n")?;
+        fs::write(fx.repo.join("gen/Gen.lean"), "def gen : Nat := 4\n")?;
+        assert!(
+            subdir_pin_verdict(&fx, "lean"),
+            "control: ignored files leave the checkout clean"
+        );
+        assert!(
+            !subdir_pin_verdict(&fx, "gen"),
+            "a directory the pinned commit does not contain must not pass"
+        );
+        assert!(
+            !subdir_pin_verdict(&fx, "README.md"),
+            "a file of the pinned commit is not a package tree"
+        );
+        Ok(())
+    }
+
+    /// Every gitlink in the repository around a `subDir` package still fails closed, including
+    /// one that a filter scoped to the package's own paths would admit.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_any_gitlink_fails_closed() -> Result<()> {
+        let fx = subdir_pin_fixture("gitlink", false, true)?;
+        let (cfg, _) = subdir_pin_cfg(&fx, "lean");
+        assert!(
+            !package_gitlink_touches_lean(Path::new("vendor/tests"), &cfg.dep_pkgs[0]),
+            "control: a package-scoped gitlink filter would admit this gitlink"
+        );
+        assert!(
+            !subdir_pin_verdict(&fx, "lean"),
+            "a gitlink anywhere in the subDir package's repository must fail closed"
+        );
         Ok(())
     }
 }
