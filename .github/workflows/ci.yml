@@ -18,6 +18,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # Some lean.ci images put Nix cc first in PATH. Its ELF loader is not
+  # available on other workers or on standard Linux release targets.
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: /usr/bin/cc
   CARGO_TERM_COLOR: always
   # lean.ci guests boot at 4 vCPU and hot-plug more afterwards (`live_resize`); `cargo`
   # samples `available_parallelism()` once at t=0, so pin the compile fan-out on those
@@ -996,7 +999,8 @@ jobs:
         run: |
           set -euo pipefail
           t0=$(date +%s)
-          LEAN_NUM_THREADS=2 TURBO_LEAN_JOBS=2 ./target/release/turbo-lean build --audit --project-dir lean --json
+          # LeanSys.Store replay exceeds the two-worker share on a cold 6 GiB guest.
+          LEAN_NUM_THREADS=2 TURBO_LEAN_JOBS=1 ./target/release/turbo-lean build --audit --project-dir lean --json
           t1=$(date +%s)
           echo "[timing] turbo-lean build: $((t1 - t0))s"
           ./target/release/turbo-lean check lean/TurboLean/Reflection.lean --decl lookup_chain_sound --project-dir lean --json
@@ -1100,7 +1104,8 @@ jobs:
           if [ -f .turbo-pack/cache.tlpack ]; then
             ./target/release/turbo-lean import .turbo-pack/cache.tlpack --allow-unattested-trusted --json
           fi
-          LEAN_NUM_THREADS=2 TURBO_LEAN_JOBS=2 ./target/release/turbo-lean build --audit --project-dir lean --json
+          # LeanSys.Store replay exceeds the two-worker share on a cold 6 GiB guest.
+          LEAN_NUM_THREADS=2 TURBO_LEAN_JOBS=1 ./target/release/turbo-lean build --audit --project-dir lean --json
           ./target/release/turbo-lean seed-shards --project-dir lean --json
           ./target/release/turbo-lean status --json
           ./target/release/turbo-lean gc --max-reclaimable-bytes 2147483648 --json

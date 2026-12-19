@@ -5200,27 +5200,19 @@ pub fn run_ci_verify_command(
                 crate::kernel::verify_and_run_alien_olean(prov, Some(&canon_dir), &search_paths, &root_mods, None, &ctx_label)?;
                 return Ok(false);
             }
-            match crate::kernel::verify_and_run_con_leche_olean(
-                prov,
-                &search_paths,
-                &root_mods,
-                &[],
-                None,
-                None,
-                &ctx_label,
+            let sources = ci_dag.nodes.values()
+                .filter(|n| n.is_root_pkg)
+                .map(|n| (n.module_name.clone(), n.src_path.clone()))
+                .collect();
+            if let Some(downgraded) = verify_con_leche_roots(
+                &cfg, prov, &root_mods, &sources, &lp, None, "`.olean` module closure",
             )? {
-                crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(false),
-                crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
-                    downgraded,
-                    ..
-                } => {
-                    // Fail-closed auto fallback: NEVER record a con-leche key; downgrade provenance
-                    // and switch to the standard action key (standard Lean kernel already ran above).
-                    *prov = downgraded;
-                    *cur_action_key = std_action_key.to_string();
-                    Ok(true)
-                }
+                // A decline under Auto invalidates the ConLeche key for the whole action.
+                *prov = downgraded;
+                *cur_action_key = std_action_key.to_string();
+                return Ok(true);
             }
+            Ok(false)
         };
 
     let has_external_dep_build = crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir);
@@ -6174,6 +6166,10 @@ fn materialize_statement_tree(
         }
         let mut dep_config = None;
         if let Some(spec) = dep_spec.filter(|spec| spec.dep.is_none()) {
+            let pkg = root.join(pkg_prefix);
+            ensure_statement_snapshot_path(root, &pkg)?;
+            anyhow::ensure!(pkg.is_dir(), "Missing Git package {}", pkg.display());
+            let root = pkg.as_path();
             let cfg_path = crate::module_builder::package_config_path(root, spec.config_file)?;
             dep_config = Some(
                 match cfg_path
@@ -6216,7 +6212,7 @@ fn materialize_statement_tree(
         // including link chains and `..` traversing another symlink.
         for (rel, target, link) in &links {
             if link.is_absolute() {
-                if dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
+                if !pkg_prefix.as_os_str().is_empty() || dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
                     anyhow::bail!(
                         "Absolute symlink in statement snapshot: {}",
                         target.display()
@@ -6239,7 +6235,7 @@ fn materialize_statement_tree(
                     res => {
                         let _ = fs::remove_file(target);
                         removed = true;
-                        if dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
+                        if !pkg_prefix.as_os_str().is_empty() || dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
                             match res {
                                 Ok(_) => anyhow::bail!(
                                     "Symlink escapes statement snapshot: {}",
@@ -7055,18 +7051,18 @@ fn seed_base_statement_dependencies(
                 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
             "Base dependency {} requires a pinned Git commit", mp.name
         );
-        anyhow::ensure!(
-            *target
-                == base_project.join(&packages_dir).join(
-                    crate::module_builder::module_name_to_rel_slash(&mp.name).replace('/', ".")
-                ),
-            "Unsupported base Git dependency subDir for {}", mp.name
+        let checkout = base_project.join(&packages_dir).join(
+            crate::module_builder::module_name_to_rel_slash(&mp.name).replace('/', ".")
         );
-        anyhow::ensure!(!target.exists(), "Pre-existing base Git dependency {}", mp.name);
-        let rel = target.strip_prefix(base_project)?;
+        let prefix = target.strip_prefix(&checkout)?;
+        anyhow::ensure!(!prefix.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")),
+            "Invalid package directory for {}", mp.name);
+        ensure_statement_snapshot_path(base_project, &checkout)?;
+        anyhow::ensure!(!checkout.try_exists()?, "Pre-existing base Git dependency {}", mp.name);
+        let rel = checkout.strip_prefix(base_project)?;
         // Defer only identical, clean pins. All other Git inputs must be
         // materialized from the base revision, including in untrusted mode.
-        if !is_untrusted {
+        if !is_untrusted && prefix.as_os_str().is_empty() {
             let mut expected = mp.clone();
             expected.dir = head_project.join(rel);
             if head_cfg.manifest_packages.contains(&expected) {
@@ -7079,10 +7075,32 @@ fn seed_base_statement_dependencies(
                 }
             }
         }
-        if let Some(parent) = target.parent() {
+        if let Some(parent) = checkout.parent() {
             fs::create_dir_all(parent)?;
         }
         let local_cand = head_project.join(rel);
+        // A manifest subDir names a Lake package, not the root of its Git tree.
+        // Clone the entire pin, including sibling inputs used by native recipes.
+        let clone_pin = |source: &Path| -> Result<()> {
+            let out = crate::trusted_tools::git_with(base_project, &[source])?
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .args(["clone", "--local", "--quiet", "--no-hardlinks", "--no-checkout", "--template=", "--"])
+                .arg(source)
+                .arg(&checkout)
+                .current_dir("/")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "Cannot seed base dependency {}: {}",
+                mp.name, String::from_utf8_lossy(&out.stderr));
+            materialize_statement_tree(
+                &checkout, rev, &checkout,
+                Some(StatementDependencySpec { dep: None, config_file: mp.config_file.as_deref() }),
+                prefix, None,
+            )?;
+            ensure_statement_snapshot_path(&checkout, target)?;
+            pin_and_index_materialized_git_tree(base_project, &checkout, rev)?;
+            crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, rev);
+            Ok(())
+        };
         if fs::symlink_metadata(&local_cand)
             .map(|m| m.is_dir() && !m.file_type().is_symlink())
             .unwrap_or(false)
@@ -7102,34 +7120,7 @@ fn seed_base_statement_dependencies(
                 .output()
                 .is_ok_and(|o| o.status.success());
             if has_rev_locally {
-                let out = crate::trusted_tools::git_with(base_project, &[&source])?
-                    .env("GIT_ALLOW_PROTOCOL", "file")
-                    .args(["clone", "--local"])
-                    .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
-                    .arg("--")
-                    .arg(&source)
-                    .arg(target)
-                    .current_dir("/")
-                    .output()?;
-                anyhow::ensure!(
-                    out.status.success(),
-                    "Cannot seed offline base statement dependency {}: {}",
-                    mp.name,
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                materialize_statement_tree(
-                    target,
-                    clone_rev,
-                    target,
-                    Some(StatementDependencySpec {
-                        dep: None,
-                        config_file: mp.config_file.as_deref(),
-                    }),
-                    Path::new(""),
-                    None,
-                )?;
-                pin_and_index_materialized_git_tree(base_project, target, clone_rev)?;
-                crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, clone_rev);
+                clone_pin(&source)?;
                 continue;
             }
         }
@@ -7228,34 +7219,7 @@ fn seed_base_statement_dependencies(
                 mp.name,
                 String::from_utf8_lossy(&update_head.stderr)
             );
-            let clone_out = crate::trusted_tools::git_with(base_project, &[&scratch.0])?
-                .env("GIT_ALLOW_PROTOCOL", "file")
-                .args(["clone", "--local"])
-                .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
-                .arg("--")
-                .arg(&scratch.0)
-                .arg(target)
-                .current_dir("/")
-                .output()?;
-            anyhow::ensure!(
-                clone_out.status.success(),
-                "Cannot clone offline base statement dependency {}: {}",
-                mp.name,
-                String::from_utf8_lossy(&clone_out.stderr)
-            );
-            materialize_statement_tree(
-                target,
-                fetched_rev,
-                target,
-                Some(StatementDependencySpec {
-                    dep: None,
-                    config_file: mp.config_file.as_deref(),
-                }),
-                Path::new(""),
-                None,
-            )?;
-            pin_and_index_materialized_git_tree(base_project, target, fetched_rev)?;
-            crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, fetched_rev);
+            clone_pin(&scratch.0)?;
         }
     }
     if !is_untrusted {
@@ -9754,8 +9718,8 @@ fn source_declares_top_level_main(src: &str) -> bool {
     false
 }
 
-fn partition_statement_dump_batches(
-    modules: &BTreeMap<String, String>,
+fn partition_statement_dump_batches<V>(
+    modules: &BTreeMap<String, V>,
     source_paths: &BTreeMap<String, PathBuf>,
 ) -> Vec<Vec<String>> {
     let mut direct_main = std::collections::HashSet::<String>::new();
@@ -9829,6 +9793,87 @@ fn partition_statement_dump_batches(
         batches.push(vec![m]);
     }
     batches
+}
+
+/// Validate the whole plan before running a checker. A declined batch under
+/// Auto cannot hide a later rejection or turn a partial result into authority.
+fn verify_root_partition<T>(
+    roots: &[String],
+    batches: &[Vec<String>],
+    mut verify: impl FnMut(&[String]) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let mut remaining: BTreeSet<&str> = roots.iter().map(String::as_str).collect();
+    anyhow::ensure!(
+        !roots.is_empty() && remaining.len() == roots.len(),
+        "Empty or duplicate ConLeche root set"
+    );
+    for batch in batches {
+        anyhow::ensure!(!batch.is_empty(), "Empty ConLeche root batch");
+        for name in batch {
+            anyhow::ensure!(
+                remaining.remove(name.as_str()),
+                "Unexpected or repeated ConLeche root {name}"
+            );
+        }
+    }
+    anyhow::ensure!(remaining.is_empty(), "Missing ConLeche roots: {remaining:?}");
+    let mut downgrade = None;
+    for batch in batches {
+        let outcome = verify(batch)?;
+        if downgrade.is_none() {
+            downgrade = outcome;
+        }
+    }
+    Ok(downgrade)
+}
+
+/// Separate independent executables, never the imports within a root. Source
+/// analysis only chooses the grouping. Each run checks complete .olean closures
+/// against identical search paths, binary digest and original kernel policy.
+/// Never retry a rejected batch by splitting it.
+fn verify_con_leche_roots(
+    cfg: &crate::module_builder::ProjectConfig,
+    prov: &crate::kernel::KernelProvenance,
+    roots: &[String],
+    sources: &BTreeMap<String, PathBuf>,
+    live_path: &str,
+    bound: Option<&crate::zygote::ClosureSnapshot>,
+    context: &str,
+) -> Result<Option<crate::kernel::KernelProvenance>> {
+    let modules = roots.iter().cloned().map(|m| (m, ())).collect();
+    let batches = partition_statement_dump_batches(&modules, sources);
+    // Keep an existing head snapshot. CI's live search path needs one sealed
+    // snapshot of the entire root set before the first of several invocations.
+    let owned = if bound.is_none() && batches.len() > 1 {
+        Some(crate::zygote::materialize_bound_audit_closure(cfg, roots, live_path)?)
+    } else {
+        None
+    };
+    let snapshot = bound.or(owned.as_ref());
+    let path = if let Some(snap) = snapshot {
+        crate::zygote::ensure_bound_audit_closure(snap, "con_leche_partition")?.0
+    } else {
+        live_path.to_owned()
+    };
+    let paths: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let result = verify_root_partition(roots, &batches, |batch| {
+        if let Some(snap) = snapshot {
+            crate::zygote::ensure_bound_audit_closure(snap, "con_leche_before_batch")?;
+        }
+        let label = format!("{context} {batch:?}");
+        match crate::kernel::verify_and_run_con_leche_olean(
+            prov, &paths, batch, &[], None, None, &label,
+        )? {
+            crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(None),
+            crate::kernel::ConLecheExecutionOutcome::FallbackToStandard { downgraded, .. } => {
+                Ok(Some(downgraded))
+            }
+        }
+    })?;
+    if let Some(snap) = snapshot {
+        crate::zygote::ensure_live_closure_matches_snapshot(snap, "con_leche_after_batches")?;
+    }
+    Ok(result)
 }
 
 fn built_kernel_statement_report_bound(
@@ -10449,27 +10494,17 @@ fn certify_head_statement_modules_and_replay(
                 crate::kernel::verify_and_run_alien_olean(kernel_prov, Some(head_project), &search_paths, &all_mods, None, &ctx_label)?;
                 return Ok(());
             }
-            match crate::kernel::verify_and_run_con_leche_olean(
-                kernel_prov,
-                &search_paths,
-                &all_mods,
-                &[],
-                None,
-                None,
-                &ctx_label,
+            let sources = statement_modules.iter()
+                .map(|(name, (source, _))| (name.clone(), source.clone()))
+                .collect();
+            if let Some(downgraded) = verify_con_leche_roots(
+                cfg, kernel_prov, &all_mods, &sources, &search_path_str, snap_opt.as_ref(),
+                "head statement `.olean` closure",
             )? {
-                crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(()),
-                crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
-                    downgraded, ..
-                } => {
-                    // Under `auto`, standard Lean kernel audit/replay already verified the bound
-                    // closure snapshot before this helper ran; mutate caller provenance to
-                    // `Standard` (`shard_cache_digest() == None`) so downstream shard keys,
-                    // CAS publishing, and receipts never claim `con-leche` on a declined closure.
-                    *kernel_prov = downgraded;
-                    Ok(())
-                }
+                // Preserve the standard-only receipt and cache domain on Auto decline.
+                *kernel_prov = downgraded;
             }
+            Ok(())
         };
 
     if is_untrusted {
@@ -26791,6 +26826,47 @@ end ParityNs
     }
 
     #[test]
+    fn con_leche_partition_requires_an_exact_nonempty_cover_before_execution() {
+        let names = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let roots = names(&["A", "B"]);
+        for bad in [
+            vec![],
+            vec![names(&["A"])],
+            vec![names(&["A", "B"]), vec![]],
+            vec![names(&["A"]), names(&["B", "A"])],
+            vec![names(&["A", "C"])],
+        ] {
+            assert!(verify_root_partition::<()>(&roots, &bad, |_| panic!("invalid plan ran")).is_err());
+        }
+        for bad_roots in [vec![], names(&["A", "A"])] {
+            assert!(verify_root_partition::<()>(&bad_roots, &[], |_| panic!("invalid roots ran")).is_err());
+        }
+    }
+
+    #[test]
+    fn con_leche_partition_rejects_late_failure_even_after_auto_decline() -> Result<()> {
+        let roots = vec!["A".to_owned(), "B".to_owned(), "C".to_owned()];
+        let batches: Vec<_> = roots.iter().map(|name| vec![name.clone()]).collect();
+        let mut calls = vec![];
+        let error = verify_root_partition(&roots, &batches, |batch| {
+            calls.push(batch[0].clone());
+            match batch[0].as_str() {
+                "A" => Ok(Some("declined")),
+                "B" => Ok(None),
+                _ => anyhow::bail!("conflict inside a root closure"),
+            }
+        }).unwrap_err();
+        assert!(error.to_string().contains("conflict inside a root closure"));
+        assert_eq!(calls, roots);
+        let fallback = verify_root_partition(&roots, &batches, |batch| {
+            Ok((batch[0] == "B").then_some("declined"))
+        })?;
+        assert_eq!(fallback, Some("declined"));
+        assert_eq!(verify_root_partition::<()>(&roots, &batches, |_| Ok(None))?, None);
+        Ok(())
+    }
+
+    #[test]
     fn test_partition_statement_dump_batches_isolates_multiple_main_modules() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "turbo_stmt_main_part_{}_{}",
@@ -29328,6 +29404,11 @@ end ParityNs
                 "name = \"plainlib\"\ndefaultTargets = [\"PlainLib\"]\n[[lean_lib]]\nname = \"PlainLib\"\n",
             )?;
             fs::write(plain_origin.join("PlainLib.lean"), "import EvmYul\nimport Shared\ndef plainConst : Nat := evmConst + sharedVal\n")?;
+            fs::create_dir(plain_origin.join("lean"))?;
+            for file in ["lakefile.toml", "PlainLib.lean"] {
+                fs::copy(plain_origin.join(file), plain_origin.join("lean").join(file))?;
+            }
+            std::os::unix::fs::symlink("lean", plain_origin.join("alias"))?;
             git_init_and_commit(&plain_origin, "plain_base")?;
             let plain_rev1 = git_head_sha_for_test(&plain_origin)?;
 
@@ -29506,7 +29587,28 @@ end ParityNs
                 std::os::unix::fs::symlink(&pkgs_dir, link.path.join(".lake/packages"))?;
                 assert!(seed_base_statement_dependencies(&link.path, &canon_proj, &drifted_cfg, untrusted).is_err());
             }
-            for (key, value) in [("rev", "HEAD"), ("rev", ""), ("subDir", "sub")] {
+            for untrusted in [false, true] {
+                let snap = snapshot()?;
+                let file = snap.path.join("lake-manifest.json");
+                let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+                data["packages"][1]["subDir"] = "lean".into();
+                fs::write(file, serde_json::to_vec(&data)?)?;
+                seed_base_statement_dependencies(&snap.path, &canon_proj, &drifted_cfg, untrusted)?;
+                let repo = snap.path.join(".lake/packages/plainlib");
+                assert_eq!(git_head_sha_for_test(&repo)?, plain_rev1);
+                assert!(repo.join("lean/PlainLib.lean").is_file());
+                assert!(repo.join("PlainLib.lean").is_file());
+                let mut cfg = drifted_cfg.clone();
+                let mp = cfg.manifest_packages.iter_mut().find(|mp| mp.name == "plainlib").unwrap();
+                mp.dir = plain_in_pkgs.join("lean");
+                let pkg = cfg.dep_pkgs.iter_mut().find(|p| p.base_name == "plainlib").unwrap();
+                pkg.pkg_root = mp.dir.clone();
+                let path = pkg.pkg_root.clone();
+                assert!(crate::module_builder::pkg_root_is_clean_git_pinned_dep(&cfg, &path));
+                cfg.manifest_packages.iter_mut().find(|mp| mp.name == "plainlib").unwrap().rev = Some(plain_rev1.clone());
+                assert!(!crate::module_builder::pkg_root_is_clean_git_pinned_dep(&cfg, &path));
+            }
+            for (key, value) in [("rev", "HEAD"), ("rev", ""), ("subDir", "sub"), ("subDir", "alias"), ("subDir", ".git")] {
                 let bad = snapshot()?;
                 let file = bad.path.join("lake-manifest.json");
                 let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;

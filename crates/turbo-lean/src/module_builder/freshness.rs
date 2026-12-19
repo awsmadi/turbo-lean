@@ -5425,10 +5425,27 @@ pub(super) fn is_clean_git_pinned_pkg(
     pkg_base_name: &str,
     pkg_root: &Path,
 ) -> bool {
-    !is_root_pkg
-        && manifest_pinned_git_rev_for_pkg(cfg, pkg_name, pkg_base_name, pkg_root).is_some_and(
-            |rev| is_clean_pinned_git_checkout(pkg_root, rev, package_by_root(cfg, pkg_root)),
-        )
+    if is_root_pkg { return false; }
+    let Some(rev) = manifest_pinned_git_rev_for_pkg(cfg, pkg_name, pkg_base_name, pkg_root)
+        else { return false };
+    if is_clean_pinned_git_checkout(pkg_root, rev, package_by_root(cfg, pkg_root)) {
+        return true;
+    }
+    // A subDir is clean only if its exact manifest checkout is clean, the
+    // package is a tree in that commit, and no link redirects the package.
+    let Some(mp) = cfg.manifest_packages.iter().find(|mp| mp.pkg_type == "git"
+        && mp.dir == pkg_root && mp.rev.as_deref() == Some(rev)) else { return false };
+    let repo = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir)
+        .join(module_name_to_rel_slash(&mp.name).replace('/', "."));
+    let Ok(prefix) = pkg_root.strip_prefix(&repo) else { return false };
+    let Some(path) = prefix.to_str() else { return false };
+    if path.is_empty() || pkg_root.canonicalize().ok().as_deref() != Some(pkg_root)
+        || !repo.join(".git").is_dir() || !is_clean_pinned_git_checkout(&repo, rev, None)
+    { return false; }
+    crate::trusted_tools::git_readonly_checkout(&repo).is_ok_and(|mut git| {
+        git.arg("-C").arg(&repo).args(["cat-file", "-t", &format!("{rev}:{path}")])
+            .output().is_ok_and(|out| out.status.success() && out.stdout == b"tree\n")
+    })
 }
 
 pub(super) fn is_git_pinned_manifest_package(cfg: &ProjectConfig, spec: &DiscoveredModuleSpec) -> bool {
