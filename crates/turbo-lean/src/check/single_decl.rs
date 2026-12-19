@@ -4043,7 +4043,7 @@ pub(super) fn check_single_decl(
         attested.decl_name.clone(),
         attested.kernel_type_hash.clone(),
     )];
-    let cas_lookup_started = Instant::now();
+    let mut cas_lookup_started = Instant::now();
     let file_lean_args =
         crate::module_builder::try_resolve_lean_args_for_path(canon_dir, Some(&active_file))?;
 
@@ -4809,6 +4809,11 @@ pub(super) fn check_single_decl(
                 let lean = super::remote_request_lean_path(store, canon_dir, db_warm_on_open)?;
                 if lean.is_none() {
                     super::note_remote_declined_for_search_path(file);
+                    // The CAS path below runs its own lookup and records `cas_lookup`
+                    // again. The probe above already recorded the span up to here, so the
+                    // CAS path's span starts now: spans add up per name, and reusing the
+                    // first start would count that interval, and this resolve, twice.
+                    cas_lookup_started = Instant::now();
                 }
                 lean
             }
