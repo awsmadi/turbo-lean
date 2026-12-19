@@ -41,9 +41,11 @@ fn trace_outputs_null(bytes: &[u8]) -> serde_json::Result<bool> {
 
 // Only an orphan hash paired with a trace needs a content check. Match the
 // cleanup namespace exactly, including nested packages and module directories.
+// A reader answers `None` for a trace it has no bytes for and may skip (a marked
+// publish whose outputs were never staged); the path shape is checked either way.
 fn check_trace_companions<'a, T>(
     rows: impl Iterator<Item = (&'a str, T)> + Clone,
-    read: impl Fn(&str, T) -> Result<Vec<u8>>,
+    read: impl Fn(&str, T) -> Result<Option<Vec<u8>>>,
 ) -> Result<()> {
     if !rows.clone().any(|(path, _)| path.ends_with(".c.hash")) {
         return Ok(());
@@ -53,7 +55,8 @@ fn check_trace_companions<'a, T>(
         let Some((prefix, module)) = trace_module(path) else { continue };
         let c = format!("{prefix}/ir/{module}.c");
         if !paths.contains(c.as_str()) && paths.contains(format!("{c}.hash").as_str()) {
-            let null = trace_outputs_null(&read(path, row)?)
+            let Some(bytes) = read(path, row)? else { continue };
+            let null = trace_outputs_null(&bytes)
                 .with_context(|| format!("Invalid trace {path} for orphan {c}.hash"))?;
             anyhow::ensure!(!null, "Refusing orphan {c}.hash without {c}: {path} has null outputs");
         }
@@ -67,7 +70,7 @@ pub(crate) fn check_worktree_trace_companions<'a>(
 ) -> Result<()> {
     check_trace_companions(paths.map(|path| (path, ())), |path, ()| {
         let fd = open_dir_fd(&root.canonicalize()?, true)?;
-        read_worktree_trace(&fd, path)
+        read_worktree_trace(&fd, path).map(Some)
     })
 }
 
@@ -4234,11 +4237,41 @@ impl TurboStore {
             .map_or(0, |(replay, _)| replay))
     }
 
-    fn check_cas_trace_companions(&self, outputs: &[BlobEntry]) -> Result<()> {
+    /// Checks the trace companions of `outputs` against their CAS bytes. With
+    /// `unstaged_skips`, a trace whose blob is absent from the CAS checks only its path
+    /// shape: a marked publish, whose callers stage nothing, has no bytes to read, and a
+    /// healthy run would not fail on that shape. A blob that is present is read and
+    /// verified either way, so staged bytes still fail the same way on a marked call.
+    fn check_cas_trace_companions(&self, outputs: &[BlobEntry], unstaged_skips: bool) -> Result<()> {
         check_trace_companions(outputs.iter().map(|o| (o.rel_path.as_str(), o)), |path, o| {
-            read_cas_blob_verified(&self.blob_path(&o.blob_hash), &o.blob_hash, Some(o.size_bytes))
+            let blob = self.blob_path(&o.blob_hash);
+            if unstaged_skips
+                && matches!(fs::symlink_metadata(&blob), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+            read_cas_blob_verified(&blob, &o.blob_hash, Some(o.size_bytes))
+                .map(Some)
                 .with_context(|| format!("Cannot verify trace {path} for orphan C hash"))
         })
+    }
+
+    /// Rolls back the journal entries for `hashes` only. The journal belongs to the whole
+    /// store, and a refusal that answers like a success (the caller carries on) must not
+    /// unlink another key's staging that is still waiting for its own publish. A blob two
+    /// callers staged under one hash has one entry, which goes with this call.
+    fn rollback_cas_journal_for(&self, hashes: &std::collections::HashSet<&str>, already_fenced: bool) {
+        let mine = {
+            let mut journal = self.cas_rollback_journal.borrow_mut();
+            let (mine, rest): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut *journal).into_iter().partition(|e| match e {
+                    CasRollbackEntry::UnlinkCreated { hash, .. }
+                    | CasRollbackEntry::RestoreDisplaced { hash, .. } => hashes.contains(hash.as_str()),
+                });
+            *journal = rest;
+            mine
+        };
+        self.rollback_cas_entries(mine, already_fenced);
     }
 
     /// Single-transaction publication of an ingested worktree build action:
@@ -4298,19 +4331,30 @@ impl TurboStore {
         // hide a staging bug that a healthy run would surface). It only reads staged
         // blobs and verifies each by its hash; a caller that staged them holds its
         // own publication guard, and the torn-blob probes below re-check the disk
-        // under this call's guard.
-        self.check_cas_trace_companions(outputs).inspect_err(|_| self.rollback_cas_journal(false))?;
+        // under this call's guard. A marked call's callers stage nothing, so its
+        // check skips the content read of a trace that is not in the CAS and keeps
+        // the path shape: the healthy shape answers `None` below, not an error.
+        let marked = crate::lake_build::key_carries_degrade(action_key);
+        // This call's own blobs, the only journal entries a refusal that answers
+        // `None` may roll back: the journal is store-wide, and a caller may hold
+        // staging for another key that is still waiting for its publish.
+        let own_hashes: std::collections::HashSet<&str> = reg_blobs
+            .iter()
+            .map(|b| b.0.as_str())
+            .chain(outputs.iter().map(|o| o.blob_hash.as_str()))
+            .collect();
+        self.check_cas_trace_companions(outputs, marked).inspect_err(|_| self.rollback_cas_journal(false))?;
         // Degraded-persist gate, ahead of the publication guard: a marked key does not
         // take the guard in this call (the guard file itself already exists, since the
         // store's open takes the guard once), gets no blob registration, no
         // action/worktree/attestation rows and no `.done`, and answers `None`. The module-full callers skip staging for a marked key (and the
         // exe-link key is a bare hex digest), so no caller should arrive with staged
-        // bytes for one; one that does has its journal rolled back like any refused
-        // publish, so nothing it staged outlives the refusal. The torn-blob probes stay
-        // BELOW the gate: they check staged disk state that a refused call never
-        // created.
-        if crate::lake_build::key_carries_degrade(action_key) {
-            self.rollback_cas_journal(false);
+        // bytes for one; one that does has its own entries rolled back, so nothing it
+        // staged outlives the refusal, while another key's staging stays for that
+        // key's publish. The torn-blob probes stay BELOW the gate: they check staged
+        // disk state that a refused call never created.
+        if marked {
+            self.rollback_cas_journal_for(&own_hashes, false);
             return Ok(None);
         }
         let _pub_guard = acquire_cas_publication_guard(&self.root).inspect_err(|_| self.rollback_cas_journal(false))?;
@@ -4519,7 +4563,7 @@ impl TurboStore {
         if crate::lake_build::worktree_auto_link_disabled(worktree_root) {
             return reuse_worktree_outputs(worktree_root, outputs);
         }
-        self.check_cas_trace_companions(outputs)?;
+        self.check_cas_trace_companions(outputs, false)?;
         let (canon_root, root_fd) = anchor_worktree(worktree_root)?;
         let pinned = root_fd.metadata()?;
         let root_str = canon_root.to_string_lossy().to_string();
@@ -9939,6 +9983,41 @@ mod tests {
         Ok(())
     }
 
+    /// A marked worktree publish whose outputs are the healthy orphan shape (an `ir/` C
+    /// hash beside a trace, nothing staged, since marked callers stage nothing) answers
+    /// `None`: the trace check reads no CAS bytes that were never stored. The clean control
+    /// with the same outputs still reads the trace, and fails on its absence.
+    #[test]
+    fn marked_worktree_publish_of_an_unstaged_orphan_hash_answers_none() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_marked_orphan")?;
+        let unstaged = |rel: &str, bytes: &[u8]| BlobEntry {
+            blob_hash: blake3::hash(bytes).to_hex().to_string(),
+            kind: "file".into(),
+            size_bytes: bytes.len() as u64,
+            rel_path: rel.into(),
+        };
+        let outputs = [
+            unstaged(".lake/build/lib/lean/M.trace", br#"{"outputs":["M.c"]}"#),
+            unstaged(".lake/build/ir/M.c.hash", b"orphan-c-hash"),
+        ];
+        assert!(!store.blob_path(&outputs[0].blob_hash).exists(), "precondition: the trace is not staged");
+        let publish = |st: &mut TurboStore, key: &str| {
+            st.publish_ingested_worktree_action(
+                None, key, "tc", "module_full", &dir, "proj", &[], &outputs, 1, "trusted", 0, None,
+            )
+        };
+        let marked = publish(&mut store, &degrade_marked_key("wt_orphan"));
+        assert!(
+            matches!(marked, Ok(None)),
+            "a marked publish of the healthy unstaged shape answers None: {marked:?}"
+        );
+        let err = publish(&mut store, "wt_orphan_clean")
+            .expect_err("control: a clean publish reads the trace bytes");
+        assert!(format!("{err:#}").contains("Cannot verify trace"), "control: {err:#}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// A degrade-marked key answers `VerifyOnly` and touches NOTHING: no lock file, no
     /// `.done`, no row, on every acquire and in every trust domain. The clean control
     /// takes a real lease, whose lock file appears.
@@ -14995,6 +15074,29 @@ mod sealpolicy {
         assert!(s.cas_rollback_journal.borrow().is_empty(), "the refusal rolls the journal back now, not when the store drops");
         assert!(!s.blob_path(&e.blob_hash).exists() && s.root.join("staging").read_dir()?.next().is_none(), "the staged blob must not outlive the refusal");
         assert_eq!(s.conn.query_row("SELECT (SELECT count(*) FROM blobs) + (SELECT count(*) FROM actions)", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }
+
+    /// A marked refusal answers like a success, so it rolls back only its own staging: a
+    /// clean key's blob, staged and still uncommitted when the marked call arrives,
+    /// survives it and publishes afterwards (stage A, refuse marked B, publish A).
+    #[test]
+    fn marked_worktree_refusal_leaves_another_keys_staging() -> Result<()> {
+        let (mut s, mut batch, mut rows, a) = (store("markedother")?, PreparedNativeBatch::default(), Vec::new(), entry());
+        let (_gc, project) = (acquire_cas_publication_guard(&s.root)?, s.root.join("fixture"));
+        fs::create_dir_all(&project)?;
+        fs::write(project.join(&a.rel_path), DATA)?;
+        batch.prepare(&s, &a, DATA)?;
+        let guard = s.native_ingest_guard()?;
+        batch.publish(&s, &guard, &mut rows)?;
+        assert!(rows.len() == 1 && !s.cas_rollback_journal.borrow().is_empty() && s.blob_path(&a.blob_hash).exists(), "precondition: A is staged and uncommitted");
+        let marked = format!("{}:test_reason:other", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
+        let answer = s.publish_ingested_worktree_action(None, &marked, "test", "module_full", &project, "fixture", &[], &[], 0, "trusted", 1, None)?;
+        assert_eq!(answer, None, "the marked publish answers None");
+        assert!(s.blob_path(&a.blob_hash).exists(), "A's staged blob survives the marked refusal");
+        assert!(!s.cas_rollback_journal.borrow().is_empty(), "A's journal entry stays for A's publish");
+        let published = s.publish_ingested_worktree_action(None, "clean_a", "test", "module_full", &project, "fixture", &rows, std::slice::from_ref(&a), 0, "trusted", 1, None)?;
+        assert!(published.is_some(), "A publishes after the marked refusal");
         Ok(())
     }
 
