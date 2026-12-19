@@ -607,7 +607,6 @@ mod check_ownership {
         fs::create_dir_all(&fallback)?;
         fs::create_dir_all(&extra)?;
         fs::create_dir_all(root.join(".lake/packages/missing"))?;
-        assert!(collect_project_lean_lib_dirs(Path::new(""))?.is_empty());
         for (raw, prefix) in [("", ""), (".", ""), ("././", ""), ("./out/.", "out")] {
             fs::write(root.join("lakefile.toml"), format!("name = \"app\"\nbuildDir = \"{raw}\"\n"))?;
             fs::write(dep.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage dep where\n  buildDir := \"{raw}\"\n"))?;
@@ -616,13 +615,12 @@ mod check_ownership {
             let dependency = dep.canonicalize()?.join(&rel);
             fs::create_dir_all(&local)?;
             fs::create_dir_all(&dependency)?;
-            // The collector re-anchors the caller's base through the shared absolutizer,
-            // so a dot-spelled base canonicalizes to the root and every served dir is the
-            // CANONICAL spelling — a dot supplied by the caller does not survive into the
-            // search set (one spelling for the cache key, the hashes and Lean alike), and
-            // buildDir never adds one.
+            // The collector takes a minted dir, and the mint canonicalizes a dot-spelled
+            // base to the root, so every served dir is the CANONICAL spelling — a dot
+            // supplied by the caller does not survive into the search set (one spelling for
+            // the cache key, the hashes and Lean alike), and buildDir never adds one.
             let base = root.join(".");
-            let dirs = collect_project_lean_lib_dirs(&base)?;
+            let dirs = collect_project_lean_lib_dirs(&absolute_project_dir(&base)?)?;
             let expected = [
                 local.clone(),
                 fallback.clone(),

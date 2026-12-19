@@ -928,17 +928,24 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
             );
         }
     };
-    // A project whose declared dirs fail the lake-entry rule degrades the same way an
-    // invalid caller value does: fail-closed, never a silently shorter dir list.
-    let project_dirs = match collect_project_lean_lib_dirs(project_dir) {
-        Ok(v) => v,
-        Err(e) => {
-            warn_degrade(DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS, &e);
-            return (
-                Vec::new(),
-                invalid_search_dirs_key(DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS),
-                None,
-            );
+    // An empty dir is the no-project state: it never mints a `ProjectDir`, so split and
+    // shard hashing stays healthy over caller-only entries, while every resolver and
+    // remote builder refuses it up front. A project the derivation rule refuses, or whose
+    // declared dirs fail the lake-entry rule, degrades the same way an invalid caller value
+    // does: fail-closed, never a silently shorter dir list.
+    let project_dirs = if project_dir.as_os_str().is_empty() {
+        Vec::new()
+    } else {
+        match absolute_project_dir(project_dir).and_then(|d| collect_project_lean_lib_dirs(&d)) {
+            Ok(v) => v,
+            Err(e) => {
+                warn_degrade(DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS, &e);
+                return (
+                    Vec::new(),
+                    invalid_search_dirs_key(DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS),
+                    None,
+                );
+            }
         }
     };
     for (dir, s) in project_dirs {

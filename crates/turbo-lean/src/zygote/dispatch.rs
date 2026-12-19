@@ -446,6 +446,7 @@ pub(crate) fn try_resolve_zygote_context(
             .map(|r| r.join("lean"))
             .filter(|p| p.join(".lake/build/lib/lean").exists())
         {
+            let repo_lean_dir = crate::lake_build::absolute_project_dir(&repo_lean_dir)?;
             for (d, s) in crate::lake_build::collect_project_lean_lib_dirs(&repo_lean_dir)? {
                 if d.exists() {
                     add_part(&s)?;

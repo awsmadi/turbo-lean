@@ -53,13 +53,43 @@ pub(crate) fn detect_toolchain(project_dir: &Path) -> String {
     "leanprover/lean4:v4.36.0".to_string()
 }
 
-/// The one project-dir front door. Every Lake-env entry and cache key derives from its
-/// result, so it must be absolute before anything is cached or served: a relative entry
-/// is checked against one dir and resolved by Lean against another. A relative dir is
-/// anchored on the caller-cwd base (fail closed with no base), then canonicalized when
-/// possible; keys derive through the same rule, so two cwds never share a key over
-/// different stored values.
-pub(crate) fn absolute_project_dir(project_dir: &Path) -> Result<PathBuf> {
+/// A project dir that went through the one derivation rule (`absolute_project_dir`):
+/// absolute (anchor-joined when it arrived relative), canonicalized when the dir can be
+/// walked, representable as search-path entries (no `:`, valid UTF-8), and never empty.
+/// The field is private and `absolute_project_dir` is the only constructor, so a raw or
+/// re-spelled dir cannot reach a consumer that takes this type: the rule runs once per
+/// request, at the boundary that mints it, and the key, the spawn and the collector all
+/// read that one spelling. Reading the path is not the hazard; constructing one unproven
+/// is.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectDir(PathBuf);
+
+impl ProjectDir {
+    pub(crate) fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for ProjectDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for ProjectDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// The one project-dir front door, and the only `ProjectDir` constructor. Every Lake-env
+/// entry and cache key derives from its result, so it must be absolute before anything is
+/// cached or served: a relative entry is checked against one dir and resolved by Lean
+/// against another. A relative dir is anchored on the caller-cwd base (fail closed with no
+/// base), then canonicalized when possible; keys derive through the same rule, so two cwds
+/// never share a key over different stored values.
+pub(crate) fn absolute_project_dir(project_dir: &Path) -> Result<ProjectDir> {
     // An empty path names no project: `cwd.join("")` would adopt the cwd as the project.
     anyhow::ensure!(
         !project_dir.as_os_str().is_empty(),
@@ -89,7 +119,7 @@ pub(crate) fn absolute_project_dir(project_dir: &Path) -> Result<PathBuf> {
         Err(_) => anchored.into_owned(),
     };
     ensure_project_dir_representable(&p)?;
-    Ok(p)
+    Ok(ProjectDir(p))
 }
 
 /// Fail up front on a project path that cannot be represented as search-path entries: a
@@ -118,10 +148,11 @@ fn ensure_project_dir_representable(p: &Path) -> Result<()> {
 }
 
 /// Test-only: the raw spawn without a serve, for tests that pin the cache form itself
-/// (the contract lives on `spawn_lake_env_with_pairs`).
+/// (the contract lives on `spawn_lake_env_with_pairs`). It mints the dir it is handed, so
+/// tests reach the spawn the way a resolver does.
 #[cfg(test)]
 pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, String>> {
-    Ok(spawn_lake_env_with_pairs(project_dir)?.map)
+    Ok(spawn_lake_env_with_pairs(&absolute_project_dir(project_dir)?)?.map)
 }
 
 /// A spawned map, the validated `(path, entry)` pairs its construction produced, and
@@ -155,13 +186,11 @@ impl SpawnedLakeEnv {
 /// row and shm copy made from it can be shared; a serve appends the per-process halves.
 /// `LEAN_PATH` entries are validated as the map is built, and the `(path, entry)` pairs
 /// ride along so the serve that follows never re-walks them.
-fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
+fn spawn_lake_env_with_pairs(canon_proj: &ProjectDir) -> Result<SpawnedLakeEnv> {
     // No caller read here: the spawn does not depend on the caller's LEAN_PATH, so the one
-    // caller read stays in the wrappers. Every step below, toolchain detection included,
-    // reads the one derived dir, so a relative project never has two spellings here.
-    let canon_proj = absolute_project_dir(project_dir)?;
-    let tc = detect_toolchain(&canon_proj);
-    let tools = crate::module_builder::ToolchainExecutables::resolve(&canon_proj, &tc)?;
+    // caller read stays in the wrappers.
+    let tc = detect_toolchain(canon_proj);
+    let tools = crate::module_builder::ToolchainExecutables::resolve(canon_proj, &tc)?;
     let tc_root = tools
         .lean
         .parent()
@@ -173,7 +202,7 @@ fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
     let mut lean_path_parts = Vec::new();
     // The collector validated each entry as it collected it; a skipped declared dir makes
     // the spawn uncacheable (`SpawnedLakeEnv::cacheable`).
-    let (collected, skipped_declared) = collect_project_lean_lib_dirs_with_skips(&canon_proj)?;
+    let (collected, skipped_declared) = collect_project_lean_lib_dirs_with_skips(canon_proj)?;
     for (_, s) in collected {
         if !lean_path_parts.contains(&s) {
             lean_path_parts.push(s);
@@ -187,7 +216,7 @@ fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
     // native code from the other). The skip set gives each dir one disposition per
     // variable; the hard failure for an unrepresentable declared package stays the
     // LEAN_PATH side's.
-    let manifest_pkgs: Vec<_> = crate::module_builder::parse_lake_manifest(&canon_proj, false)
+    let manifest_pkgs: Vec<_> = crate::module_builder::parse_lake_manifest(canon_proj, false)
         .map(|(_, pkgs, _)| pkgs)
         .unwrap_or_default();
     let manifest_dirs: std::collections::HashSet<PathBuf> = manifest_pkgs
@@ -283,7 +312,8 @@ fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
 /// is re-walked or trusted on assumption; a bad caller `LEAN_PATH` propagates as an error.
 pub(crate) fn spawn_and_serve_lake_env(project_dir: &Path) -> Result<HashMap<String, String>> {
     let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
-    let (venv, _cacheable) = spawn_lake_env_with_pairs(project_dir)?.into_validated();
+    let canon_dir = absolute_project_dir(project_dir)?;
+    let (venv, _cacheable) = spawn_lake_env_with_pairs(&canon_dir)?.into_validated();
     venv.into_served(caller_lp.as_deref())
 }
 
@@ -1016,7 +1046,7 @@ fn validated_cache_form(
 /// answered", `resolve_lake_env`'s public hit flag.
 fn resolve_env_tiers(
     store: &TurboStore,
-    canon_dir: &Path,
+    canon_dir: &ProjectDir,
     key: &str,
     // Read once by the wrapper before any side effect, so a bad caller LEAN_PATH refuses
     // before anything is mutated.
@@ -1098,7 +1128,7 @@ pub(crate) fn resolve_lake_env(
     // The caller read comes first: the hardlink below mutates the worktree, so the one
     // refusal that depends on nothing on disk runs before it.
     let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
-    // The key derives through the same rule as every stored value (`absolute_project_dir`).
+    // The mint: the key and every tier read this one spelling (`ProjectDir`).
     let canon_dir = absolute_project_dir(project_dir)?;
     let _ = auto_hardlink_worktree_oleans_from_main_repo(&canon_dir);
     let project_key = TurboStore::compute_lake_env_key(&canon_dir);
@@ -1142,7 +1172,7 @@ pub(super) fn sanitize_toolchain_env(project: &Path, env: &mut HashMap<String, S
 /// uncacheable (`SpawnedLakeEnv::cacheable`); an absent one that converts is kept. A
 /// scan-only stray is skipped with a warning.
 pub(crate) fn collect_project_lean_lib_dirs(
-    project_dir: &Path,
+    project_dir: &ProjectDir,
 ) -> Result<Vec<(PathBuf, String)>> {
     Ok(collect_project_lean_lib_dirs_with_skips(project_dir)?.0)
 }
@@ -1151,16 +1181,9 @@ pub(crate) fn collect_project_lean_lib_dirs(
 /// `cacheable` flag reads it, while the remote path and the hash resolver filter on
 /// existence themselves.
 pub(crate) fn collect_project_lean_lib_dirs_with_skips(
-    project_dir: &Path,
+    project_dir: &ProjectDir,
 ) -> Result<(Vec<(PathBuf, String)>, bool)> {
     let mut skipped_declared = false;
-    if project_dir.as_os_str().is_empty() {
-        return Ok((Vec::new(), skipped_declared));
-    }
-    // An entry point in its own right (the olean-hash resolver passes its raw dir), so it
-    // derives through the front door itself and a bad project dir fails here with the
-    // real cause; for callers that already derived it, this is a no-op.
-    let project_dir = &absolute_project_dir(project_dir)?;
     let mut dirs = Vec::new();
     let root_pkg = crate::module_builder::resolve_package_config(project_dir, false).ok();
     push_declared_lean(
@@ -1326,19 +1349,17 @@ pub(crate) fn try_resolve_remote_lean_path(
     canon_dir: &Path,
     env_vars: Option<&HashMap<String, String>>,
 ) -> Result<String> {
+    // The mint: the daemon-arm caller (`main.rs`'s eval dispatch) hands in a raw dir.
     try_resolve_remote_lean_path_impl(
-        canon_dir,
+        &absolute_project_dir(canon_dir)?,
         env_vars.and_then(|e| e.get("LEAN_PATH")).map(String::as_str),
     )
 }
 
 fn try_resolve_remote_lean_path_impl(
-    canon_dir: &Path,
+    canon_dir: &ProjectDir,
     env_lean_path: Option<&str>,
 ) -> Result<String> {
-    // The front door again: the daemon-arm caller (`main.rs`'s eval dispatch) hands in a
-    // dir that never passed through it.
-    let canon_dir = &absolute_project_dir(canon_dir)?;
     let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
     let mut parts = Vec::new();
     // The collector validated each entry as it collected it; only existing dirs serve
@@ -1418,7 +1439,7 @@ pub(crate) fn resolve_remote_lean_path(
 /// caller reads it once through `cache_form_lean_path`, so the hit flag and the serve come
 /// from the same read.
 pub(crate) fn resolve_remote_lean_path_from_cache_form(
-    canon_dir: &Path,
+    canon_dir: &ProjectDir,
     cache_form_lean_path: Option<&str>,
 ) -> String {
     try_resolve_remote_lean_path_impl(canon_dir, cache_form_lean_path).unwrap_or_else(|e| {
@@ -1448,17 +1469,16 @@ pub(crate) fn remote_lean_path_from_store(
             ));
         }
     };
-    let canon_dir = canon_dir.as_path();
     let cached_lean_path = if db_warm_on_open {
-        let project_key = TurboStore::compute_lake_env_key(canon_dir);
+        let project_key = TurboStore::compute_lake_env_key(&canon_dir);
         store
-            .get_lake_env(&project_key, canon_dir)?
+            .get_lake_env(&project_key, &canon_dir)?
             .as_ref()
             .and_then(|row| row.cache_form_lean_path().map(str::to_owned))
     } else {
         None
     };
-    let path = resolve_remote_lean_path_from_cache_form(canon_dir, cached_lean_path.as_deref());
+    let path = resolve_remote_lean_path_from_cache_form(&canon_dir, cached_lean_path.as_deref());
     let hit =
         cached_lean_path.is_some() && path != crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
     Ok((hit, path))
@@ -1700,17 +1720,17 @@ mod slice1b_leanpath_tests {
             "the empty-path refusal must name itself"
         );
         // An existing dir canonicalizes.
-        assert_eq!(absolute_project_dir(&base)?, base);
+        assert_eq!(absolute_project_dir(&base)?.as_path(), base.as_path());
         // A missing relative path is absolutized against the cwd instead of passing through.
         let cwd_guard = crate::pack::tests::ScopedCwd::new()?;
         std::env::set_current_dir(&base)?;
         let out = absolute_project_dir(Path::new("no-such-proj"))?;
         assert!(out.is_absolute(), "got relative: {}", out.display());
-        assert_eq!(out, base.join("no-such-proj"));
+        assert_eq!(out.as_path(), base.join("no-such-proj").as_path());
         // A missing ABSOLUTE path passes through as itself.
         assert_eq!(
-            absolute_project_dir(&base.join("also-missing"))?,
-            base.join("also-missing")
+            absolute_project_dir(&base.join("also-missing"))?.as_path(),
+            base.join("also-missing").as_path()
         );
         // A missing relative path under a DELETED cwd fails closed instead of minting a
         // relative project root.
@@ -1772,7 +1792,7 @@ mod slice1b_leanpath_tests {
         // drop such entries.
         let semi = base.join("we;ird");
         fs::create_dir_all(&semi)?;
-        assert_eq!(absolute_project_dir(&semi)?, semi);
+        assert_eq!(absolute_project_dir(&semi)?.as_path(), semi.as_path());
         // A non-UTF-8 project path fails up front the same way. Linux-only, not cfg(unix):
         // macOS filesystems refuse the non-UTF-8 fixture name.
         #[cfg(target_os = "linux")]
