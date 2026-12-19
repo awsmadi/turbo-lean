@@ -700,14 +700,19 @@ impl PrClassificationAccum {
     }
 }
 
-/// The HEAD-tree map's one persist-skip point, shared by both map writers (the warm
-/// rebuild in `warm_git_head_tree_cache`, and the pr-verify classify write): a row whose
-/// dep list or split carries the degrade marker is left out (`split_row_degraded`), so
-/// each writer's len-equality gate skips the whole write and no map ever holds a degraded
-/// entry. Such an entry could never serve (its dep list's belt hash is unique to one
-/// call), and the stat refresh keeps entries rather than rebuilding them, so a map that
-/// held one would carry the dead entry indefinitely.
-pub(crate) fn head_tree_entry_unless_degraded(
+/// The ONLY builder of a HEAD-tree map entry, and the map's one persist-skip point, shared
+/// by both map writers (the warm rebuild in `warm_git_head_tree_cache`, and the pr-verify
+/// classify write): a row whose dep list or split carries the degrade marker
+/// (`split_row_degraded`) gets no entry, so each writer's len-equality gate skips the whole
+/// write and no map ever holds a degraded entry. There is no unchecked builder to bypass it.
+///
+/// The skip matters for both halves. An entry whose dep list is marked could never serve
+/// (the list's belt entry is unique to one call, so the read path's dep check fails). But
+/// an entry built from a DEGRADED split beside a HEALTHY dep list (a precomputed split
+/// riding beside a fresh list) passes that dep check, and its prefix re-split matches, so
+/// the read path would serve it; only this skip keeps it out. And the stat refresh keeps
+/// entries rather than rebuilding them, so a map that held one would carry it indefinitely.
+fn head_tree_entry_unless_degraded(
     base_src: &str,
     sp: &splitter::SplitResult,
     toolchain: &str,
@@ -718,26 +723,6 @@ pub(crate) fn head_tree_entry_unless_degraded(
     if crate::lake_build::split_row_degraded(&dep_hashes, sp.deps_degraded()) {
         return None;
     }
-    Some(build_cached_head_file_entry(
-        base_src,
-        sp,
-        toolchain,
-        head_stat,
-        dep_hashes,
-        file_lean_args,
-    ))
-}
-
-/// Builds a HEAD-tree map entry with no degrade check. Private, so every writer outside
-/// this module goes through [`head_tree_entry_unless_degraded`].
-fn build_cached_head_file_entry(
-    base_src: &str,
-    sp: &splitter::SplitResult,
-    toolchain: &str,
-    head_stat: Option<(i64, i64, i64)>,
-    dep_hashes: Vec<String>,
-    file_lean_args: &[String],
-) -> CachedHeadFileEntry {
     let (head_mtime_sec, head_mtime_nsec, head_size_bytes) = head_stat.unwrap_or((0, 0, 0));
     let src_len = base_src.len();
     let shards: Vec<CachedBaseShard> = sp
@@ -773,7 +758,7 @@ fn build_cached_head_file_entry(
                 let prefix_sp = split_lean_source_fast_no_cone(prefix_slice, &dep_hashes);
                 if prefix_sp.shards.len() == sp.shards.len() {
                     let suffix_blake3 = compute_suffix_fast_fingerprint(suffix_slice.as_bytes());
-                    return CachedHeadFileEntry {
+                    return Some(CachedHeadFileEntry {
                         src_len,
                         prefix_byte_len: p_len,
                         prefix_src: prefix_slice.to_string(),
@@ -786,13 +771,13 @@ fn build_cached_head_file_entry(
                         head_mtime_nsec,
                         head_size_bytes,
                         dep_hashes,
-                    };
+                    });
                 }
             }
         }
     }
 
-    CachedHeadFileEntry {
+    Some(CachedHeadFileEntry {
         src_len,
         prefix_byte_len: src_len,
         prefix_src: base_src.to_string(),
@@ -805,7 +790,7 @@ fn build_cached_head_file_entry(
         head_mtime_nsec,
         head_size_bytes,
         dep_hashes,
-    }
+    })
 }
 
 pub(crate) fn is_unchanged_against_head_entry(
@@ -18218,6 +18203,43 @@ allow = [
         );
     }
 
+    /// A degraded split beside a HEALTHY dep list is the shape the read path cannot reject:
+    /// an entry for it would carry the healthy list (so the read path's dep check passes),
+    /// the module's own interface hash and shard count (neither carries the marker), and
+    /// the read path re-splits the prefix under the entry's healthy list, so it would serve.
+    /// The writer-level skip is the only thing that keeps it out: the builder gives it no
+    /// entry, the writer's len-equality gate then skips the map, and nothing is served.
+    #[test]
+    fn head_tree_skip_keeps_a_degraded_split_beside_a_healthy_list_unserved() {
+        let src = "theorem kept : True := by trivial\n";
+        let tc = "leanprover/lean4:v4.36.0";
+        let healthy_deps: Vec<String> = Vec::new();
+        let healthy = split_lean_source(src, &healthy_deps);
+        let marked = format!(
+            "{}:{}:fixture-nonce",
+            crate::lake_build::INVALID_SEARCH_DIRS_PREFIX,
+            crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str()
+        );
+        let degraded = split_lean_source(src, std::slice::from_ref(&marked));
+        assert!(degraded.deps_degraded() && !healthy.deps_degraded(), "fixture: the two splits");
+        assert_eq!(
+            (degraded.interface_hash.as_str(), degraded.shards.len()),
+            (healthy.interface_hash.as_str(), healthy.shards.len()),
+            "fixture: the read path's serve fields carry no marker"
+        );
+        let served = head_tree_entry_unless_degraded(src, &healthy, tc, None, healthy_deps.clone(), &[])
+            .expect("control: a healthy row builds");
+        assert_eq!(served.dep_hashes, healthy_deps, "the read path's dep check would pass");
+        assert!(
+            try_split_prefix_against_base(&served.prefix_src, &served).is_some(),
+            "the read path's prefix re-split would serve an entry with these fields"
+        );
+        assert!(
+            head_tree_entry_unless_degraded(src, &degraded, tc, None, healthy_deps, &[]).is_none(),
+            "a degraded split beside a healthy dep list must get no entry, or the read path serves it"
+        );
+    }
+
     #[test]
     fn test_shard_subprocess_revalidates_options_before_execution() -> Result<()> {
         use crate::module_builder::option_cases::*;
@@ -20321,14 +20343,15 @@ lean_lib «Assurance» where
             "-- padding comment line for suffix fingerprint test\n".repeat(600)
         );
         let sp = split_lean_source(&base_src, &[]);
-        let base_entry = build_cached_head_file_entry(
+        let base_entry = head_tree_entry_unless_degraded(
             &base_src,
             &sp,
             "leanprover/lean4:v4.36.0",
             None,
             Vec::new(),
             &[],
-        );
+        )
+        .expect("fixture: a healthy split builds an entry");
         let suffix_len = base_entry.src_len - base_entry.prefix_byte_len;
         assert!(
             base_src.len() > 25_000
