@@ -6583,8 +6583,8 @@ fn statement_toolchain_command(
             match crate::module_builder::resolve_project_config(project) {
                 Ok(cfg) => crate::module_builder::ensure_trusted_stock_lake_read_every_package(&cfg)?,
                 // The fallback is typed and opt-in: only the model's own can't-represent
-                // marker (attached at the can't-model sites: `unsupported_lake_field`'s
-                // fail-closed arm, the lexical guard's wrap) warns and lets the trusted
+                // marker (minted at the can't-model sites the `UnmodeledLakeConfig` doc
+                // lists) warns and lets the trusted
                 // stock lake run. Every unclassified failure stays fatal: I/O, permission,
                 // a malformed manifest, every soundness refusal, the checks above. The test
                 // is `anyhow`'s own downcast, which finds the marker whether it is the error

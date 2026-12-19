@@ -3381,10 +3381,43 @@ pub(super) fn classify_lake_field(scope: LakeScope, key: &str, val: &str) -> Lak
 /// model read fine and refuses to vouch for (a TOML `needs` naming a target, whose input
 /// nothing hashes), and stays unmarked. A separate class is needed because the TOML
 /// `needs` sites force `is_root_pkg` to fail closed for every package.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RefusalClass {
     CantModel,
     Soundness,
+}
+
+impl RefusalClass {
+    /// The one way a classified refusal becomes an error: `CantModel` is the opt-in
+    /// [`UnmodeledLakeConfig`] marker, the error itself, with `msg` as its Display, so
+    /// `downcast_ref` finds the type and `{}` and `{:#}` both read only the specific text;
+    /// `Soundness` is a plain error with the same text.
+    pub(super) fn mint(self, msg: String) -> anyhow::Error {
+        match self {
+            RefusalClass::CantModel => anyhow::Error::new(UnmodeledLakeConfig(msg)),
+            RefusalClass::Soundness => anyhow::anyhow!(msg),
+        }
+    }
+}
+
+/// A lexical-guard refusal and the class the parse wrap routes on. There is no default and no
+/// `From` conversion: every refusal site states its class, the same opt-in rule the marker
+/// follows, since a defaulted constructor would class a later guard error without anyone
+/// deciding it. `lexical_guard_errors` finds the line a refusal came from by re-running the
+/// guard and comparing refusals for equality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GuardRefusal {
+    pub(super) class: RefusalClass,
+    pub(super) msg: String,
+}
+
+impl GuardRefusal {
+    pub(super) fn cant_model(msg: impl Into<String>) -> Self {
+        Self { class: RefusalClass::CantModel, msg: msg.into() }
+    }
+    pub(super) fn soundness(msg: impl Into<String>) -> Self {
+        Self { class: RefusalClass::Soundness, msg: msg.into() }
+    }
 }
 
 /// A field turbo-lean cannot build like Lake: the root package fails closed now; a dependency
@@ -3393,14 +3426,7 @@ pub(super) enum RefusalClass {
 /// `is_root_pkg`, and `class` decides the marker on the refusal.
 pub(super) fn unsupported_lake_field(slot: &mut Option<String>, is_root_pkg: bool, class: RefusalClass, why: String) -> Result<()> {
     if is_root_pkg && !c_abi::verify_static_lake_config(true, true, false, false) {
-        // The marker is the error, carrying the refusal message in its Display, so
-        // `downcast_ref` finds the type at the root and `{}` and `{:#}` both read only
-        // the specific text.
-        let msg = format!("{}: fail-closed static Lake config gate", why);
-        return Err(match class {
-            RefusalClass::CantModel => anyhow::Error::new(UnmodeledLakeConfig(msg)),
-            RefusalClass::Soundness => anyhow::anyhow!(msg),
-        });
+        return Err(class.mint(format!("{}: fail-closed static Lake config gate", why)));
     }
     slot.get_or_insert(why);
     Ok(())
@@ -4900,10 +4926,15 @@ pub(super) const FORBIDDEN_IDENTS: [&str; 41] = [
 pub(super) fn lakefile_lexical_guard(
     src: &str,
     is_root_pkg: bool,
-) -> std::result::Result<(String, String, BTreeSet<usize>), String> {
-    let forbidden_word = |word: &str| -> std::result::Result<(), String> {
+) -> std::result::Result<(String, String, BTreeSet<usize>), GuardRefusal> {
+    let forbidden_word = |word: &str| -> std::result::Result<(), GuardRefusal> {
         match word.split('.').find(|s| FORBIDDEN_IDENTS.contains(s)) {
-            Some(bad) => Err(format!("`{bad}`")),
+            // `buildType` is the one FORBIDDEN_IDENTS member refused by class, not by
+            // readability (the TOML arm classes it Soundness in `classify_lake_field`); every
+            // other member is metaprogramming or elaboration-time IO the static model cannot
+            // represent.
+            Some("buildType") => Err(GuardRefusal::soundness("`buildType`")),
+            Some(bad) => Err(GuardRefusal::cant_model(format!("`{bad}`"))),
             None => Ok(()),
         }
     };
@@ -4934,7 +4965,7 @@ pub(super) fn lakefile_lexical_guard(
                     || p.is_ascii_alphanumeric()
                     || matches!(p, '_' | ')' | ']' | '}' | ','))
             }) {
-                return Err(format!("`--` right after `{}`", prev.unwrap_or(' ')));
+                return Err(GuardRefusal::cant_model(format!("`--` right after `{}`", prev.unwrap_or(' '))));
             }
             blank(&mut out, c);
             while let Some(&(_, d)) = chars.peek() {
@@ -4949,16 +4980,16 @@ pub(super) fn lakefile_lexical_guard(
         }
         if c == '/' && next == Some('-') {
             // Lean lexes `\/-` as `\/` `-` and `//-` as `//` `-` (operator tokens).
-            if matches!(prev, Some('\\' | '/')) { return Err(format!("`/-` right after `{}`", prev.unwrap_or(' '))); }
+            if matches!(prev, Some('\\' | '/')) { return Err(GuardRefusal::cant_model(format!("`/-` right after `{}`", prev.unwrap_or(' ')))); }
             chars.next(); out.push_str("  ");
             let doc_k = chars.peek().map(|&(_, k)| k).filter(|&k| matches!(k, '-' | '!'));
             if doc_k.is_some() {
-                if i != line_start { return Err("non-column-0 doc comment".into()); }
+                if i != line_start { return Err(GuardRefusal::cant_model("non-column-0 doc comment")); }
                 chars.next(); out.push(' ');
             }
             let (s_ln, mut depth) = (out[..i].matches('\n').count(), 1usize);
             while depth > 0 {
-                let Some((_, d)) = chars.next() else { return Err("unterminated block comment".into()); };
+                let Some((_, d)) = chars.next() else { return Err(GuardRefusal::cant_model("unterminated block comment")); };
                 let e = chars.peek().map(|&(_, e)| e);
                 if (d == '/' && e == Some('-')) || (d == '-' && e == Some('/')) {
                     chars.next(); out.push_str("  "); depth = if d == '/' { depth + 1 } else { depth - 1 };
@@ -4975,14 +5006,14 @@ pub(super) fn lakefile_lexical_guard(
             let body_start = out.len();
             loop {
                 let Some((_, d)) = chars.next() else {
-                    return Err("unterminated string literal".into());
+                    return Err(GuardRefusal::cant_model("unterminated string literal"));
                 };
                 out.push(d);
                 match d {
                     '"' => break,
                     '\\' => {
                         let Some((_, e)) = chars.next() else {
-                            return Err("unterminated string literal".into());
+                            return Err(GuardRefusal::cant_model("unterminated string literal"));
                         };
                         out.push(e);
                         if e == '\n' {
@@ -4994,7 +5025,7 @@ pub(super) fn lakefile_lexical_guard(
                         let mut name = String::new();
                         loop {
                             let Some((_, e)) = chars.next() else {
-                                return Err("unterminated string literal".into());
+                                return Err(GuardRefusal::cant_model("unterminated string literal"));
                             };
                             out.push(e);
                             if e == '}' {
@@ -5009,13 +5040,13 @@ pub(super) fn lakefile_lexical_guard(
                                 && s.chars().all(|f| f.is_ascii_alphanumeric() || f == '_')
                         });
                         if !dotted {
-                            return Err(format!(
+                            return Err(GuardRefusal::cant_model(format!(
                                 "string braces `{{{name}}}` hold more than one dotted name"
-                            ));
+                            )));
                         }
                         forbidden_word(&name)?;
                     }
-                    '}' => return Err("unmatched `}` in a string literal".into()),
+                    '}' => return Err(GuardRefusal::cant_model("unmatched `}` in a string literal")),
                     _ => {}
                 }
             }
@@ -5033,29 +5064,29 @@ pub(super) fn lakefile_lexical_guard(
         }
         // Words are consumed whole below, so a `'` or `r"`/`r#` seen here is never inside one.
         if c == '\'' {
-            return Err("char literal".into());
+            return Err(GuardRefusal::cant_model("char literal"));
         }
         if c == ';' && is_root_pkg {
-            return Err("`;`".into());
+            return Err(GuardRefusal::cant_model("`;`"));
         }
         if c == 'r' && matches!(next, Some('"' | '#')) {
-            return Err("raw string literal".into());
+            return Err(GuardRefusal::cant_model("raw string literal"));
         }
         if c == '#' && next.is_some_and(|d| d.is_alphabetic() || d == '_') {
-            return Err("`#` command".into());
+            return Err(GuardRefusal::cant_model("`#` command"));
         }
         if c == '@' && next == Some('[') {
             let mut pre = &out[line_start..];
-            if pre.starts_with(char::is_whitespace) { return Err("indented attribute".into()); }
+            if pre.starts_with(char::is_whitespace) { return Err(GuardRefusal::cant_model("indented attribute")); }
             while let Some((r, _, _)) = strip_lake_target_attr_block(pre) { pre = r.trim_start(); }
             let line_end = src[i..].find(['\n', '\r']).map_or(src.len(), |off| i + off);
             if !pre.is_empty() || strip_lake_target_attr_block(&src[i..line_end]).is_none() {
-                return Err("attribute other than a Lake target attribute".into());
+                return Err(GuardRefusal::cant_model("attribute other than a Lake target attribute"));
             }
         }
         if c == '«' {
             let p_out = &out[line_start..];
-            if prev == Some('`') && p_out.ends_with("```") { return Err("invalid backtick name literal".into()); }
+            if prev == Some('`') && p_out.ends_with("```") { return Err(GuardRefusal::cant_model("invalid backtick name literal")); }
             if prev == Some('.') {
                 let bt_ok = p_out.rfind('`').is_some_and(|lb| {
                     let b0 = p_out[..lb].rfind(|ch| ch != '`').map_or(0, |p| p + p_out[p..].chars().next().unwrap().len_utf8());
@@ -5065,7 +5096,7 @@ pub(super) fn lakefile_lexical_guard(
                 while !p_out.starts_with(char::is_whitespace) { let Some((r, _, _)) = strip_lake_target_attr_block(h) else { break }; h = r.trim_start(); }
                 let hdr_ok = !p_out.starts_with(char::is_whitespace) && ["package ", "lean_lib ", "lean_exe ", "input_file ", "input_dir ", "require ", "target ", "extern_lib "]
                     .iter().find_map(|kw| h.strip_prefix(kw)).is_some_and(|r| { let ns = p_out.len() - r.trim_start().len(); scan_lean_ident_core(&src[line_start + ns..]).is_some_and(|n| line_start + ns + n > i) });
-                if !(bt_ok || hdr_ok) { return Err("`«»` after `.` outside backtick name literal".into()); }
+                if !(bt_ok || hdr_ok) { return Err(GuardRefusal::cant_model("`«»` after `.` outside backtick name literal")); }
             }
         }
         if c == '«' {
@@ -5089,13 +5120,13 @@ pub(super) fn lakefile_lexical_guard(
                         | "extern_lib"
                 ) || !pre.ends_with(char::is_whitespace))
             {
-                return Err("`«»` outside a target name".into());
+                return Err(GuardRefusal::cant_model("`«»` outside a target name"));
             }
             out.push(c);
             let mut name = String::new();
             loop {
                 let Some((_, d)) = chars.next() else {
-                    return Err("unterminated `«`".into());
+                    return Err(GuardRefusal::cant_model("unterminated `«`"));
                 };
                 out.push(d);
                 if d == '»' {
@@ -5104,12 +5135,12 @@ pub(super) fn lakefile_lexical_guard(
                 if !(d.is_ascii_alphanumeric()
                     || matches!(d, '_' | '-' | '.' | '\'' | '!' | '?'))
                 {
-                    return Err(format!("unsupported `{d}` inside `«»`"));
+                    return Err(GuardRefusal::cant_model(format!("unsupported `{d}` inside `«»`")));
                 }
                 name.push(d);
             }
             if name.is_empty() || name.contains("--") {
-                return Err("unsupported `«»` name".into());
+                return Err(GuardRefusal::cant_model("unsupported `«»` name"));
             }
             prev = Some('»');
             prev_non_ws = Some('»');
@@ -5117,15 +5148,15 @@ pub(super) fn lakefile_lexical_guard(
             continue;
         }
         if c == '»' {
-            return Err("unmatched `»`".into());
+            return Err(GuardRefusal::cant_model("unmatched `»`"));
         }
         if !c.is_ascii() && c.is_alphabetic() {
-            return Err(format!(
+            return Err(GuardRefusal::cant_model(format!(
                 "non-ASCII letter `{c}` outside strings and comments"
-            ));
+            )));
         }
         if is_lean_id_first(c) {
-            if matches!(prev, Some('"' | ')' | ']' | '}' | '⟩' | '⦄' | '›' | '⌝' | '⟧' | '»')) { return Err("identifier glued after closing token".into()); }
+            if matches!(prev, Some('"' | ')' | ']' | '}' | '⟩' | '⦄' | '›' | '⌝' | '⟧' | '»')) { return Err(GuardRefusal::cant_model("identifier glued after closing token")); }
             if c == 's' && src[i..].starts_with("scoped") && !src[i + 6..].chars().next().is_some_and(|d| is_lean_id_rest(d) || d == '.') {
                 let pl = &out[line_start..];
                 if pl.ends_with(char::is_whitespace) && (matches!(pl.trim(), "open" | "in open") || pl.trim_end().ends_with(" in open")) {
@@ -5142,9 +5173,9 @@ pub(super) fn lakefile_lexical_guard(
                     break;
                 }
                 if !d.is_ascii() && d.is_alphabetic() {
-                    return Err(format!(
+                    return Err(GuardRefusal::cant_model(format!(
                         "non-ASCII letter `{d}` outside strings and comments"
-                    ));
+                    )));
                 }
                 end = j + d.len_utf8();
                 chars.next();
@@ -5191,13 +5222,13 @@ pub(super) fn lakefile_lexical_guard(
         let ol: Vec<&str> = out.split('\n').collect();
         for &(k, open_b, s_ln, close_b) in &docs {
             let (e_ln, close_col) = (out[..close_b].matches('\n').count(), close_b - out[..close_b].rfind('\n').map_or(0, |p| p + 1));
-            if !ol[e_ln][close_col..].trim().is_empty() || expr_state(&out[..open_b]) != Some((0, false)) || has_trailing_op(&out[..open_b]) { return Err("invalid doc comment context".into()); }
-            if ol[..s_ln].iter().rev().find(|l| !l.trim().is_empty()).is_some_and(|p| { let (mut s, mut a) = (p.trim(), false); while let Some((r, _, _)) = strip_lake_target_attr_block(s) { a = true; s = r.trim(); } a && s.is_empty() }) { return Err("doc comment after standalone target attribute".into()); }
+            if !ol[e_ln][close_col..].trim().is_empty() || expr_state(&out[..open_b]) != Some((0, false)) || has_trailing_op(&out[..open_b]) { return Err(GuardRefusal::cant_model("invalid doc comment context")); }
+            if ol[..s_ln].iter().rev().find(|l| !l.trim().is_empty()).is_some_and(|p| { let (mut s, mut a) = (p.trim(), false); while let Some((r, _, _)) = strip_lake_target_attr_block(s) { a = true; s = r.trim(); } a && s.is_empty() }) { return Err(GuardRefusal::cant_model("doc comment after standalone target attribute")); }
             let (next_doc, next_code) = (docs.iter().find(|&&(_, _, ds, _)| ds > e_ln).map(|&(_, _, ds, _)| ds), ol.iter().enumerate().skip(e_ln + 1).find(|(_, l)| !l.trim().is_empty()));
-            if k == '-' && (next_code.is_none() || next_doc.is_some_and(|ds| next_code.is_none_or(|(cl, _)| ds <= cl))) { return Err("dangling `/--` doc comment".into()); }
+            if k == '-' && (next_code.is_none() || next_doc.is_some_and(|ds| next_code.is_none_or(|(cl, _)| ds <= cl))) { return Err(GuardRefusal::cant_model("dangling `/--` doc comment")); }
             if let Some((cl, l)) = next_code.filter(|&(cl, _)| next_doc.is_none_or(|ds| cl < ds)) {
                 let t = l.trim();
-                if l.starts_with(char::is_whitespace) || starts_with_cont_op(t) || t.starts_with([']', ')', '}', '⟩', '"']) || (k == '-' && matches!(t.split_whitespace().next(), Some("import" | "open"))) { return Err(format!("invalid line {} after doc comment", cl + 1)); }
+                if l.starts_with(char::is_whitespace) || starts_with_cont_op(t) || t.starts_with([']', ')', '}', '⟩', '"']) || (k == '-' && matches!(t.split_whitespace().next(), Some("import" | "open"))) { return Err(GuardRefusal::cant_model(format!("invalid line {} after doc comment", cl + 1))); }
             }
         }
     }
@@ -5855,17 +5886,21 @@ pub(super) fn blank_inert_root_commands(raw: &str, pkg_root: &Path, lean_path: &
 }
 
 /// Every lexical-guard error of `src` (at most 16), each with its 1-based line: the guard runs
-/// again with each reported line blanked.
-pub(super) fn lexical_guard_errors(src: &str, is_root_pkg: bool, first: String) -> String {
+/// again with each reported line blanked. The class is the listed refusals' own, Soundness
+/// dominant: one soundness refusal makes the whole listing a soundness refusal, so an
+/// unmodelable error beside it in the same file cannot carry it into the fallback.
+pub(super) fn lexical_guard_errors(src: &str, is_root_pkg: bool, first: GuardRefusal) -> (String, RefusalClass) {
     let (mut lines, mut out, mut err) = (src.split('\n').collect::<Vec<_>>(), Vec::new(), first);
+    let mut class = RefusalClass::CantModel;
     for _ in 0..16 {
         let line = (1..=lines.len()).find(|&k| lakefile_lexical_guard(&lines[..k].join("\n"), is_root_pkg).err().as_ref() == Some(&err));
-        out.push(line.map_or_else(|| err.clone(), |n| format!("{err} (line {n})")));
+        out.push(line.map_or_else(|| err.msg.clone(), |n| format!("{} (line {n})", err.msg)));
+        if err.class == RefusalClass::Soundness { class = RefusalClass::Soundness; }
         let Some(n) = line else { break };
         lines[n - 1] = "";
         match lakefile_lexical_guard(&lines.join("\n"), is_root_pkg) { Err(e) => err = e, Ok(_) => break }
     }
-    out.join("; ")
+    (out.join("; "), class)
 }
 
 /// The dynamic Lake constructs (`meta if`, `run_cmd`, `script`, process spawns, ...) of a
@@ -5940,28 +5975,29 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
         Ok(g) => g,
         Err(e) => {
             let more = dynamic_lake_constructs(&splitter::strip_string_literals(&raw), is_root_pkg, lean_path);
-            let listing = lexical_guard_errors(&raw, is_root_pkg, e);
+            let (listing, class) = lexical_guard_errors(&raw, is_root_pkg, e);
             let msg = format!(
                 "Unsupported Lean syntax in {}: {}{}: fail-closed static Lake config gate",
                 lean_path.display(),
                 listing,
                 more.iter().map(|m| format!(";\n  {m}")).collect::<String>()
             );
-            // The wrap is split by refusal class. `buildType` is the FORBIDDEN_IDENTS member
-            // refused by class (the TOML arm classes it Soundness), so a guard refusal naming
-            // it stays unmarked and fatal in the trusted stock-lake guard. The listing is the
-            // guard's own composed refusals (it quotes no source span), so this test fires
-            // exactly when the guard refused on it, whatever else the file carries.
-            if listing.contains("`buildType`") {
-                anyhow::bail!("{msg}");
-            }
-            // The opt-in can't-model marker's second site: Lean syntax the static lexer
-            // cannot read is the model's limitation, and real lake loads it. The marker
-            // carries the composed message, so the guard's downcast classes the refusal
-            // while a human reads the same text.
-            return Err(anyhow::Error::new(UnmodeledLakeConfig(msg)));
+            // The wrap routes on the classes the guard stated at its refusals. A soundness
+            // refusal (`buildType`, refused by class, not readability) stays unmarked and
+            // fatal in the trusted stock-lake guard, whatever unmodelable error sits beside it.
+            // Everything else is Lean syntax the static lexer cannot read: the model's
+            // limitation, which real lake loads, so it carries the opt-in can't-model marker
+            // with the composed message, and the guard's downcast classes the refusal while a
+            // human reads the same text. The dynamic-construct hits above only add text.
+            return Err(class.mint(msg));
         }
     };
+    // Deliberately unmarked: this arm fires when the guard's comment/string scan and the
+    // splitter's independent scan disagree on the same bytes, so neither view of which bytes
+    // are code is trustworthy, including the classified refusals the wrap above routes on. A
+    // can't-model marker here would hand a file two lexers read differently to the trusted
+    // stock-lake fallback on the strength of a scan that just proved inconsistent; the two
+    // scanners must agree before any classification is trusted.
     if guarded != splitter::strip_lean_comments(&raw) {
         anyhow::bail!("Unsupported Lean syntax in {}: comment/string scanners disagree: fail-closed static Lake config gate", lean_path.display());
     }
@@ -6184,7 +6220,13 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported statement `{trimmed}` inside declaration block in {} at line {line_no}", lean_path.display()))?;
                     current_block = DeclBlock::Unknown; continue;
                 }
-                anyhow::ensure!(!tokens_per_line.get(line_no - 1).is_some_and(|l| l.contains(&";")), "Unsupported Lean syntax in {}: `;` inside declaration block at line {line_no}: fail-closed static Lake config gate", lean_path.display());
+                // Can't-model, stated: the line-based field reader cannot model a `;` inside a
+                // declaration block (on the root the guard already refuses `;` and the wrap marks
+                // it; a dependency's reaches here), nor a multi-line string in a field below.
+                // Real lake reads both, so all three refusals carry the marker.
+                if tokens_per_line.get(line_no - 1).is_some_and(|l| l.contains(&";")) {
+                    return Err(RefusalClass::CantModel.mint(format!("Unsupported Lean syntax in {}: `;` inside declaration block at line {line_no}: fail-closed static Lake config gate", lean_path.display())));
+                }
                 let Some((k_raw, v_start)) = trimmed.split_once(":=") else {
                     let _ = scope.on_scope_cmd(trimmed);
                     let slot = match &current_block { &DeclBlock::LeanLib { idx, .. } => &mut pkg.libs[idx].unsupported, &DeclBlock::LeanExe { idx, .. } => &mut pkg.exes[idx].unsupported, _ => &mut pkg.unsupported };
@@ -6210,7 +6252,9 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     let (next_indent, next_t) = (lead_ws_cols(lines[i + off]), lines[i + off].trim());
                     if (braced && next_t == "}" && complete) || next_indent == 0 || (next_indent < indent && complete) || (next_indent == indent && complete && !starts_with_cont_op(next_t)) { break; }
                     check_embedded_cmd(lines[i + off], i + off, dsl, &mut pkg)?;
-                    anyhow::ensure!(!tokens_per_line.get(i + off).is_some_and(|l| l.contains(&";")), "Unsupported Lean syntax in {}: `;` inside declaration block at line {}: fail-closed static Lake config gate", lean_path.display(), i + off + 1);
+                    if tokens_per_line.get(i + off).is_some_and(|l| l.contains(&";")) {
+                        return Err(RefusalClass::CantModel.mint(format!("Unsupported Lean syntax in {}: `;` inside declaration block at line {}: fail-closed static Lake config gate", lean_path.display(), i + off + 1)));
+                    }
                     let ok = match field_es {
                         None => next_indent > indent && ExprState::from_rhs(next_t, next_indent, indent, indent, false, dsl).flatten().map(|es| field_es = Some(es)).is_some(),
                         Some(ref mut es) => (if open_delim || starts_with_cont_op(next_t) { next_indent >= indent } else { next_indent > indent }) && es.advance_indented(next_t, next_indent),
@@ -6223,7 +6267,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     anyhow::bail!("Unclosed array expression for `{}` in {} starting at line {}", key, lean_path.display(), line_no);
                 }
                 if (line_no - 1..i).any(|l| multiline_lines.contains(&l)) {
-                    anyhow::bail!("Unsupported multi-line string in field `{}` in {} at line {}: fail-closed static Lake config gate", key, lean_path.display(), line_no);
+                    return Err(RefusalClass::CantModel.mint(format!("Unsupported multi-line string in field `{}` in {} at line {}: fail-closed static Lake config gate", key, lean_path.display(), line_no)));
                 }
                 let location = || format!("{} at line {}", lean_path.display(), line_no);
                 let check_other = |own: &mut bool, u: &mut Option<String>, nu: &mut Option<String>, lu: &mut Option<String>, sc: LakeScope, k: &str, v: &str| -> Result<()> {
@@ -8295,10 +8339,11 @@ pub(crate) fn resolve_package_lean_lib_dir(pkg_root: &Path, config_file: Option<
 }
 /// The static Lake model cannot represent a config it could read: the typed marker the
 /// trusted stock-lake guard downcasts for, so only this class takes its warn-and-run
-/// fallback. The marker is opt-in, minted with its refusal message at exactly the
-/// can't-model sites (`unsupported_lake_field` under `RefusalClass::CantModel`, which
-/// `reject_pkg_decl` and every unknown-field path funnel through, and the lexical guard's
-/// wrap), so every unclassified error stays fatal by default: I/O and permission failures,
+/// fallback. The marker is opt-in, minted with its refusal message only through
+/// `RefusalClass::mint` at the can't-model sites (`unsupported_lake_field` under
+/// `RefusalClass::CantModel`, which `reject_pkg_decl` and every unknown-field path funnel
+/// through, the lexical guard's wrap, and the block parser's `;` and multi-line string
+/// refusals), so every unclassified error stays fatal by default: I/O and permission failures,
 /// soundness refusals, and any bail nobody classified. The cost is that a can't-model bail
 /// outside those sites fails a trusted project loudly until it is tagged.
 /// It displays as exactly its message: the type is the classification (`downcast_ref` at
@@ -16085,6 +16130,85 @@ mod tests {
             assert!(matches!(classify_lake_field(LakeScope::Package, key, "\"svc\""), LakeField::Unknown), "{key}");
         }
         assert!(matches!(classify_lake_field(LakeScope::Lib, "downloadCacheService", "\"svc\""), LakeField::Unknown), "package scope only");
+    }
+
+    /// Parse `body` as a `lakefile.lean` that must refuse (a root, or a dependency): the
+    /// refusal's `{:#}` text, and whether it carries the can't-model marker.
+    fn lean_config_refusal(tag: &str, body: &str, is_root_pkg: bool) -> Result<(String, bool)> {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-{tag}-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        fs::create_dir_all(&dir.0)?;
+        let lf = dir.0.join("lakefile.lean");
+        fs::write(&lf, body)?;
+        let err = parse_lakefile_lean(&dir.0, &lf, is_root_pkg).err().with_context(|| format!("must refuse: {body}"))?;
+        Ok((format!("{err:#}"), err.downcast_ref::<UnmodeledLakeConfig>().is_some()))
+    }
+
+    /// The lexical guard's wrap routes on the classes its refusals state: a `buildType`
+    /// soundness refusal dominates the composed listing whichever line it is on, so an
+    /// unmodelable error in the same file cannot carry it into the trusted stock-lake fallback,
+    /// while a listing of unmodelable errors alone carries the marker.
+    #[test]
+    fn guard_soundness_dominates_composed_listing() -> Result<()> {
+        let head = "import Lake\nopen Lake DSL\n";
+        let (both, marked) = lean_config_refusal("guard-both", &format!("{head}macro \"mk\" : command => cmd\npackage app where\n  buildType := .debug\n"), true)?;
+        assert!(!marked, "a soundness refusal beside an unmodelable one stays unmarked: {both}");
+        assert!(both.contains("`macro` (line 3)") && both.contains("`buildType` (line 5)"), "the listing names both: {both}");
+        let (swapped, marked) = lean_config_refusal("guard-swapped", &format!("{head}package app where\n  buildType := .debug\nmacro \"mk\" : command => cmd\n"), true)?;
+        assert!(!marked, "soundness dominates in either order: {swapped}");
+        let (alone, marked) = lean_config_refusal("guard-alone", &format!("{head}macro \"mk\" : command => cmd\npackage app\n"), true)?;
+        assert!(marked, "control: a listing of unmodelable refusals alone carries the marker: {alone}");
+        Ok(())
+    }
+
+    /// The guard's class is the one its refusal states, never read back from the message: a
+    /// string-braces refusal (a can't-model shape) whose quoted text spells `buildType` keeps
+    /// the can't-model class, while the same file setting the field is a soundness refusal.
+    #[test]
+    fn guard_class_is_the_refusals_own_not_its_text() -> Result<()> {
+        let head = "import Lake\nopen Lake DSL\npackage app where\n";
+        let (spelled, marked) = lean_config_refusal("guard-spelled", &format!("{head}  moreLeanArgs := #[\"{{x `buildType` y}}\"]\n"), true)?;
+        assert!(spelled.contains("string braces") && spelled.contains("`buildType`"), "control: the refusal message spells the word: {spelled}");
+        assert!(marked, "a can't-model refusal that only spells the word keeps its class: {spelled}");
+        let (set, marked) = lean_config_refusal("guard-set", &format!("{head}  moreLeanArgs := #[\"{{x `buildType` y}}\"]\n  buildType := .debug\n"), true)?;
+        assert!(!marked, "the field itself is a soundness refusal and dominates: {set}");
+        Ok(())
+    }
+
+    /// The block parser's can't-model refusals carry the marker with their message: a `;` on a
+    /// declaration block's field line reaches the parser on a dependency (the root's `;` is the
+    /// guard's refusal, which the wrap already marks).
+    #[test]
+    fn dep_semicolon_on_block_field_line_carries_marker() -> Result<()> {
+        let body = "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  libName := \"a\"; moreLeanArgs := #[\"-a\"]\n";
+        let (msg, marked) = lean_config_refusal("blk-semi-field", body, false)?;
+        assert!(msg.contains("`;` inside declaration block at line 5: fail-closed static Lake config gate"), "the block parser's arm: {msg}");
+        assert!(marked, "a dependency's `;` in a declaration block is a can't-model refusal: {msg}");
+        let (root, marked) = lean_config_refusal("blk-semi-field-root", body, true)?;
+        assert!(marked && root.contains("`;` (line 5)"), "control: the root's `;` is the guard's refusal, marked by the wrap: {root}");
+        Ok(())
+    }
+
+    /// A `;` on a continuation line a field's value consumed is the same can't-model refusal.
+    #[test]
+    fn dep_semicolon_on_block_continuation_carries_marker() -> Result<()> {
+        let body = "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  moreLeanArgs := #[\"-a\",\n    \"-b\"]; foo\n";
+        let (msg, marked) = lean_config_refusal("blk-semi-cont", body, false)?;
+        assert!(msg.contains("`;` inside declaration block at line 6: fail-closed static Lake config gate"), "the continuation arm: {msg}");
+        assert!(marked, "a `;` on a consumed continuation line is a can't-model refusal: {msg}");
+        Ok(())
+    }
+
+    /// A multi-line string in a field (the guard collects these rather than refusing them)
+    /// reaches the block parser on the root and on a dependency alike, and carries the marker.
+    #[test]
+    fn dep_multiline_string_in_field_carries_marker() -> Result<()> {
+        let body = "import Lake\nopen Lake DSL\npackage demo where\n  srcDir := \"s\\\n    rc\"\n";
+        for root in [false, true] {
+            let (msg, marked) = lean_config_refusal(&format!("blk-mls-{root}"), body, root)?;
+            assert!(msg.contains("Unsupported multi-line string in field `srcDir`") && msg.contains("at line 4: fail-closed static Lake config gate"), "root {root}: {msg}");
+            assert!(marked, "a multi-line string in a field is a can't-model refusal (root {root}): {msg}");
+        }
+        Ok(())
     }
 
     /// Lake 4.37 `[[cache_service]]` declarations are passive; unknown fields and
