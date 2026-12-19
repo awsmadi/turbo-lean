@@ -2400,7 +2400,7 @@ mod check_ownership {
         let fk_before = count(&splits_dir, "fk_");
         let st_before = count(&splits_dir, "st_");
         let v11_before = count(&staging, "project_stat_splits_v11_");
-        let v12_before = count(&staging, "project_splits_v12_");
+        let v12_before = count(&staging, super::cache::PROJECT_SPLIT_SLICE_PREFIX);
         let rows_before = store.file_split_and_stat_row_counts()?;
         assert!(
             fk_before >= 1 && st_before >= 1 && v11_before >= 1 && v12_before >= 1,
@@ -2445,7 +2445,7 @@ mod check_ownership {
             "no v11 stat slice for a degraded batch"
         );
         assert_eq!(
-            count(&staging, "project_splits_v12_"),
+            count(&staging, super::cache::PROJECT_SPLIT_SLICE_PREFIX),
             v12_before,
             "no v12 project slice for a degraded batch"
         );
@@ -2492,7 +2492,7 @@ mod check_ownership {
         split_and_audit_with_hashes_cached(&store, &files)?;
         let slices: Vec<PathBuf> = fs::read_dir(&staging)?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("project_splits_v12_")))
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(super::cache::PROJECT_SPLIT_SLICE_PREFIX)))
             .collect();
         let [slice] = slices.as_slice() else {
             anyhow::bail!("control: the first batch writes exactly one v12 slice, found {slices:?}");
@@ -2970,6 +2970,9 @@ mod check_ownership {
         // store at all, so the publishers' own refusals of one are pinned by the store's
         // tests instead.
         let locks_dir = dir.join("store").join("locks");
+        // The one path every `.done` assert below reads; the clean control proves it is
+        // where a publish writes one.
+        let done_path = |key: &str| locks_dir.join(format!("{key}.done"));
         let lock_count =
             |d: &std::path::Path| fs::read_dir(d).map(|it| it.count()).unwrap_or(0);
         let locks_before = lock_count(&locks_dir);
@@ -2987,7 +2990,7 @@ mod check_ownership {
             );
         }
         assert!(
-            !locks_dir.join(format!("{marked_key}.done")).exists(),
+            !done_path(&marked_key).exists(),
             "no `.done` may exist for a marked key"
         );
         // The clean control's Some carries the OUTPUT-MANIFEST hash
@@ -3038,6 +3041,10 @@ mod check_ownership {
             store.read_verified_blob(&clean_bytes_hash).is_some(),
             "control: a clean lease's publish must store its blob"
         );
+        assert!(
+            done_path(&clean_action_key).exists(),
+            "control: the clean publish writes its `.done` at the path the absence asserts read"
+        );
         drop(clean_lease);
         assert!(
             matches!(
@@ -3053,7 +3060,7 @@ mod check_ownership {
         // both runs). Handing the marked call a
         // blob that is PROVEN absent (the marked bytes above never stored) pins the
         // ordering: past the gate, that very blob makes the publisher bail "missing or
-        // torn", which is exactly what the clean control shows. `None` is the
+        // torn", which is exactly what the clean control shows. `Degraded` is the
         // publisher's "nothing persisted" answer.
         let unstaged = crate::db::BlobEntry {
             blob_hash: marked_bytes_hash.clone(),
@@ -3085,7 +3092,7 @@ mod check_ownership {
         // Read the `.done` file itself: an acquire of a marked key answers `VerifyOnly`
         // before it ever looks for one, so it cannot witness this.
         assert!(
-            !locks_dir.join(format!("{wt_marked_key}.done")).exists(),
+            !done_path(&wt_marked_key).exists(),
             "a marked worktree publish must write no `.done`"
         );
         assert!(

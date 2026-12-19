@@ -2690,6 +2690,10 @@ pub(crate) fn compute_file_split_key_with_deps(src_blake3: &str, dep_hashes: &[S
     TurboStore::compute_file_split_key_from_src_hash(&h.finalize().to_hex())
 }
 
+/// The file-name prefix of a project's shm split slice (`<prefix><content key>.json`):
+/// the one place its version lives, so tests that count slices read the same name.
+pub(crate) const PROJECT_SPLIT_SLICE_PREFIX: &str = "project_splits_v12_";
+
 #[allow(clippy::type_complexity)]
 pub(crate) fn split_and_audit_with_hashes_cached(
     store: &TurboStore,
@@ -2727,7 +2731,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             ch.update(b"\n");
         }
         let p = store.fast_staging_dir().join(format!(
-            "project_splits_v12_{}.json",
+            "{PROJECT_SPLIT_SLICE_PREFIX}{}.json",
             &ch.finalize().to_hex()[..24]
         ));
         if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&p) {
