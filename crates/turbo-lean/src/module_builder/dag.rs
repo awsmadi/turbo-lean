@@ -8043,9 +8043,9 @@ where
 
 /// A declared Lake input that cannot be hashed. Workspace-wide input digests fold every
 /// package's inputs, so this never counts as an unimported dependency's refused config.
-/// Minted as the root error with the I/O cause stringified into its message; fatal in the
-/// trusted stock-lake guard like every unclassified error (`UnmodeledLakeConfig`), and
-/// typed so a reader can tell it from a parse refusal by downcast.
+/// Minted as the root error with the I/O cause stringified into its message; it carries no
+/// `UnmodeledLakeConfig` marker, so it is fatal in the trusted stock-lake guard like every
+/// unclassified error, and it is typed so a reader can tell it from a parse refusal by downcast.
 #[derive(Debug)]
 pub(super) struct UnreadableLakeInput(String);
 impl std::fmt::Display for UnreadableLakeInput {
@@ -8132,7 +8132,7 @@ pub(super) fn finalize_package_config(
         if is_root_pkg {
             let _ = c_abi::verify_static_lake_config(true, true, false, false);
         }
-        // A refusal, not a can't-model: unmarked (`UnmodeledLakeConfig`).
+        // A refusal, not a can't-model: it carries no `UnmodeledLakeConfig` marker.
         anyhow::bail!(
             "Unsupported `needs` entry `{}` on {} `{}` in {} (not an `input_file` / `input_dir` of the package): fail-closed static Lake config gate",
             need,
@@ -8224,7 +8224,7 @@ pub(super) fn finalize_package_config(
                     _ => String::new(),
                 };
                 // A refusal, not a can't-model: the option allowlist is a soundness gate,
-                // so this stays unmarked and fatal (`UnmodeledLakeConfig`).
+                // so this carries no `UnmodeledLakeConfig` marker and stays fatal.
                 anyhow::bail!(
                     "Unsupported or unsafe Lean option `{}={}` in {} of {} ({}){hint}: fail-closed static Lake config gate",
                     k.to_lean_string(),

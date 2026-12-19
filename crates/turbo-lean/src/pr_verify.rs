@@ -5507,7 +5507,9 @@ pub fn run_ci_verify_command(
     if !is_untrusted {
         // Resolved once, after publication, through the build's shared helper. The resolve
         // is the cache's write path, so a daemon-disabled ci-verify still leaves the env row
-        // for the store-backed readers (an ephemeral store pays one post-pass spawn); only
+        // for the store-backed readers (pinned by
+        // `build_warm_resolve_writes_the_cache_with_the_daemon_disabled`; an ephemeral store
+        // pays one post-pass spawn); only
         // the warm is gated on the daemon flag, and a failure is a warning that never
         // aborts a verified action or counts toward its duration.
         crate::lake_build::resolve_and_warm_after_build(store, &canon_dir);
