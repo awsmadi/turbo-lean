@@ -69,7 +69,7 @@ pub(super) fn emit_remote_decl_result(
     // Every remote-decl caller routes through here, so the persistence field rides every
     // such summary from one site. A remote cache hit still reads stored: the caller's
     // local mirror publish runs on both remote statuses.
-    super::note_receipts_persisted(
+    let persisted = super::note_receipts_persisted(
         &mut out_json,
         receipts_persisted,
         if receipts_persisted {
@@ -86,13 +86,14 @@ pub(super) fn emit_remote_decl_result(
             println!("{}", serde_json::to_string_pretty(&out_json)?);
         } else {
             println!(
-                "[turbo-lean] {} `{}` via {} (arch={}, server={} ms, total={} ms)",
+                "[turbo-lean] {} `{}` via {} (arch={}, server={} ms, total={} ms{})",
                 remote_status.to_uppercase(),
                 target_decl,
                 remote_url,
                 server_arch,
                 server_elapsed_ms,
-                dur_ms
+                dur_ms,
+                if persisted { "" } else { ", receipts NOT persisted" }
             );
         }
     }
@@ -455,17 +456,18 @@ pub fn try_stateless_remote_check(
     kernel_prov.insert_json_fields(&mut out_json);
     // Derived from the wire keys, like the publish gate above; nothing ties it to the
     // split flag any more.
-    super::note_wire_receipts_persisted(&mut out_json, &req_items, file);
+    let persisted = super::note_wire_receipts_persisted(&mut out_json, &req_items, file);
     super::debug_assert_receipts_fields(&out_json);
     if json_output {
         println!("{}", serde_json::to_string_pretty(&out_json)?);
     } else {
         println!(
-            "[turbo-lean] VERIFIED {} via remote_coalesced_shards on {} (0 local hits, {} remote hits, {} remote verified, {} ms)",
+            "[turbo-lean] VERIFIED {} via remote_coalesced_shards on {} (0 local hits, {} remote hits, {} remote verified{}, {} ms)",
             file.display(),
             remote_url,
             resp.cache_hits,
             resp.verified_count,
+            if persisted { "" } else { ", receipts NOT persisted" },
             dur_ms
         );
     }

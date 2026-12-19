@@ -1005,19 +1005,20 @@ pub(super) fn check_single_file(
             // flag derives from the SAME wire keys both stores gate on, never the split
             // flag; the entrance above keeps marked keys off the wire, so this reads the
             // drift belt's answer.
-            super::note_wire_receipts_persisted(&mut out_json, &req_items, file);
+            let persisted = super::note_wire_receipts_persisted(&mut out_json, &req_items, file);
             crate::phase_timing::record_active_span_since("elaboration", elab_started);
             if emit_stdout {
                 if json_output {
                     println!("{}", serde_json::to_string_pretty(&out_json)?);
                 } else {
                     println!(
-                        "[turbo-lean] VERIFIED {} via remote_coalesced_shards on {} ({} local hits, {} remote hits, {} remote verified, {} ms)",
+                        "[turbo-lean] VERIFIED {} via remote_coalesced_shards on {} ({} local hits, {} remote hits, {} remote verified{}, {} ms)",
                         file.display(),
                         remote_url,
                         hits,
                         resp.cache_hits,
                         resp.verified_count,
+                        if persisted { "" } else { ", receipts NOT persisted" },
                         dur_ms
                     );
                 }
