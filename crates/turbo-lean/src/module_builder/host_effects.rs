@@ -2810,21 +2810,24 @@ fn verify_target_quoted_macro_cmd_parse(
             let tc = lake_build::detect_toolchain(&work_dir);
             let (lean_bin, _, tc_lib_lean, tc_root_lib) =
                 resolve_toolchain_compiler(&work_dir, &tc)?;
-            let lp = match lean_path_opt {
-                Some(custom_lp) if !custom_lp.is_empty() => {
-                    format!("{custom_lp}:{}", tc_lib_lean.display())
-                }
-                _ => {
-                    let remote_lp = lake_build::try_resolve_remote_lean_path(&work_dir, None)?;
-                    if remote_lp.is_empty() {
-                        tc_lib_lean.display().to_string()
-                    } else {
-                        format!("{remote_lp}:{}", tc_lib_lean.display())
-                    }
-                }
+            let head = match lean_path_opt {
+                Some(custom_lp) if !custom_lp.is_empty() => custom_lp.to_string(),
+                _ => lake_build::try_resolve_remote_lean_path(&work_dir, None)?,
             };
-            let ld = format!("{}:{}", tc_lib_lean.display(), tc_root_lib.display());
-            Ok((work_dir, lean_bin, lp, ld))
+            // The toolchain's dirs take the shared entry arms instead of a hand join, so a
+            // `:` in the toolchain root is refused with the dir named rather than splitting
+            // the gate's LEAN_PATH.
+            let (tc_lp, tc_ld) = checked_toolchain_search_entries(
+                &tc_lib_lean,
+                &tc_root_lib,
+                "the `--allow-macro-cmd` parser gate",
+            )?;
+            let lp = std::iter::once(head)
+                .chain(tc_lp)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(":");
+            Ok((work_dir, lean_bin, lp, tc_ld.join(":")))
         };
 
         let (work_dir, lean_bin, lp, ld) = resolve_paths()?;

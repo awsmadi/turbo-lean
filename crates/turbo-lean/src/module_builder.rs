@@ -16073,6 +16073,36 @@ root = "Main"
         }
     }
 
+    /// A toolchain's dirs take the shared entry arms: a clean root yields its `lib/lean` on
+    /// LEAN_PATH and both dirs on the loader's path; a `:` in the root fails the LEAN_PATH
+    /// arm with the dir named; a `;` is a literal to Lean but a separator to the loader, so
+    /// only the LD entries drop. Toolchain-free: the arms read only the path text and an
+    /// absent dir's ancestors.
+    #[test]
+    fn toolchain_search_entries_take_the_shared_arms() {
+        let entries = |root: &str| {
+            let root = Path::new(root);
+            checked_toolchain_search_entries(&root.join("lib/lean"), &root.join("lib"), "the test")
+        };
+        let (lp, ld) = entries("/opt/tc-clean").expect("a separator-free toolchain is accepted");
+        assert_eq!(lp.as_deref(), Some("/opt/tc-clean/lib/lean"));
+        assert_eq!(ld, ["/opt/tc-clean/lib/lean", "/opt/tc-clean/lib"]);
+        let msg = format!(
+            "{:#}",
+            entries("/opt/tc:colon").expect_err("a `:`-carrying toolchain root was accepted")
+        );
+        let needle = LakeEnvEntryError::Separator(':')
+            .describe("/opt/tc:colon/lib/lean", SearchPathVar::LeanPath);
+        assert!(
+            msg.contains(&needle)
+                && msg.contains("`/opt/tc:colon/lib/lean` cannot be a LEAN_PATH entry"),
+            "{msg}"
+        );
+        let (semi_lp, semi_ld) = entries("/opt/tc;semi").expect("a `;` is a literal to Lean");
+        assert_eq!(semi_lp.as_deref(), Some("/opt/tc;semi/lib/lean"));
+        assert!(semi_ld.is_empty(), "the loader splits on `;`, so both LD entries drop: {semi_ld:?}");
+    }
+
     /// The per-entry anchor applies the lake-entry rule ITSELF, so a direct caller (the
     /// caller merge, the remote resolve, the zygote dispatch's caller-cwd case) cannot join
     /// an entry that a `:`-carrying base split in two; the refusal carries the rule's own

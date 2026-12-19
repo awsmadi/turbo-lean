@@ -902,6 +902,25 @@ pub(crate) fn checked_ld_dir_entry(dir: &Path, builder: &str) -> Option<String> 
     checked_declared_ld_entry(s, dir, builder)
 }
 
+/// A toolchain's search-path entries through the arms its variables' builders share: its
+/// `lib/lean` takes the hard LEAN_PATH arm (`checked_lean_path_entry`), and its `lib/lean`
+/// and `lib` take the best-effort LD arm (`checked_ld_dir_entry`, `builder` naming the
+/// dropper). Every site that appends a toolchain's dirs to a value it joins itself goes
+/// through here, so a `:`-carrying toolchain root is refused with the dir named the same
+/// way everywhere, never hand-joined into a value that splits it into a relative piece.
+pub(crate) fn checked_toolchain_search_entries(
+    tc_lib_lean: &Path,
+    tc_lib: &Path,
+    builder: &str,
+) -> Result<(Option<String>, Vec<String>)> {
+    let lean_path = checked_lean_path_entry(tc_lib_lean)?;
+    let ld = [tc_lib_lean, tc_lib]
+        .into_iter()
+        .filter_map(|d| checked_ld_dir_entry(d, builder))
+        .collect();
+    Ok((lean_path, ld))
+}
+
 pub(crate) fn default_lean_path_anchor_cwd() -> Result<Option<PathBuf>> {
     // The base contract every join site relies on: Some is NON-EMPTY and ABSOLUTE.
     // Enforced once at the source, so a scoped client's empty or relative caller_cwd
