@@ -4017,19 +4017,25 @@ fn cow_pool_effective_lean_path(
         if !resolved.is_empty() {
             add_raw(&resolved, false)?;
         }
-        let local_lib = worktree.join(".lake/build/lib/lean");
-        if local_lib.is_dir() {
-            add_raw(&crate::module_builder::path_to_utf8_lean_path_entry(&local_lib)?, false)?;
-        }
-        let pkgs_dir = worktree.join(".lake/packages");
-        if let Ok(entries) = fs::read_dir(&pkgs_dir) {
+        // The worktree's own lib dirs join as PATHS, never stringified and re-split through
+        // `add_raw`: a `:` in a dir's resolved text (a scan-only `.lake/packages` folder
+        // named with one, which the remote resolve above skips as a stray) would split
+        // into a bogus absolute entry and a relative one resolved against the cwd. Each
+        // takes the resolve-then-check helper instead, so such a dir fails the attach by
+        // name, as a non-UTF-8 one already did. Both callers hand in a canonical worktree,
+        // so the resolve reads no cwd.
+        let mut lib_dirs = vec![worktree.join(".lake/build/lib/lean")];
+        if let Ok(entries) = fs::read_dir(worktree.join(".lake/packages")) {
             let mut pkg_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             pkg_dirs.sort();
-            for pkg in pkg_dirs {
-                let lib = pkg.join(".lake/build/lib/lean");
-                if lib.is_dir() {
-                    add_raw(&crate::module_builder::path_to_utf8_lean_path_entry(&lib)?, false)?;
-                }
+            lib_dirs.extend(pkg_dirs.into_iter().map(|pkg| pkg.join(".lake/build/lib/lean")));
+        }
+        for lib in lib_dirs.into_iter().filter(|d| d.is_dir()) {
+            let norm = crate::module_builder::canonicalized_checked_lean_path_entry(lib)?;
+            if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref())
+                && !parts.iter().any(|x| x == &norm)
+            {
+                parts.push(norm);
             }
         }
     }
@@ -4100,6 +4106,46 @@ mod cow_pool_lean_path_tests {
             "{msg}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The worktree's own lib dirs join as paths: a `.lake/packages` folder whose name
+    /// carries a `:` is refused with the dir named, never split into a bogus absolute entry
+    /// plus a relative one resolved against the cwd. The remote resolve skips that folder
+    /// as a scan-only stray, so the pool's own scan is the only reader that meets it.
+    /// Control: a clean package dir joins under its canonical spelling.
+    #[test]
+    fn package_lib_dir_with_a_separator_is_refused_not_split() {
+        let _g = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let root = std::env::temp_dir().join(format!(
+            "cow_pool_pkg_sep_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let wt = root.join("wt");
+        let ok_lib = wt.join(".lake/packages/okpkg/.lake/build/lib/lean");
+        fs::create_dir_all(&ok_lib).unwrap();
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
+        let wt = fs::canonicalize(&wt).unwrap();
+        let bin = fake_toolchain(&root, "tc_ok");
+        let ok_s = fs::canonicalize(&ok_lib).unwrap().display().to_string();
+        let lp = cow_pool_effective_lean_path(&wt, None, &bin)
+            .expect("a worktree with a clean package dir resolves");
+        assert!(lp.split(':').any(|e| e == ok_s), "control: the clean package lib must join: {lp}");
+        let bad_lib = wt.join(".lake/packages/bad:pkg/.lake/build/lib/lean");
+        fs::create_dir_all(&bad_lib).unwrap();
+        let bad_s = fs::canonicalize(&bad_lib).unwrap().display().to_string();
+        let err = cow_pool_effective_lean_path(&wt, None, &bin)
+            .expect_err("a `:`-carrying package lib dir was split into the joined LEAN_PATH");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("one of its list separators")
+                && msg.contains(&format!("`{bad_s}` cannot be a LEAN_PATH entry")),
+            "{msg}"
+        );
     }
 }
 
