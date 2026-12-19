@@ -1755,6 +1755,16 @@ fn note_remote_declined_for_search_path(subject: &Path) {
     );
 }
 
+/// The one stderr line a remote-configured arm prints when its request went out but left
+/// no verdict to use (the request failed, or the reply was not `ok`), so the arm verifies
+/// locally instead. Without it the fallback would show only in the summary's `mode`.
+fn note_remote_verify_fell_back(subject: &Path, cause: &str) {
+    eprintln!(
+        "[turbo-lean] warning: remote check for `{}` left no verdict to use ({cause}), so it verifies locally",
+        subject.display()
+    );
+}
+
 /// True when any wire item's key carries the degrade marker: the one read both the
 /// publish gate and the summary of a KEYED remote arm use, since the keys are what the
 /// local batch entrance and the server's store gate on.

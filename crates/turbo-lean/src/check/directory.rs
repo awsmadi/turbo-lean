@@ -971,7 +971,11 @@ pub(super) fn check_directory(
                         (item, sh.decl_name())
                     })
                     .unzip();
-            if let Ok(resp) = pack::offload_check_shards_batch_http(
+            // A request that fails (an `ok` reply that misses an expected type among the
+            // causes) or a reply that is not `ok` leaves no verdict to use: the batch verifies
+            // on the local arms below, and one stderr line says so, naming the cause, since
+            // the summary would show it only through its `mode`.
+            match pack::offload_check_shards_batch_http(
                 store,
                 remote_url,
                 &req_items,
@@ -981,7 +985,15 @@ pub(super) fn check_directory(
                 &lean_path_str,
                 &cross_args,
             ) {
-                if resp.ok {
+                Err(e) => super::note_remote_verify_fell_back(file, &format!("{e:#}")),
+                Ok(resp) if !resp.ok => super::note_remote_verify_fell_back(
+                    file,
+                    &format!(
+                        "the reply was not ok: {}",
+                        resp.error.as_deref().unwrap_or(resp.stderr.trim())
+                    ),
+                ),
+                Ok(_) => {
                     // On `ok` the offload helper publishes LOCAL
                     // `client-attested-v1:<shard_key>` rows through the gated batch entrance,
                     // only for items the reply attested, and this arm's lookup serves those
