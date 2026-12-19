@@ -6325,10 +6325,11 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     anyhow::bail!("Unclosed array expression for `{}` in {} starting at line {}", key, lean_path.display(), line_no);
                 }
                 if (line_no - 1..i).any(|l| multiline_lines.contains(&l)) {
-                    // The root's stays fatal and unmarked: the guard reads no identifiers inside
-                    // string text, so the trusted stock-lake fallback would run a root file whose
-                    // identifiers were not verifiably scanned. A dependency's is the parser's
-                    // can't-model limit and carries the marker.
+                    // The root's stays fatal and unmarked: the parser cannot read this field's
+                    // value, and a root field the model did not read can change which sources or
+                    // options it verified (`srcDir` decides the sources), so the trusted stock-lake
+                    // fallback must not build the root on a model that skipped it. A dependency's
+                    // is the parser's can't-model limit and carries the marker.
                     let class = if is_root_pkg { RefusalClass::Soundness } else { RefusalClass::CantModel };
                     return Err(class.mint(format!("Unsupported multi-line string in field `{}` in {} at line {}: fail-closed static Lake config gate", key, lean_path.display(), line_no)));
                 }
@@ -16352,8 +16353,8 @@ mod tests {
         Ok(())
     }
 
-    /// The root's multi-line string in a field stays fatal and unmarked: the guard reads no
-    /// identifiers inside string text, so the trusted stock-lake fallback must not run the file.
+    /// The root's multi-line string in a field stays fatal and unmarked: the parser cannot read
+    /// the field's value, and a root field the model skipped can change which sources it verified.
     #[test]
     fn root_multiline_string_in_field_stays_unmarked() -> Result<()> {
         let body = "import Lake\nopen Lake DSL\npackage demo where\n  srcDir := \"s\\\n    rc\"\n";
