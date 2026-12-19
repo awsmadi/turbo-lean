@@ -14624,7 +14624,7 @@ pub(crate) fn workspace_lake_inputs_digest(cfg: &ProjectConfig) -> Result<String
     let mut out = String::new();
     if std::iter::once(&cfg.root_pkg)
         .chain(&cfg.dep_pkgs)
-        .any(|p| !p.custom_targets.is_empty() || !p.extern_libs.is_empty())
+        .any(pkg_declares_native_recipes)
     {
         out.push_str(&format!("native:{}\n", cfg.canonical_config_digest));
     }
@@ -14648,6 +14648,67 @@ pub(crate) fn workspace_lake_inputs_digest(cfg: &ProjectConfig) -> Result<String
         }
     }
     Ok(out)
+}
+
+/// A custom `target` or an `extern_lib`: what writes the `native:` line of
+/// [`workspace_lake_inputs_digest`].
+fn pkg_declares_native_recipes(p: &PackageConfig) -> bool {
+    !p.custom_targets.is_empty() || !p.extern_libs.is_empty()
+}
+
+/// Which kind of line makes [`workspace_lake_inputs_digest`] non-empty, so a message about such
+/// a workspace can say what it declares. The first kind present wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LakeInputsReason {
+    /// A package declares `input_file` / `input_dir`.
+    FileInputs,
+    /// A package declares a custom `target` or an `extern_lib`.
+    NativeRecipes,
+    /// A dependency's Lake recipes were deferred.
+    DeferredRecipes,
+}
+
+impl LakeInputsReason {
+    /// What the workspace declares, as the relative clause after its path.
+    pub(crate) fn claim(self) -> &'static str {
+        match self {
+            Self::FileInputs => "which declares Lake file inputs",
+            Self::NativeRecipes => {
+                "whose workspace declares a native Lake recipe (a custom `target` or an `extern_lib`)"
+            }
+            Self::DeferredRecipes => "whose workspace defers a dependency's Lake recipes",
+        }
+    }
+
+    /// Why an explicit search path cannot stand in for the resolved Lake environment.
+    pub(crate) fn why_not_a_search_path(self) -> &'static str {
+        match self {
+            Self::FileInputs => {
+                "declared inputs are wired by the resolved Lake environment, not by a search path, and nothing ties the oleans an explicit path names to the inputs' current contents"
+            }
+            Self::NativeRecipes => {
+                "the resolved workspace binds its native recipes into the module keys, and nothing ties the oleans an explicit path names to them"
+            }
+            Self::DeferredRecipes => {
+                "the resolved workspace binds the deferral into the module keys, and nothing ties the oleans an explicit path names to it"
+            }
+        }
+    }
+}
+
+/// The reason [`workspace_lake_inputs_digest`] is non-empty, read off the predicates its lines
+/// are written from: `Some` exactly when the digest (where it is `Ok`) is non-empty.
+pub(crate) fn workspace_lake_inputs_reason(cfg: &ProjectConfig) -> Option<LakeInputsReason> {
+    let pkgs = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
+    if pkgs().any(|p| !p.inputs.is_empty()) {
+        Some(LakeInputsReason::FileInputs)
+    } else if pkgs().any(pkg_declares_native_recipes) {
+        Some(LakeInputsReason::NativeRecipes)
+    } else if cfg.dep_pkgs.iter().any(|p| p.recipes_deferred.is_some()) {
+        Some(LakeInputsReason::DeferredRecipes)
+    } else {
+        None
+    }
 }
 
 pub(super) fn validate_materialized_artifacts(cfg: &ProjectConfig) -> Result<()> {
@@ -14908,6 +14969,65 @@ mod tests {
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
+        }
+    }
+
+    /// `workspace_lake_inputs_reason` reads the digest's own line predicates: `Some` exactly
+    /// when `workspace_lake_inputs_digest` is non-empty, naming the first kind of line present,
+    /// so a native-only or deferred-only workspace is never told it declares file inputs.
+    #[test]
+    fn lake_inputs_reason_agrees_with_the_inputs_digest() {
+        let root = PathBuf::from("/nonexistent-turbo-lake-inputs-reason");
+        let cfg = |root_inputs: bool, dep: Option<PackageConfig>| {
+            let mut root_pkg = mk_test_pkg(root.clone());
+            if root_inputs {
+                root_pkg.inputs.push(InputTargetConfig {
+                    materialized_output: false,
+                    name: "seed".to_string(),
+                    path: PathBuf::from("seed.txt"),
+                    is_dir: false,
+                    extension: None,
+                    extensions: None,
+                    text: true,
+                    blake3: "seed-hash".to_string(),
+                    lake_hash: "seed-lake-hash".to_string(),
+                    unsupported: None,
+                });
+            }
+            ProjectConfig {
+                toolchain: String::new(),
+                lean_bin: PathBuf::new(),
+                lean_githash: String::new(),
+                toolchain_lib_lean: PathBuf::new(),
+                toolchain_lib: PathBuf::new(),
+                root_pkg,
+                manifest_packages: Vec::new(),
+                dep_pkgs: dep.into_iter().collect(),
+                canonical_config_digest: "canonical".to_string(),
+                is_untrusted: false,
+            }
+        };
+        let dep = |target: bool, deferred: bool| {
+            let mut p = mk_test_pkg(root.join(".lake/packages/dep"));
+            p.name = "dep".to_string();
+            if target {
+                p.custom_targets.push("widgetJsAll".to_string());
+            }
+            if deferred {
+                p.recipes_deferred = Some("left out".to_string());
+            }
+            p
+        };
+        for (label, c, want) in [
+            ("nothing declared", cfg(false, None), None),
+            ("dependency target", cfg(false, Some(dep(true, false))), Some(LakeInputsReason::NativeRecipes)),
+            ("deferred dependency", cfg(false, Some(dep(false, true))), Some(LakeInputsReason::DeferredRecipes)),
+            ("target and deferral", cfg(false, Some(dep(true, true))), Some(LakeInputsReason::NativeRecipes)),
+            ("root file input", cfg(true, Some(dep(true, false))), Some(LakeInputsReason::FileInputs)),
+        ] {
+            let digest = workspace_lake_inputs_digest(&c).expect(label);
+            assert_eq!(workspace_lake_inputs_reason(&c), want, "{label}: {digest:?}");
+            assert_eq!(digest.is_empty(), want.is_none(), "{label}: {digest:?}");
         }
     }
 

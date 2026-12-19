@@ -716,6 +716,78 @@ fn eval_gate_error_names_the_lean_path_escape() {
         "--lean-path must still escape a workspace the scan merely suspects \
          ({status}):\n{log}"
     );
+    // 2g. A workspace that declares NO file inputs but whose dependency declares a custom
+    //     `target` sets the inputs tag too (a native recipe binds into the module keys), so
+    //     it gates without the hint and the flag is refused, and both refusals say what the
+    //     workspace really declares, never "declares Lake file inputs".
+    let natproj = f.root.join("natproj");
+    let natdep = natproj.join(".lake/packages/natdep");
+    fs::create_dir_all(&natdep).unwrap();
+    fs::create_dir_all(natproj.join(".lake/build/lib")).unwrap();
+    fs::copy(f.root.join("lean-toolchain"), natproj.join("lean-toolchain")).unwrap();
+    fs::write(
+        natproj.join("lakefile.toml"),
+        "name = \"natproj\"\n[[lean_lib]]\nname = \"Natproj\"\n",
+    )
+    .unwrap();
+    fs::write(
+        natdep.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL System\npackage natdep\ntarget widgetJsAll pkg : Unit :=\n  \
+         pure ()\n@[default_target]\nlean_lib NatDep\n",
+    )
+    .unwrap();
+    fs::write(natproj.join("Core5.lean"), "#eval 1 + 1\n").unwrap();
+    poison_lib_with_non_utf8_symlink(&natproj, &natproj.join(".lake/build/lib/lean"));
+    let native_claim = "whose workspace declares a native Lake recipe";
+    let mut cmd = f.command();
+    cmd.args([
+        "eval",
+        "natproj/Core5.lean",
+        "--project-dir",
+        "natproj",
+        "--no-daemon",
+        "--timeout-ms",
+        "60000",
+    ]);
+    cmd.env_remove("LEAN_PATH");
+    let out = f.run(cmd);
+    let (status, log) = (out.status, String::from_utf8_lossy(&out.stdout).into_owned());
+    evidence(format!("native-recipe gate eval: {status}"));
+    assert!(
+        !status.success()
+            && log.contains("fail-closed eval gate")
+            && log.contains(native_claim)
+            && !log.contains("which declares Lake file inputs")
+            && !log.contains("pass --lean-path"),
+        "a native-recipe workspace must gate without the hint and name its native recipe \
+         ({status}):\n{log}"
+    );
+    let natproj_lp = f.root.join("natproj-lp");
+    fs::create_dir_all(&natproj_lp).unwrap();
+    let mut cmd = f.command();
+    cmd.args([
+        "eval",
+        "natproj/Core5.lean",
+        "--project-dir",
+        "natproj",
+        "--no-daemon",
+        "--timeout-ms",
+        "60000",
+    ]);
+    cmd.env_remove("LEAN_PATH");
+    cmd.arg("--lean-path");
+    cmd.arg(&natproj_lp);
+    let out = f.run(cmd);
+    let (status, log) = (out.status, String::from_utf8_lossy(&out.stdout).into_owned());
+    evidence(format!("native-recipe --lean-path eval: {status}"));
+    assert!(
+        !status.success()
+            && log.contains("--lean-path cannot evaluate")
+            && log.contains(native_claim)
+            && !log.contains("which declares Lake file inputs"),
+        "--lean-path on a native-recipe workspace must be refused with its own reason \
+         ({status}):\n{log}"
+    );
     // The control pair: the same file under a caller LEAN_PATH holding only an EMPTY
     // dir still takes the fallback — the gate keys on the SHADOW, not on LEAN_PATH
     // being set or on the import being explicit.

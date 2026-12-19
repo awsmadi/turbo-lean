@@ -2683,6 +2683,18 @@ fn run(cli: Cli) -> Result<()> {
                 None
             };
             let declares_inputs = declared_inputs_tag.is_some();
+            // What the tag stands for, so both refusals below say what the workspace really
+            // declares. The reason reads the same resolve the tag pass ran; the neutral
+            // wording covers a resolve that no longer answers.
+            let declared_reason = if declares_inputs {
+                module_builder::resolve_project_config(&proj_dir)
+                    .ok()
+                    .and_then(|cfg| module_builder::workspace_lake_inputs_reason(&cfg))
+            } else {
+                None
+            };
+            let declared_claim = declared_reason
+                .map_or("whose Lake workspace declares inputs or recipes", |r| r.claim());
             let toolchain = lake_build::detect_toolchain(&proj_dir);
             if !server::is_toolchain_installed(&toolchain) {
                 eprintln!("error: toolchain '{}' is not installed", toolchain);
@@ -2693,10 +2705,12 @@ fn run(cli: Cli) -> Result<()> {
             let caller_cwd = std::env::current_dir()?;
             let caller_cwd_utf8 = module_builder::path_to_utf8_lean_path_entry(&caller_cwd)?;
             let (mut env_vars, lean_bin, req_lp) = if let Some(raw_lp) = lean_path {
-                // A project that DECLARES Lake file inputs is refused HERE, before the
-                // gate below can even be reached: declared inputs are wired by the
-                // resolved Lake environment (input_file/input_dir contents feed module
-                // builds), so no caller-supplied search path can stand in for it. Without
+                // A project whose inputs tag is set (declared Lake file inputs, a native
+                // recipe or a deferred dependency recipe; the message names which) is
+                // refused HERE, before the gate below can even be reached: the resolved
+                // Lake environment binds those into the module keys (input_file/input_dir
+                // contents feed module builds), so no caller-supplied search path can
+                // stand in for it. Without
                 // this check, --lean-path would be exactly the bypass the gate's own
                 // rationale says it prevents — and the gate's error text would be
                 // teaching it (it offers the flag only for non-declaring projects).
@@ -2709,8 +2723,13 @@ fn run(cli: Cli) -> Result<()> {
                 // hint (keyed on this same tag), and evaluates here.
                 if declares_inputs {
                     anyhow::bail!(
-                        "--lean-path cannot evaluate `{}`, which declares Lake file inputs: declared inputs are wired by the resolved Lake environment, not by a search path, and nothing ties the oleans an explicit path names to the inputs' current contents",
-                        proj_dir.display()
+                        "--lean-path cannot evaluate `{}`, {}: {}",
+                        proj_dir.display(),
+                        declared_claim,
+                        declared_reason.map_or(
+                            "the resolved Lake environment binds them into the module keys, not a search path, and nothing ties the oleans an explicit path names to them",
+                            |r| r.why_not_a_search_path()
+                        )
                     );
                 }
                 let lp = module_builder::anchor_lean_path_str(&raw_lp, Some(&caller_cwd))?;
@@ -2833,9 +2852,9 @@ fn run(cli: Cli) -> Result<()> {
                                 "Failed to resolve Lake environment for `{}`{}: fail-closed eval gate{}",
                                 proj_dir.display(),
                                 if declares_inputs {
-                                    " which declares Lake file inputs"
+                                    format!(" {declared_claim}")
                                 } else {
-                                    ""
+                                    String::new()
                                 },
                                 if declares_inputs {
                                     ""
