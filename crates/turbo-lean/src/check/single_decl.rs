@@ -4053,6 +4053,12 @@ pub(super) fn check_single_decl(
         &file_lean_args,
         kernel_prov.shard_cache_digest().as_deref(),
     );
+    // The decl's ONE degrade binding, failing closed: the split flag or the marker on this
+    // key. Every arm below that gates a publish or reports one reads it (the allow-sorry
+    // arm, the remote entrance with its publish and summary, the CAS path's publishes and
+    // summary), so the store's refusal of a marked key and each report name the same
+    // condition, and the debug belt beside it runs once per decl.
+    let degraded = super::split_keys_degraded(split.deps_degraded(), [shard_key.as_str()]);
     let make_cache_hit_json = |coalesced: bool, elapsed_ms: u128| {
         let cached_consts =
             crate::shm_cache::lookup_distilled_constants(target_decl, &shard.signature_text);
@@ -4597,15 +4603,14 @@ pub(super) fn check_single_decl(
         // certifiable file is the kind this arm stores (a sorry-bearing decl, or one in a
         // file that is not clean for certification, never is, on any env), but only on a
         // strict verdict; a certifiable verify whose strict check never finished is
-        // uncertified; and the ONE degrade binding skips a storable one (a marked key would
-        // be refused at the entrance).
+        // uncertified; and the decl's ONE degrade binding skips a storable one (a marked
+        // key would be refused at the entrance).
         let certifiable = !used_sorry
             && !shard_has_sorry
             && sorry_decls.is_empty()
             && split.hygiene.is_clean_for_certification();
         let storable = certifiable && certified;
         let uncertified = certifiable && !certified && verdict_unfinished;
-        let degraded = super::split_keys_degraded(split.deps_degraded(), [shard_key.as_str()]);
         if uncertified {
             eprintln!(
                 "[turbo-lean] warning: the strict check of `{}` did not finish (crashed, timed out or failed its import); it verified only modulo sorry, is not stored, and verifies again on the next run",
@@ -4755,17 +4760,15 @@ pub(super) fn check_single_decl(
         // Marked keys never go on the wire: a degraded split's key carries the marker, which
         // the server's store refuses as the local one does, so a remote verify could seed no
         // shared cache. One stderr line names the decline, and the local path below verifies
-        // fail-closed and reports the skip. The remote arm's ONE degrade binding: this
-        // gate, its publish gate and its summary read it.
-        let remote_degraded =
-            super::split_keys_degraded(split.deps_degraded(), [shard_key.as_str()]);
+        // fail-closed and reports the skip. This gate, the arm's publish gate and its
+        // summary all read the decl's ONE degrade binding.
         // The shared entrance: the degrade declines, with its stderr line. (A kernel a remote
         // verify cannot stand for was declined before this arm ran, so `remote_http` is
         // already `None` under one.)
         // A warm local hit answers before any remote work: the probe needs no search path,
         // so the resolve below, and the store read inside it, runs only when a request
         // will be sent.
-        let remote_url = super::remote_entrance(remote_http, remote_degraded)
+        let remote_url = super::remote_entrance(remote_http, degraded)
             .announce(file, super::split_degrade_reason(split));
         if remote_url.is_some() {
             let remote_local_hit = db_warm_on_open
@@ -5019,7 +5022,7 @@ pub(super) fn check_single_decl(
                 .unwrap_or(0);
             // The belt behind the entrance: this arm never publishes a marked key even if
             // the entrance moves, and the summary reads the same binding.
-            let publish_ok = !remote_degraded;
+            let publish_ok = !degraded;
             if publish_ok {
                 let receipt = make_attested_shard_receipt_bytes(
                     target_decl,
@@ -5055,7 +5058,7 @@ pub(super) fn check_single_decl(
                 &shard.prefix_env_hash,
                 split.shards.len(),
                 dur_ms,
-                super::receipts_outcome(true, true, remote_degraded),
+                super::receipts_outcome(true, true, degraded),
                 super::split_degrade_reason(split),
                 file,
             )?;
@@ -5068,11 +5071,8 @@ pub(super) fn check_single_decl(
         split.hygiene.is_clean_for_certification(),
         "Internal invariant violation: dirty file reached TheoremProofCAS path for `{target_decl}`"
     );
-    // The CAS path's ONE degrade binding: every publish below (the receipt, the fission
-    // subshard publish, the fission seeds) and the summary read it, and it fails closed on
-    // the key's marker as well as the split flag, so the store's refusal of a marked key
-    // and this report always name the same condition.
-    let degraded = super::split_keys_degraded(split.deps_degraded(), [shard_key.as_str()]);
+    // Every publish below (the receipt, the fission subshard publish, the fission seeds)
+    // and the summary read the decl's ONE degrade binding, bound beside the key.
 
     let local_client_hit = !shard_has_sorry
         && db_warm_on_open
@@ -6100,8 +6100,8 @@ pub(super) fn check_single_decl(
             insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
             kernel_prov.insert_json_fields(&mut out_json);
             // The publishes below ride this key's lease. A degrade-marked key's acquire
-            // answers VerifyOnly, so no lease exists for one, and `degraded` (the CAS
-            // path's fail-closed binding above: the split flag or that same marker) skips
+            // answers VerifyOnly, so no lease exists for one, and `degraded` (the decl's
+            // fail-closed binding above: the split flag or that same marker) skips
             // the publish. `wrote` records whether a lease-backed write landed, as the
             // store answers it on both branches, and the summary after it reads that, so it
             // reports what happened.
