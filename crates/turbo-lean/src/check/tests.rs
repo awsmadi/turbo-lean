@@ -159,8 +159,10 @@ fn remote_decl_result_reports_the_typed_outcome() -> Result<()> {
     let reply = serde_json::json!({});
     let emit = |persistence, reason| {
         super::remote::emit_remote_decl_result(
-            true,
-            false,
+            super::remote::RemoteDeclStdout {
+                json_output: true,
+                emit_stdout: false,
+            },
             &prov,
             &reply,
             "remote_theorem_verified",

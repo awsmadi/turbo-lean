@@ -18,10 +18,18 @@ use super::identity::{
 use super::single_decl::target_hygiene_violations;
 use super::{cache_shm_stat_split, default_parallel_jobs, make_attested_shard_receipt_bytes};
 
+/// Whether a remote decl summary prints, and in which form. The fields are named so a
+/// caller cannot swap the two flags by position, as it could two adjacent `bool`
+/// parameters.
+#[derive(Clone, Copy)]
+pub(super) struct RemoteDeclStdout {
+    pub(super) json_output: bool,
+    pub(super) emit_stdout: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_remote_decl_result(
-    json_output: bool,
-    emit_stdout: bool,
+    stdout: RemoteDeclStdout,
     kernel_prov: &crate::kernel::KernelProvenance,
     resp_json: &serde_json::Value,
     remote_status: &str,
@@ -37,6 +45,10 @@ pub(super) fn emit_remote_decl_result(
     degrade_reason: Option<&str>,
     subject: &Path,
 ) -> Result<(u64, serde_json::Value)> {
+    let RemoteDeclStdout {
+        json_output,
+        emit_stdout,
+    } = stdout;
     let server_arch = resp_json
         .get("server_arch")
         .and_then(|v| v.as_str())
@@ -703,8 +715,10 @@ fn try_stateless_remote_single_decl_check(
     crate::lake_build::recheck_dependents_if_nonlocal(&store, &canon_dir, &canon_file)?;
 
     emit_remote_decl_result(
-        json_output,
-        true,
+        RemoteDeclStdout {
+            json_output,
+            emit_stdout: true,
+        },
         &kernel_prov,
         &resp_json,
         &remote_status,

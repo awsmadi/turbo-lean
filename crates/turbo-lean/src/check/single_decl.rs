@@ -18,7 +18,7 @@ use super::diagnostics::{
 };
 use super::identity::{confirm_decl_identity_with_budget, prewarm_local_check_zygote};
 use super::make_attested_shard_receipt_bytes;
-use super::remote::{emit_remote_decl_result, remote_decl_receipts_outcome};
+use super::remote::{emit_remote_decl_result, remote_decl_receipts_outcome, RemoteDeclStdout};
 
 #[cfg(test)]
 mod regression_tests {
@@ -5055,8 +5055,10 @@ pub(super) fn check_single_decl(
             );
 
             let (_, out_json) = emit_remote_decl_result(
-                json_output,
-                emit_stdout,
+                RemoteDeclStdout {
+                    json_output,
+                    emit_stdout,
+                },
                 kernel_prov,
                 &resp_json,
                 &remote_status,
