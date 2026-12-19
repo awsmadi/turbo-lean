@@ -1079,20 +1079,12 @@ pub(crate) fn run_check_command_inner(
                             &ctx_label,
                         )? {
                             crate::kernel::ConLecheExecutionOutcome::Accepted(_) => {
-                                if !deferred_shards.is_empty() {
-                                    let batch_items: Vec<(String, String, Vec<u8>, i64)> =
-                                        std::mem::take(&mut deferred_shards)
-                                            .into_iter()
-                                            .map(|d| {
-                                                (d.engine_key, d.decl_name, d.receipt, d.dur_ms)
-                                            })
-                                            .collect();
-                                    store.batch_publish_theorem_shards(
-                                        &toolchain,
-                                        "trusted",
-                                        &batch_items,
-                                    )?;
-                                }
+                                publish_deferred(
+                                    store,
+                                    &toolchain,
+                                    &mut deferred_shards,
+                                    DeferredKey::Engine,
+                                )?;
                             }
                             crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
                                 downgraded,
@@ -1104,20 +1096,12 @@ pub(crate) fn run_check_command_inner(
                                 // key (kills M7).
                                 kernel_prov = downgraded;
                                 kernel_prov.insert_json_fields(&mut out_json);
-                                if !deferred_shards.is_empty() {
-                                    let batch_items: Vec<(String, String, Vec<u8>, i64)> =
-                                        std::mem::take(&mut deferred_shards)
-                                            .into_iter()
-                                            .map(|d| {
-                                                (d.standard_key, d.decl_name, d.receipt, d.dur_ms)
-                                            })
-                                            .collect();
-                                    store.batch_publish_theorem_shards(
-                                        &toolchain,
-                                        "trusted",
-                                        &batch_items,
-                                    )?;
-                                }
+                                publish_deferred(
+                                    store,
+                                    &toolchain,
+                                    &mut deferred_shards,
+                                    DeferredKey::Standard,
+                                )?;
                             }
                         }
                     }
@@ -1148,7 +1132,25 @@ pub(crate) fn run_check_command_inner(
                         // is `None` for it, which kernel.rs's own tests pin), and the
                         // deferral above is taken only when a digest exists, so a Standard
                         // run deferred nothing.
+                        debug_assert!(
+                            deferred_shards.is_empty(),
+                            "a Standard run deferred shards it has no arm to publish"
+                        );
                     }
+                }
+                // The belt behind the deferral's promise: every arm above publishes the whole
+                // deferral after its verifier's `Ok`, and any other verdict has already
+                // failed the check. A deferral still here was never published, so the
+                // verifier's persisted claim is withdrawn: verified, no row a repeat run
+                // reads, nothing to blame.
+                if !deferred_shards.is_empty() {
+                    note_receipts_persisted(
+                        &mut out_json,
+                        false,
+                        ReceiptsPersistence::Partial,
+                        None,
+                        &file,
+                    );
                 }
                 let total_ms = t0.elapsed().as_millis() as i64;
                 if let Some(obj) = out_json.as_object_mut() {
@@ -1360,11 +1362,46 @@ fn verify_emitted_alien_olean(
     Ok(AlienEmitOutcome::Accepted)
 }
 
+/// Which of its two keys a deferred shard publishes under once the emitted module's
+/// verifier answered: the key of the engine that verified it (`engine_key`, computed with
+/// that engine's digest), or the `Standard` key (`standard_key`, no digest) when the
+/// engine declined and the standard kernel's verdict stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredKey {
+    Engine,
+    Standard,
+}
+
+/// The one publish of an `--emit-olean` run's deferred shards, which every engine arm calls
+/// after its verifier's `Ok`: it takes the whole deferral and publishes it under `key`, so
+/// no arm can publish part of it, and nothing is left for the caller's belt to find.
+fn publish_deferred(
+    store: &mut TurboStore,
+    toolchain: &str,
+    deferred_shards: &mut Vec<single_file::DeferredShardPublish>,
+    key: DeferredKey,
+) -> Result<()> {
+    if deferred_shards.is_empty() {
+        return Ok(());
+    }
+    let batch_items: Vec<(String, String, Vec<u8>, i64)> = std::mem::take(deferred_shards)
+        .into_iter()
+        .map(|d| {
+            let shard_key = match key {
+                DeferredKey::Engine => d.engine_key,
+                DeferredKey::Standard => d.standard_key,
+            };
+            (shard_key, d.decl_name, d.receipt, d.dur_ms)
+        })
+        .collect();
+    store.batch_publish_theorem_shards(toolchain, "trusted", &batch_items)
+}
+
 /// The alien arm's publish of the deferred shards: under an alien engine their keys were
 /// computed with the alien engine digest (`engine_key` holds whichever engine digest keyed
-/// the run), so they publish as-is, and only on an `Accepted` verdict. A verdict that is
-/// an `Err` returns before any publish, so a module the alien verifier did not accept
-/// leaves no row under the alien engine key, and the error fails the check.
+/// the run), so they publish under the engine key, and only on an `Accepted` verdict. A
+/// verdict that is an `Err` returns before any publish, so a module the alien verifier did
+/// not accept leaves no row under the alien engine key, and the error fails the check.
 fn publish_deferred_after_alien_verdict(
     store: &mut TurboStore,
     toolchain: &str,
@@ -1373,17 +1410,9 @@ fn publish_deferred_after_alien_verdict(
 ) -> Result<()> {
     match verdict? {
         AlienEmitOutcome::Accepted => {
-            if !deferred_shards.is_empty() {
-                let batch_items: Vec<(String, String, Vec<u8>, i64)> =
-                    std::mem::take(deferred_shards)
-                        .into_iter()
-                        .map(|d| (d.engine_key, d.decl_name, d.receipt, d.dur_ms))
-                        .collect();
-                store.batch_publish_theorem_shards(toolchain, "trusted", &batch_items)?;
-            }
+            publish_deferred(store, toolchain, deferred_shards, DeferredKey::Engine)
         }
     }
-    Ok(())
 }
 
 /// What a run did about persisting receipts, beside the bool the JSON has always carried
@@ -1404,9 +1433,10 @@ fn publish_deferred_after_alien_verdict(
 ///   item; the arm reads its rows back to know); a directory's remote cross-file verify,
 ///   whose rows are all client-attested while the directory's lookup reads plain keys
 ///   (`remote_unmirrored` names the count); a sharded modulo-sorry run with a verify the
-///   strict check never finished (`uncertified_verified`); and one release-only fallback
-///   for a sub-run that broke its contract (a directory sub-run summary the fold could not
-///   read). Always reads false.
+///   strict check never finished (`uncertified_verified`); an `--emit-olean` deferral still
+///   unpublished after the engine match (a belt no arm reaches today); and one
+///   release-only fallback for a sub-run that broke its contract (a directory sub-run
+///   summary the fold could not read). Always reads false.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ReceiptsPersistence {
     Stored,

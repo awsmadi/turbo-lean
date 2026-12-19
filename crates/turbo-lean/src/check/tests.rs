@@ -5837,6 +5837,28 @@ fn alien_emit_publishes_deferred_shards_only_on_an_accepted_verdict() -> Result<
     );
     assert!(!store.has_theorem_shard("standard-key-accepted"));
     assert!(accepted.is_empty(), "the publish takes the deferral");
+
+    // The shared publish every engine arm calls: the ConLeche arm's fallback publishes the
+    // whole deferral under the Standard keys and none under the declined engine keys, and
+    // its accepted arm the reverse; either way the deferral is taken whole, and an empty
+    // one publishes nothing.
+    let mut fallback = vec![
+        deferral("engine-key-fallback-1", "standard-key-fallback-1")?,
+        deferral("engine-key-fallback-2", "standard-key-fallback-2")?,
+    ];
+    publish_deferred(&mut store, toolchain, &mut fallback, DeferredKey::Standard)?;
+    assert!(fallback.is_empty(), "the publish takes the whole deferral");
+    for i in 1..=2 {
+        assert!(store.has_theorem_shard(&format!("standard-key-fallback-{i}")));
+        assert!(!store.has_theorem_shard(&format!("engine-key-fallback-{i}")));
+    }
+    let mut con_leche = vec![deferral("engine-key-con-leche", "standard-key-con-leche")?];
+    publish_deferred(&mut store, toolchain, &mut con_leche, DeferredKey::Engine)?;
+    assert!(con_leche.is_empty());
+    assert!(store.has_theorem_shard("engine-key-con-leche"));
+    assert!(!store.has_theorem_shard("standard-key-con-leche"));
+    let mut none: Vec<single_file::DeferredShardPublish> = Vec::new();
+    publish_deferred(&mut store, toolchain, &mut none, DeferredKey::Engine)?;
     drop(store);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
