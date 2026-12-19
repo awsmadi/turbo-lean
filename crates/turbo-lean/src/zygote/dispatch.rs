@@ -3989,11 +3989,7 @@ fn cow_pool_effective_lean_path(
                 // the helper adds the entry-rule check on the RESOLVED text, which a
                 // symlink target can fail even when the spelled path passed above.
                 let norm = crate::module_builder::canonicalized_checked_lean_path_entry(canon)?;
-                if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref())
-                    && !parts.iter().any(|x| x == &norm)
-                {
-                    parts.push(norm);
-                }
+                push_pool_entry(&mut parts, norm, tc_lib.as_deref());
             } else {
                 let anchored = crate::module_builder::anchor_lean_path_entry(p)?;
                 // The anchor holds the spelled entry to the entry rule (a spelled `:` is
@@ -4001,11 +3997,7 @@ fn cow_pool_effective_lean_path(
                 // resolve-then-recheck through the shared helper covers the symlink
                 // target's text, which is what joins the final LEAN_PATH.
                 let norm = crate::module_builder::canonicalized_checked_lean_path_entry(anchored)?;
-                if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref())
-                    && !parts.iter().any(|x| x == &norm)
-                {
-                    parts.push(norm);
-                }
+                push_pool_entry(&mut parts, norm, tc_lib.as_deref());
             }
         }
         Ok(())
@@ -4017,40 +4009,20 @@ fn cow_pool_effective_lean_path(
         if !resolved.is_empty() {
             add_raw(&resolved, false)?;
         }
-        // The worktree's own lib dirs join as PATHS, never stringified and re-split through
-        // `add_raw`: a `:` in a dir's resolved text would split into a bogus absolute entry
-        // and a relative one resolved against the cwd. Each takes the resolve-then-check
-        // helper instead, and the two kinds of dir fail differently. The worktree's own lib
-        // dir is the one its build writes, so a dir there the rule refuses fails the attach
-        // by name (the remote resolve declares the same dir, so `add_raw` above meets it
-        // first and this arm is the backstop). A dir found only by scanning
-        // `.lake/packages` takes the stray policy the remote resolve above applies to the
-        // same scan (`warn_scan_skip_once`, whose latch it shares): a leftover folder is not
-        // necessarily a dependency, so one folder named with a `:` is skipped with a warning
-        // instead of failing every attach. A package lib the remote resolve serves still
-        // meets the same helper through `add_raw` above, so a clean spelling that resolves
-        // to such a dir still fails there. Both callers hand in a canonical worktree, so the
-        // resolve reads no cwd.
-        let mut join = |norm: String| {
-            if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref())
-                && !parts.iter().any(|x| x == &norm)
-            {
-                parts.push(norm);
-            }
-        };
-        let own_lib = worktree.join(".lake/build/lib/lean");
-        if own_lib.is_dir() {
-            join(crate::module_builder::canonicalized_checked_lean_path_entry(own_lib)?);
-        }
-        if let Ok(entries) = fs::read_dir(worktree.join(".lake/packages")) {
-            let mut pkg_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            pkg_dirs.sort();
-            let pkg_libs = pkg_dirs.into_iter().map(|pkg| pkg.join(".lake/build/lib/lean"));
-            for lib in pkg_libs.filter(|d| d.is_dir()) {
-                match crate::module_builder::canonicalized_checked_lean_path_entry(lib.clone()) {
-                    Ok(norm) => join(norm),
-                    Err(e) => crate::lake_build::warn_scan_skip_once(&lib, &e),
-                }
+        // The pool's own `.lake/packages` scan joins dirs as PATHS, never stringified and
+        // re-split through `add_raw`: a `:` in a dir's text would split into a bogus absolute
+        // entry and a relative one resolved against the cwd. A dir found only by scanning is
+        // a stray when its check fails, skipped with the remote resolve's warning
+        // (`warn_scan_skip_once`, whose latch it shares): a leftover folder is not
+        // necessarily a dependency, so one bad folder must not fail every attach. The
+        // worktree's own lib dir needs no arm here: the remote resolve declares it
+        // (`collect_project_lean_lib_dirs`) and serves it whenever it exists, so `add_raw`
+        // above has already joined it or refused it by name. Both callers hand in a
+        // canonical worktree, so the resolve reads no cwd.
+        for (lib, checked) in scan_package_lib_entries(worktree) {
+            match checked {
+                Ok(norm) => push_pool_entry(&mut parts, norm, tc_lib.as_deref()),
+                Err(e) => crate::lake_build::warn_scan_skip_once(&lib, &e),
             }
         }
     }
@@ -4066,6 +4038,35 @@ fn cow_pool_effective_lean_path(
         }
     }
     Ok(parts.join(":"))
+}
+
+/// The one push the pool's search-path arms share: a resolved entry joins unless it is the
+/// toolchain's own dir (which joins last, once) or is already present.
+fn push_pool_entry(parts: &mut Vec<String>, norm: String, tc_lib: Option<&Path>) {
+    if !is_toolchain_dir_match(Path::new(&norm), tc_lib) && !parts.iter().any(|x| x == &norm) {
+        parts.push(norm);
+    }
+}
+
+/// The pool's scan of a worktree's `.lake/packages`: each package's existing
+/// `.lake/build/lib/lean`, in name order, with the entry it would join or the reason it
+/// cannot. The caller decides the disposition, so a test can read the scan's answer without
+/// the warning latch in the way.
+fn scan_package_lib_entries(worktree: &Path) -> Vec<(PathBuf, Result<String>)> {
+    let Ok(entries) = fs::read_dir(worktree.join(".lake/packages")) else {
+        return Vec::new();
+    };
+    let mut pkg_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    pkg_dirs.sort();
+    pkg_dirs
+        .into_iter()
+        .map(|pkg| pkg.join(".lake/build/lib/lean"))
+        .filter(|lib| lib.is_dir())
+        .map(|lib| {
+            let checked = crate::module_builder::canonicalized_checked_lean_path_entry(lib.clone());
+            (lib, checked)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -4160,9 +4161,11 @@ mod cow_pool_lean_path_tests {
         assert_eq!(after, before, "the stray must change nothing in the joined LEAN_PATH");
     }
 
-    /// The stray skip is the scan's alone: the worktree's own lib dir, here a clean spelling
-    /// whose `.lake/build` resolves to a `:`-carrying dir, still fails the attach with the
-    /// resolved dir named. It is never joined, and never skipped as a stray.
+    /// The worktree's own lib dir is never skipped as a stray. The remote resolve declares
+    /// it and, its spelled text being clean, serves it; `add_raw`'s resolve-then-check then
+    /// refuses it, since its `.lake/build` resolves to a `:`-carrying dir, and the attach
+    /// fails with the resolved dir named. The pool has no separate arm for this dir, so this
+    /// cell pins that `add_raw` path.
     #[cfg(unix)]
     #[test]
     fn own_lib_dir_resolving_to_a_separator_still_fails_the_attach() {
