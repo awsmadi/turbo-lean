@@ -944,7 +944,13 @@ pub struct DepConeInstallReport {
     /// build replays them.
     #[serde(default)]
     pub modules_without_authority: usize,
+    /// Installed modules that carried a `@[csimp]` observation the install could parse,
+    /// whether or not a row was written for it.
     pub csimp_observations: usize,
+    /// Observation rows this install wrote, one per trust domain: an observation already
+    /// stored, or a publish refused over a trusted row, adds none.
+    #[serde(default)]
+    pub csimp_observation_rows: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped_modules: Vec<String>,
 }
@@ -1189,7 +1195,7 @@ pub(crate) fn install_dep_cones(
             // Count rows actually written, as the replay rows above: an observation already
             // stored, or a publish refused over a trusted row, adds none.
             for domain in csimp_domains {
-                report.csimp_observations += usize::from(store_csimp_observation_bytes(
+                report.csimp_observation_rows += usize::from(store_csimp_observation_bytes(
                     store,
                     &cfg.lean_githash,
                     &full,
@@ -1197,6 +1203,7 @@ pub(crate) fn install_dep_cones(
                     domain,
                 )?);
             }
+            report.csimp_observations += 1;
         }
     }
     Ok(report)
