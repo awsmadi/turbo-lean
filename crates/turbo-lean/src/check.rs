@@ -1055,6 +1055,12 @@ pub(crate) fn run_check_command_inner(
                         olean_path.display()
                     );
                 }
+                // The deferral's promise, tracked: the verifier reported its receipts as
+                // persisted on the promise that THIS caller publishes the deferred shards,
+                // so every engine arm below that takes the vec marks it consumed. The
+                // chain has no else arm, so an engine it does not know would otherwise
+                // drop the vec silently under a persisted claim.
+                let mut deferred_consumed = deferred_shards.is_empty();
                 if matches!(
                     kernel_prov.kernel_engine,
                     crate::kernel::ResolvedKernelEngine::ConLeche
@@ -1077,7 +1083,7 @@ pub(crate) fn run_check_command_inner(
                         crate::kernel::ConLecheExecutionOutcome::Accepted(_) => {
                             if !deferred_shards.is_empty() {
                                 let batch_items: Vec<(String, String, Vec<u8>, i64)> =
-                                    deferred_shards
+                                    std::mem::take(&mut deferred_shards)
                                         .into_iter()
                                         .map(|d| (d.con_leche_key, d.decl_name, d.receipt, d.dur_ms))
                                         .collect();
@@ -1087,6 +1093,7 @@ pub(crate) fn run_check_command_inner(
                                     &batch_items,
                                 )?;
                             }
+                            deferred_consumed = true;
                         }
                         crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
                             downgraded,
@@ -1099,7 +1106,7 @@ pub(crate) fn run_check_command_inner(
                             kernel_prov.insert_json_fields(&mut out_json);
                             if !deferred_shards.is_empty() {
                                 let batch_items: Vec<(String, String, Vec<u8>, i64)> =
-                                    deferred_shards
+                                    std::mem::take(&mut deferred_shards)
                                         .into_iter()
                                         .map(|d| (d.standard_key, d.decl_name, d.receipt, d.dur_ms))
                                         .collect();
@@ -1109,6 +1116,7 @@ pub(crate) fn run_check_command_inner(
                                     &batch_items,
                                 )?;
                             }
+                            deferred_consumed = true;
                         }
                     }
                 } else if matches!(
@@ -1121,22 +1129,41 @@ pub(crate) fn run_check_command_inner(
                         &mut kernel_prov, Some(&canon_dir), &search_paths, std::slice::from_ref(&mod_spec.module_name),
                         None, &format!("`--emit-olean` module `{}`", mod_spec.module_name),
                     )?;
-                    // The deferred hand-off's honesty: the verifier reported its
-                    // receipts as persisted on the promise that THIS caller publishes
-                    // the deferred shards (the deferral fires for every engine whose
-                    // shard_cache_digest is Some, the alien engines included), and the
-                    // alien arms never publish — their receipts would need keys under
-                    // the alien digest, a publish shape nothing defines yet. Overwrite
-                    // the claim with what happened; the shards verify again next run.
+                    // The deferral's promise, kept: under an alien engine the deferred
+                    // shards' keys were computed with the alien engine digest (the
+                    // deferral's `con_leche_key` field holds whichever engine digest
+                    // keyed the run), so they publish as-is once the alien verifier
+                    // accepted the emitted module. No downgrade shape exists on this path
+                    // (the verifier errors instead), so one publish is the whole arm.
+                    // `crate::kernel::verify_and_run_alien_olean` returns `Ok` only after
+                    // the alien verifier accepted the module, and any other outcome is an
+                    // `Err`. It takes the provenance mutably but writes only its `export`
+                    // field, which `KernelProvenance::insert_json_fields` does not read, so
+                    // the provenance fields the summary already carries stay true (the
+                    // ConLeche arm above re-inserts them because its downgrade replaces the
+                    // provenance whole).
                     if !deferred_shards.is_empty() {
-                        note_receipts_persisted(
-                            &mut out_json,
-                            false,
-                            ReceiptsPersistence::NotDue,
-                            None,
-                            &file,
-                        );
+                        let batch_items: Vec<(String, String, Vec<u8>, i64)> =
+                            std::mem::take(&mut deferred_shards)
+                                .into_iter()
+                                .map(|d| (d.con_leche_key, d.decl_name, d.receipt, d.dur_ms))
+                                .collect();
+                        store.batch_publish_theorem_shards(&toolchain, "trusted", &batch_items)?;
                     }
+                    deferred_consumed = true;
+                }
+                if !deferred_consumed {
+                    // A digest-bearing engine this chain does not know deferred shards and
+                    // then forgot them. Fail the arm in tests; in release, tell the truth:
+                    // nothing was persisted (the policy pairing, since no degrade caused it).
+                    debug_assert!(false, "an engine arm left deferred shards unpublished");
+                    note_receipts_persisted(
+                        &mut out_json,
+                        false,
+                        ReceiptsPersistence::NotDue,
+                        None,
+                        &file,
+                    );
                 }
                 let total_ms = t0.elapsed().as_millis() as i64;
                 if let Some(obj) = out_json.as_object_mut() {
