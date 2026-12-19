@@ -412,20 +412,25 @@ fn directory_fold_classifies_only_the_legal_per_file_pairs() {
 }
 
 /// The release fold of an unreadable sub-run summary (`absorb_class(None, ..)`, the step
-/// `absorb` takes once its debug belts are compiled out): it reads partial, never a degrade
-/// skip, and names no reason, even when the broken summary carries a stray
-/// `degrade_reason` field. A real skip beside it still decides, with its own reason.
+/// `absorb` takes once its debug belts are compiled out): it is counted as a contract
+/// violation on its own flag, never as a sub-run's own partial and never as a degrade
+/// skip, and the note reads partial with the count and no reason, even when the broken
+/// summary carries a stray `degrade_reason` field. A real skip beside it still decides,
+/// with its own reason.
 #[test]
 fn directory_fold_reads_an_unreadable_summary_as_partial_without_a_reason() {
     use super::directory::{note_directory_receipts, SubRunPersistence, WholeRunsPersistence};
     let subject = Path::new("Dir");
-    let broken = serde_json::json!({ "degrade_reason": "stray" });
+    let broken = serde_json::json!({ "file": "Sub.lean", "degrade_reason": "stray" });
     let mut fold = WholeRunsPersistence::default();
     fold.absorb_class(None, &broken);
-    assert!(fold.any_partial && !fold.skipped_degraded && fold.degrade_reason.is_none());
+    assert_eq!(fold.contract_violations, 1);
+    assert!(!fold.any_partial && !fold.skipped_degraded && fold.degrade_reason.is_none());
     let mut out = serde_json::json!({});
     assert!(!note_directory_receipts(&mut out, &fold, 0, false, None, 0, false, subject));
     assert_receipts_fields(&out, false, "partial");
+    assert_eq!(out["contract_violations"], 1);
+    assert!(out.get("degrade_reason").is_none());
     let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
     let skip = serde_json::json!({
         "receipts_persisted": false,
@@ -437,6 +442,52 @@ fn directory_fold_reads_an_unreadable_summary_as_partial_without_a_reason() {
     assert!(!note_directory_receipts(&mut out, &fold, 0, false, None, 0, false, subject));
     assert_receipts_fields(&out, false, "skipped_degraded");
     assert_eq!(out["degrade_reason"], reason);
+}
+
+/// The release-build path through `absorb` itself (its debug belts compiled out): an empty
+/// summary, the bare shape a broken arm would emit, folds as a contract violation and the
+/// note reads (false, partial) with no reason, never a degrade skip.
+#[cfg(not(debug_assertions))]
+#[test]
+fn directory_fold_absorbs_an_empty_summary_in_release_as_a_contract_violation() {
+    use super::directory::{note_directory_receipts, WholeRunsPersistence};
+    let mut fold = WholeRunsPersistence::default();
+    fold.absorb(&serde_json::json!({ "file": "Sub.lean" }));
+    fold.absorb(&serde_json::json!({}));
+    assert_eq!(fold.contract_violations, 2);
+    assert!(!fold.skipped_degraded && !fold.any_partial && fold.degrade_reason.is_none());
+    let mut out = serde_json::json!({});
+    assert!(!note_directory_receipts(&mut out, &fold, 0, false, None, 0, false, Path::new("Dir")));
+    assert_receipts_fields(&out, false, "partial");
+    assert_eq!(out["contract_violations"], 2);
+    assert!(out.get("degrade_reason").is_none());
+}
+
+/// A degraded shard batch whose arm handed the note no reason still names one: the first
+/// reason a skipped sub-run carried when there is one, and the unknown-reason text
+/// otherwise, so a skip never reaches the summary without its reason field.
+#[test]
+fn directory_note_names_a_reason_for_a_degraded_batch_with_none() {
+    use super::directory::{note_directory_receipts, SubRunPersistence, WholeRunsPersistence};
+    let subject = Path::new("Dir");
+    let fold = WholeRunsPersistence::default();
+    let mut out = serde_json::json!({});
+    assert!(!note_directory_receipts(&mut out, &fold, 0, true, None, 0, false, subject));
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], crate::lake_build::UNKNOWN_DEGRADE_REASON);
+    let reason = crate::lake_build::DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS;
+    let mut fold = WholeRunsPersistence::default();
+    fold.absorb_class(
+        Some(SubRunPersistence::SkippedDegraded),
+        &serde_json::json!({
+            "receipts_persisted": false,
+            "receipts_persistence": "skipped_degraded",
+            "degrade_reason": reason
+        }),
+    );
+    let mut out = serde_json::json!({});
+    assert!(!note_directory_receipts(&mut out, &fold, 0, true, None, 0, false, subject));
+    assert_eq!(out["degrade_reason"], reason, "the sub-run's reason stands in for the batch's");
 }
 
 /// The zero-miss directory path's human line, read off the same fold and note bool its
@@ -474,6 +525,13 @@ fn directory_zero_miss_line_honors_the_persistence_note() {
             "run={label} whole_misses={whole_misses} deferred={deferred} persisted={persisted}"
         );
     }
+    // A summary the fold could not read is a shortfall on the line too, though it is
+    // counted on its own flag rather than as a sub-run's partial.
+    let mut fold = WholeRunsPersistence::default();
+    fold.absorb_class(None, &empty);
+    let mut out = serde_json::json!({});
+    let persisted = note_directory_receipts(&mut out, &fold, 0, false, None, 0, false, subject);
+    assert_eq!(zero_miss_line(1, 0, persisted, &fold), ZeroMissLine::NotAllPersisted);
 }
 
 #[test]

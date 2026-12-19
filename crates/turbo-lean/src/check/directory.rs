@@ -22,15 +22,18 @@ use super::{default_parallel_jobs, make_shard_receipt_bytes};
 /// A degrade skip in any sub-run is a persist-gate failure the directory reports (with the
 /// first reason it carried); a policy-gated sub-run (verified without storing, on a healthy
 /// env too) is COUNTED, and makes the directory read the same (false, not_due) signature;
-/// a sub-run whose remote verify left items without rows (`partial`), or whose summary
-/// could not be read, makes the directory partial; a sub-run that stored makes the
-/// directory's own state `stored` when nothing else was owed.
+/// a sub-run whose remote verify left items without rows (`partial`) makes the directory
+/// partial; a sub-run whose summary could not be read is COUNTED as a contract violation,
+/// its own flag, never a degrade, and also makes the directory partial (it fails closed:
+/// the directory vouches for no rows the sub-run did not name); a sub-run that stored
+/// makes the directory's own state `stored` when nothing else was owed.
 #[derive(Debug, Default)]
 pub(super) struct WholeRunsPersistence {
     pub(super) skipped_degraded: bool,
     pub(super) any_partial: bool,
     pub(super) any_stored: bool,
     pub(super) policy_unpersisted: usize,
+    pub(super) contract_violations: usize,
     pub(super) degrade_reason: Option<String>,
 }
 
@@ -80,9 +83,11 @@ impl WholeRunsPersistence {
     }
 
     /// The fold step behind `absorb`'s two belts. An unreadable summary (`None`, reached
-    /// only in release builds) folds as `partial`: persisted false, so the directory never
-    /// claims rows it cannot vouch for, and no degrade reason, since the sub-run reported
-    /// no environment cause and the directory must not invent one.
+    /// only in release builds) is a contract violation, counted on its own flag and named
+    /// on stderr with the sub-run's file. The directory note reads it as `partial`:
+    /// persisted false, so the directory never claims rows it cannot vouch for, and no
+    /// degrade reason, since the sub-run reported no environment cause and the directory
+    /// must not invent one.
     pub(super) fn absorb_class(
         &mut self,
         class: Option<SubRunPersistence>,
@@ -92,8 +97,20 @@ impl WholeRunsPersistence {
             Some(SubRunPersistence::Stored) => self.any_stored = true,
             Some(SubRunPersistence::NothingOwed) => {}
             Some(SubRunPersistence::PolicyGated) => self.policy_unpersisted += 1,
-            Some(SubRunPersistence::Partial) | None => self.any_partial = true,
+            Some(SubRunPersistence::Partial) => self.any_partial = true,
             Some(SubRunPersistence::SkippedDegraded) => self.absorb_skip(sf_json),
+            None => {
+                self.contract_violations += 1;
+                eprintln!(
+                    "[turbo-lean] warning: the check summary for `{}` carried no legal persistence pair ({:?}, {:?}); the directory counts it as not persisted",
+                    sf_json
+                        .get("file")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<unnamed sub-run>"),
+                    sf_json.get("receipts_persisted"),
+                    sf_json.get("receipts_persistence"),
+                );
+            }
         }
     }
 
@@ -113,7 +130,8 @@ impl WholeRunsPersistence {
 /// skips gate on; `remote_unmirrored`, the shards a remote verify left with rows only
 /// under keys this lookup does not read; `shard_batch_stored`, whether its mints ran) and
 /// the folded sub-runs (`whole`). Precedence: a degrade skip names its first reason; a
-/// remote shortfall (the shard batch's, or a sub-run's own `partial`) reads `partial`; a
+/// remote shortfall (the shard batch's, or a sub-run's own `partial`) or a sub-run summary
+/// that broke its contract (counted as `contract_violations`) reads `partial`; a
 /// policy-gated file (a kernel-gate deferral or a sub-run's own policy pairing) reads
 /// (false, not_due), the per-file signature; otherwise
 /// the run stored what it owed or owed nothing. The bool is true only when a repeat
@@ -135,8 +153,11 @@ pub(super) fn note_directory_receipts(
     if remote_unmirrored > 0 {
         out_json["remote_unmirrored"] = remote_unmirrored.into();
     }
+    if whole.contract_violations > 0 {
+        out_json["contract_violations"] = whole.contract_violations.into();
+    }
     let skipped = shard_batch_degraded || whole.skipped_degraded;
-    let partial = remote_unmirrored > 0 || whole.any_partial;
+    let partial = remote_unmirrored > 0 || whole.any_partial || whole.contract_violations > 0;
     let state = if skipped {
         super::ReceiptsPersistence::SkippedDegraded
     } else if partial {
@@ -182,7 +203,7 @@ pub(super) fn zero_miss_line(
 ) -> ZeroMissLine {
     if whole_misses == 0 && deferred_verified_files == 0 && persisted {
         ZeroMissLine::AllCached
-    } else if whole.skipped_degraded || whole.any_partial {
+    } else if whole.skipped_degraded || whole.any_partial || whole.contract_violations > 0 {
         ZeroMissLine::NotAllPersisted
     } else {
         ZeroMissLine::Verified
