@@ -539,7 +539,7 @@ pub(super) fn check_directory(
         }
     }
 
-    let cas_lookup_started = Instant::now();
+    let mut cas_lookup_started = Instant::now();
     // The plain keys and, unless the run is `--allow-sorry`, each key's
     // `client-attested-v1:` form, the row a remote verify leaves. The single-file lookup
     // reads both forms, and serves the attested one only without `--allow-sorry`.
@@ -592,6 +592,10 @@ pub(super) fn check_directory(
         let mut file_kths: Option<Vec<String>> = None;
         let mut confirm_failed = false;
         if has_candidate {
+            // The confirmation records its own `identity_probe` phase, and spans add up per
+            // name, so the lookup's span stops before it and restarts after it: the probe's
+            // time is counted once, under its own name.
+            crate::phase_timing::record_active_span_since("cas_lookup", cas_lookup_started);
             let confirmed = if src.is_empty() {
                 fs::read_to_string(&lf)
                     .with_context(|| format!("Failed to read {}", lf.display()))
@@ -612,8 +616,12 @@ pub(super) fn check_directory(
                     );
                 }
             }
+            cas_lookup_started = Instant::now();
         }
-        if attestable
+        // Only the remote branch reads this map, and it runs only with a remote configured,
+        // so a local run skips cloning the file's shards into it.
+        if remote_http.is_some()
+            && attestable
             && file_kths.is_none()
             && !confirm_failed
             && file_keys.iter().any(|k| !cached_map.contains_key(k))
