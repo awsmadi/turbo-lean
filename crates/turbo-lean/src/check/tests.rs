@@ -1151,6 +1151,12 @@ fn test_untrusted_cut_replay_marked_key_stores_nothing() {
         !fx.store.has_theorem_shard(&items[0].1),
         "a marked key must leave no row for the verified cut"
     );
+    // The replay's own hit probe, read directly: a repeat replay of the marked items asks
+    // exactly this, so it would verify again, without a second sandboxed replay.
+    assert!(
+        !store_has_provenanced_subshard(&fx.store, &items[0].1),
+        "the replay's hit probe finds nothing under the marked key"
+    );
     // Store-is-alive control through the same fixture: the healthy-key replay of the same
     // cut re-verifies (nothing was stored above) and stores, so one more replay serves a
     // HIT — the skip above was the key's marker, not a dead store.
@@ -1185,6 +1191,10 @@ fn test_untrusted_cut_replay_marked_key_stores_nothing() {
     assert!(
         healthy_actions == 1 && healthy_outputs >= 1,
         "control: the healthy key's action and output rows count ({healthy_actions}, {healthy_outputs})"
+    );
+    assert!(
+        store_has_provenanced_subshard(&fx.store, &healthy_key),
+        "control: the hit probe read above finds the healthy key's row"
     );
     assert_eq!(
         rows_under(marked_key),
