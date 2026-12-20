@@ -6878,7 +6878,7 @@ fn static_preflight_refuses_bad_lakefile_and_unknown_decl_with_suggestions() {
 fn sharded_lines_count_every_class_beside_clean_ones() {
     use super::single_file::{sharded_clean_word, sharded_miss_words, sharded_receipts_outcome};
     use ReceiptsPersistence::{NotDue, Partial, SkippedDegraded, Stored};
-    const UNCERT: &str = "verified, not certified (the strict check did not finish)";
+    const UNCERT: &str = "verified, not certified (the strict check reached no verdict)";
     let cells: [(usize, usize, usize, bool, &str, String, (bool, ReceiptsPersistence)); 8] = [
         (2, 0, 0, false, "cached", "2 misses cached".to_string(), (true, Stored)),
         (
@@ -7289,6 +7289,188 @@ fn remote_for_kernel_drops_the_remote_before_any_arm() {
         remote_entrance(kept.as_deref(), false).announce(subject, None),
         Some(url)
     );
+}
+
+/// The `--allow-sorry` file arm's decision table: what the strict check settled, which
+/// budget the shard's modulo run gets, and where a modulo pass is counted. The cone-check
+/// rows are the new route: a pass on the cone certifies the judged text (a certifiable
+/// shard's pass is stored; the integration cell below covers that), and a refusal of the
+/// cone check of either kind is no verdict on the shard, so the shard's own modulo run
+/// decides, on a budget of its own, and the verify is never stored and never a new failure.
+#[test]
+fn allow_sorry_file_arm_decision_table() {
+    use super::single_file::{
+        shard_modulo_on_own_budget, shard_modulo_pass_class, shard_strict_outcome, ShardModuloClass as C,
+        ShardStrict as S,
+    };
+    // (ran, passed, unfinished, on_cone) -> outcome
+    let outcomes: &[((bool, bool, bool, bool), S, &str)] = &[
+        ((false, false, false, false), S::NotRun, "the shard's own sorry: no strict run"),
+        ((false, false, false, true), S::NotRun, "the shard's own sorry, cone-predicated"),
+        ((true, true, false, false), S::Passed, "a pass on the shard's own text"),
+        ((true, true, false, true), S::Passed, "a pass on the cone certifies the judged text"),
+        ((true, false, false, false), S::RefusedOnShard, "a refusal on the shard's own text is sorry in the closure"),
+        ((true, false, false, true), S::NoVerdict, "a refusal of the cone check, of either kind, is no verdict on the shard"),
+        ((true, false, true, false), S::NoVerdict, "an unfinished check"),
+        ((true, false, true, true), S::NoVerdict, "an unfinished cone check"),
+    ];
+    for ((ran, passed, unfinished, on_cone), want, why) in outcomes {
+        assert_eq!(shard_strict_outcome(*ran, *passed, *unfinished, *on_cone), *want, "{why}");
+    }
+    assert!(!shard_modulo_on_own_budget(S::NotRun), "no strict run came first: the run's budget");
+    for strict in [S::RefusedOnShard, S::NoVerdict] {
+        assert!(shard_modulo_on_own_budget(strict), "{strict:?}: a post-strict modulo run has its own budget");
+    }
+    // (strict, certifiable, modulo named a sorry) -> class
+    let classes: &[(S, bool, bool, C, &str)] = &[
+        (S::NotRun, true, false, C::PolicySorry, "the shard's own sorry, unnamed by the reply"),
+        (S::NotRun, false, true, C::PolicySorry, "the shard's own sorry"),
+        (S::RefusedOnShard, true, false, C::PolicySorry, "a reached refusal is the sorry the reply did not name"),
+        (S::RefusedOnShard, false, false, C::PolicySorry, "outside the predicate too"),
+        (S::NoVerdict, true, false, C::Uncertified, "a cone refusal or an unfinished check certifies nothing"),
+        (S::NoVerdict, true, true, C::PolicySorry, "a reported sorry"),
+        (S::NoVerdict, false, false, C::Policy, "outside the predicate it is policy, not uncertified"),
+    ];
+    for (strict, certifiable, named, want, why) in classes {
+        assert_eq!(
+            shard_modulo_pass_class(*strict, *certifiable, *named),
+            *want,
+            "{why}: {strict:?} x certifiable={certifiable} x named={named}"
+        );
+    }
+}
+
+/// The file arm certifies only the text its strict check ran on. A shard of a file that is
+/// not clean for certification is certifiable on its cone; the shard's own text stubs every
+/// earlier theorem as `:= sorry`, and the worker exempts those stubs, so a strict pass there
+/// proves nothing about an in-file `:= sorry` lemma the cone builder missed. The override
+/// stands for such a miss: `gap_user`'s cone without the `gap_bad` it uses. Nothing may be
+/// stored or served for `gap_user`. The green sibling, `gap_ok`, whose real cone is
+/// complete, still verifies, is stored, and is served on the next run at both entrances.
+#[test]
+fn allow_sorry_file_arm_certifies_only_the_text_it_checked() -> Result<()> {
+    use super::single_decl::{build_cone_scoped_decl_audit_source, decl_certifiable};
+    use super::single_file::CONE_OVERRIDE_FOR_TESTS;
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
+    let tmp_dir = fixture_root.join(format!(
+        "turbo_check_cone_gap_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Mod"))?;
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"cone_gap_pkg\"\ndefaultTargets = [\"Mod\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
+    )?;
+    let gap_src = "theorem gap_bad : 1 = 1 := sorry\ntheorem gap_user : 1 = 1 := gap_bad\ntheorem gap_ok : 2 + 2 = 4 := rfl\n";
+    let missed_cone = "theorem gap_user : 1 = 1 := gap_bad\n";
+    let gap_file = proj.join("Mod/ConeGap.lean");
+    fs::write(&gap_file, gap_src)?;
+
+    // Controls, with no Lean: the real cone holds the lemma `gap_user` uses, so it is not
+    // certifiable; the missed cone reads certifiable, so the override is a real miss; and
+    // the sibling's real cone is complete and certifiable.
+    let split = crate::splitter::split_lean_source(gap_src, &[]);
+    let shard_of = |decl: &str| -> Result<&crate::splitter::TheoremShard> {
+        let idx = crate::splitter::find_decl_shard_index(&split.shards, decl)?.context("decl shard")?;
+        Ok(&split.shards[idx])
+    };
+    let real_user_cone = build_cone_scoped_decl_audit_source(gap_src, shard_of("gap_user")?);
+    assert!(real_user_cone.contains("gap_bad : 1 = 1 := sorry"), "control: {real_user_cone}");
+    assert!(!decl_certifiable(&split.hygiene, &real_user_cone), "control: the real cone is not certifiable");
+    assert!(decl_certifiable(&split.hygiene, missed_cone), "control: the missed cone reads certifiable");
+    let ok_cone = build_cone_scoped_decl_audit_source(gap_src, shard_of("gap_ok")?);
+    assert!(decl_certifiable(&split.hygiene, &ok_cone), "control: the sibling is certifiable: {ok_cone}");
+
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
+    else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        CONE_OVERRIDE_FOR_TESTS.with(|o| {
+            *o.borrow_mut() = Some(("gap_user".to_string(), missed_cone.to_string()));
+        });
+        let mut check_file = |file: &Path| {
+            run_check_command_inner(
+                &mut store,
+                true,
+                true,
+                false,
+                false,
+                file.to_path_buf(),
+                None,
+                proj.clone(),
+                None,
+                false,
+                None,
+                true,
+            )
+        };
+        let first = check_file(&gap_file)?;
+        assert_eq!(first["status"], "verified_modulo_sorry", "{first}");
+        assert_eq!(
+            first["clean_shards_cached"], 1,
+            "only the sibling whose cone is complete is stored: {first}"
+        );
+        let unstored = first["uncertified_verified"].as_u64().unwrap_or(0)
+            + first["policy_verified"].as_u64().unwrap_or(0);
+        assert_eq!(unstored, 2, "gap_bad and gap_user verify, unstored: {first}");
+        let second = check_file(&gap_file)?;
+        assert_eq!(second["shard_hits"], 1, "only the sibling's receipt serves: {second}");
+        drop(check_file);
+        CONE_OVERRIDE_FOR_TESTS.with(|o| *o.borrow_mut() = None);
+
+        let mut check = |file: &Path, decl: &str| {
+            run_check_command_inner(
+                &mut store,
+                true,
+                true,
+                false,
+                false,
+                file.to_path_buf(),
+                Some(decl.to_string()),
+                proj.clone(),
+                None,
+                false,
+                None,
+                true,
+            )
+        };
+        let ok_hit = check(&gap_file, "gap_ok")?;
+        assert_eq!(
+            ok_hit["status"], "theorem_cache_hit",
+            "the decl entrance serves the sibling's stored receipt: {ok_hit}"
+        );
+        let user = check(&gap_file, "gap_user")?;
+        assert_ne!(user["status"], "theorem_cache_hit", "no receipt serves gap_user: {user}");
+        assert_eq!(user["receipts_persisted"], false, "{user}");
+        let user_key = user["shard_key"].as_str().context("gap_user shard_key")?.to_string();
+        drop(check);
+        assert!(
+            store.get_cached_action_no_hit_bump(&user_key, "trusted")?.is_none(),
+            "no trusted row for the shard whose cone missed its sorry lemma"
+        );
+        Ok(())
+    }));
+    CONE_OVERRIDE_FOR_TESTS.with(|o| *o.borrow_mut() = None);
+    let _ = fs::remove_dir_all(&tmp_dir);
+    match res {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
 }
 
 /// The `--allow-sorry` decl arm's decision table, end to end: what runs after the strict

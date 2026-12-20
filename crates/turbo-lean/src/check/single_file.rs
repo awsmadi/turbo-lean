@@ -53,7 +53,7 @@ pub(super) fn sharded_miss_words(
     let mut classes = vec![format!("{clean_verified} {clean_word}")];
     if uncertified_verified > 0 {
         classes.push(format!(
-            "{uncertified_verified} verified, not certified (the strict check did not finish)"
+            "{uncertified_verified} verified, not certified (the strict check reached no verdict)"
         ));
     }
     if policy_verified > 0 {
@@ -79,11 +79,103 @@ pub(super) fn sharded_clean_word(withheld: bool, clean_verified: usize) -> &'sta
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A cone text a test puts in place of the cone builder's for one decl `(decl, cone)`,
+    /// standing for a cone the builder's heuristic got wrong.
+    pub(super) static CONE_OVERRIDE_FOR_TESTS: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The cone a shard of a file that is not clean for certification is judged on
+/// (`single_decl::build_cone_scoped_decl_audit_source`).
+fn shard_cone_source(src: &str, shard: &splitter::TheoremShard) -> String {
+    #[cfg(test)]
+    {
+        let over = CONE_OVERRIDE_FOR_TESTS.with(|o| {
+            o.borrow()
+                .as_ref()
+                .filter(|(decl, _)| decl == shard.decl_name())
+                .map(|(_, cone)| cone.clone())
+        });
+        if let Some(cone) = over {
+            return cone;
+        }
+    }
+    super::single_decl::build_cone_scoped_decl_audit_source(src, shard)
+}
+
 /// Whether a strict check ran without reaching a verdict: it crashed, timed out or failed
 /// its import. A shard that then passes only modulo sorry, with no sorry used, was not
 /// certified for an infrastructure reason, which is neither a policy nor a degrade.
 pub(super) fn strict_reply_unfinished(reply: &crate::zygote::ZygoteEvalReply) -> bool {
     reply.crashed || reply.timed_out || !reply.import_ok
+}
+
+/// What the `--allow-sorry` file arm's strict check settled for one shard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShardStrict {
+    /// It did not run: the shard's own text holds a sorry.
+    NotRun,
+    /// It passed: a certifiable shard is stored, since the check ran on the judged text.
+    Passed,
+    /// It refused at its verdict on the shard's own text: sorry in the closure, because the
+    /// modulo run differs only in `--allow-sorry`.
+    RefusedOnShard,
+    /// No verdict on the shard's own text: the check crashed, timed out or failed its
+    /// import, or it ran on the shard's cone and refused there for any reason. The cone is a
+    /// heuristic subset of the shard's text, and a dependency it missed fails to elaborate in
+    /// it, which says nothing about the shard, so no sorry-caused gate is needed: the modulo
+    /// run of the shard's own text decides, and the verify is never stored.
+    NoVerdict,
+}
+
+/// The file arm's strict outcome, from whether the check ran, passed and finished, and
+/// whether it ran on the shard's cone. Pinned by `allow_sorry_file_arm_decision_table`.
+pub(super) fn shard_strict_outcome(ran: bool, passed: bool, unfinished: bool, on_cone: bool) -> ShardStrict {
+    if !ran {
+        ShardStrict::NotRun
+    } else if passed {
+        ShardStrict::Passed
+    } else if unfinished || on_cone {
+        ShardStrict::NoVerdict
+    } else {
+        ShardStrict::RefusedOnShard
+    }
+}
+
+/// Whether the shard's modulo run gets a budget of its own: it does after any strict run.
+pub(super) fn shard_modulo_on_own_budget(strict: ShardStrict) -> bool {
+    strict != ShardStrict::NotRun
+}
+
+/// Where the file arm counts a shard whose modulo-sorry run passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShardModuloClass {
+    /// A sorry is known (the shard's text holds one, the strict check refused on the shard's
+    /// own text, or the modulo reply names one): policy, with the sorry attributed.
+    PolicySorry,
+    /// No sorry is known and no check reached a verdict on the shard: never stored.
+    Uncertified,
+    /// No sorry is known, outside the predicate: a verdict would certify nothing anyway.
+    Policy,
+}
+
+/// The class of a shard whose modulo run passed, from the strict outcome, the predicate and
+/// whether the modulo reply named a sorry. Pinned by `allow_sorry_file_arm_decision_table`.
+pub(super) fn shard_modulo_pass_class(
+    strict: ShardStrict,
+    certifiable: bool,
+    modulo_named_sorry: bool,
+) -> ShardModuloClass {
+    debug_assert!(strict != ShardStrict::Passed, "a strict pass is the answer; no modulo run follows it");
+    if modulo_named_sorry || matches!(strict, ShardStrict::NotRun | ShardStrict::RefusedOnShard) {
+        ShardModuloClass::PolicySorry
+    } else if certifiable {
+        ShardModuloClass::Uncertified
+    } else {
+        ShardModuloClass::Policy
+    }
 }
 
 /// The parallel arm's mint of everything it verified, and the stored answer its summary
@@ -361,15 +453,20 @@ pub(super) fn check_single_file(
     // per shard: the gate a receipt is served under and the gate a verify is stored under. A
     // shard whose cone holds an in-file `:= sorry` decl passes the strict check with that
     // decl exempt as a host stub, so its pass certifies nothing. A shard of a file that is
-    // not clean is certifiable only when the source is at hand to build its cone from.
-    let shard_certifiable = |shard: &splitter::TheoremShard, src: &str| {
-        hygiene_strictly_clean
-            || (!src.is_empty()
-                && super::single_decl::decl_certifiable(
-                    &split.hygiene,
-                    &super::single_decl::build_cone_scoped_decl_audit_source(src, shard),
-                ))
+    // not clean is certifiable only when the source is at hand to build its cone from, and
+    // then the cone it is judged on comes back with the answer: that cone is the text its
+    // strict check certifies (see `shard_strict_outcome`).
+    let shard_certification = |shard: &splitter::TheoremShard, src: &str| -> (bool, Option<String>) {
+        if hygiene_strictly_clean {
+            return (true, None);
+        }
+        if src.is_empty() {
+            return (false, None);
+        }
+        let cone = shard_cone_source(src, shard);
+        (super::single_decl::decl_certifiable(&split.hygiene, &cone), Some(cone))
     };
+    let shard_certifiable = |shard: &splitter::TheoremShard, src: &str| shard_certification(shard, src).0;
     for (idx, shard) in split.shards.iter().enumerate() {
         let shard_key = file_shard_keys[idx].clone();
         let client_att_key = &client_attested_keys[idx];
@@ -489,7 +586,7 @@ pub(super) fn check_single_file(
             let mut policy_verified = 0usize;
             for (shard_key, shard) in &uncached_shards {
                 let shard_has_sorry = shard_text_contains_sorry_or_admit(shard);
-                let certifiable = shard_certifiable(shard, src);
+                let (certifiable, judged_cone) = shard_certification(shard, src);
                 let rooted_target = shard.rooted_name();
                 let single_set = HashSet::from([rooted_target.clone()]);
                 let shard_src_owned = if shard.shard_source.is_empty() {
@@ -497,20 +594,28 @@ pub(super) fn check_single_file(
                 } else {
                     shard.shard_source.clone()
                 };
+                // The text the strict check certifies is the text the predicate judged. The
+                // shard's own text stubs every earlier theorem as `:= sorry`, and the worker
+                // exempts those stubs, so a pass there says nothing about an in-file
+                // `:= sorry` lemma; only the cone keeps one out, and the cone is a heuristic.
+                // So a shard that is certifiable on its cone runs its strict check on that
+                // cone, as the decl arm does: a dependency the cone missed fails to elaborate
+                // there instead of passing. A clean file's shards, and shards outside the
+                // predicate (whose pass certifies nothing), keep the shard's own text.
+                let strict_on_cone = certifiable && judged_cone.is_some();
+                let strict_src: &str = match &judged_cone {
+                    Some(cone) if strict_on_cone => cone,
+                    _ => &shard_src_owned,
+                };
                 let expected_pair: Vec<(String, String)> = attested_kths
                     .get(shard_key)
                     .map(|k| vec![(shard.decl_name().to_string(), k.clone())])
                     .unwrap_or_default();
                 let shard_t0 = Instant::now();
                 let targets_vec = vec![rooted_target.clone()];
-                // Whether the strict check ran and never reached a verdict (it crashed,
-                // timed out or failed its import): a modulo-sorry pass after that, with no
-                // sorry used, is a verify the strict check could not certify, not a policy.
-                let mut strict_unfinished = false;
-                // Whether the strict check reached its verdict and refused. The modulo run
-                // differs only in `--allow-sorry`, so a modulo pass after it is sorry in the
-                // closure even when the modulo reply names none.
-                let mut strict_refused = false;
+                // What the strict check settled (`shard_strict_outcome`); it did not run for a
+                // shard whose own text holds a sorry.
+                let mut strict = ShardStrict::NotRun;
 
                 if !shard_has_sorry {
                     // Try strict verification first so clean sibling shards with `0 sorryAx`
@@ -521,12 +626,12 @@ pub(super) fn check_single_file(
                         &local_lean_path,
                         &env_vars,
                         Path::new(&lean_bin),
-                        &shard_src_owned,
+                        strict_src,
                         &targets_vec,
                         Some(crate::zygote::remaining_timeout_ms(None, *t0)),
                         &file_lean_args,
                     )?;
-                    strict_unfinished = strict_reply_unfinished(&strict_reply);
+                    let strict_unfinished = strict_reply_unfinished(&strict_reply);
                     let c_abi_sound = unsafe {
                         crate::splitter::turbo_spec_is_sound_decl_summary(
                             0,
@@ -535,12 +640,13 @@ pub(super) fn check_single_file(
                             if strict_reply.ok { 0 } else { 1 },
                         ) != 0
                     };
-                    if strict_reply.import_ok
+                    let strict_passed = strict_reply.import_ok
                         && strict_reply.ok
                         && !strict_reply.crashed
                         && !strict_reply.timed_out
-                        && c_abi_sound
-                    {
+                        && c_abi_sound;
+                    strict = shard_strict_outcome(true, strict_passed, strict_unfinished, strict_on_cone);
+                    if strict == ShardStrict::Passed {
                         if !expected_pair.is_empty() {
                             crate::zygote::verify_attested_decl_types(
                                 &strict_reply.decl_types,
@@ -573,11 +679,23 @@ pub(super) fn check_single_file(
                         }
                         continue;
                     }
-                    strict_refused = !strict_unfinished;
                 }
 
                 // Modulo-sorry check for sorry-bearing shards or clean-text shards that depend
-                // on an upstream `sorry`-bearing helper definition. Never cached in CAS!
+                // on an upstream `sorry`-bearing helper definition, always on the shard's own
+                // text. Never cached in CAS! A modulo run that follows a strict run gets a
+                // budget of its own (`single_decl::followup_run_budget_ms`), whatever ended the
+                // strict run (a refusal, a crash, a failed import, or a refusal of the cone
+                // check): a run given only what the strict run left would time out on a spent
+                // budget. A shard whose own text holds a sorry ran no strict check and keeps the
+                // run's budget. The compiled-module audit below spends what is left of the
+                // modulo run's clock.
+                let modulo_clock = if shard_modulo_on_own_budget(strict) { Instant::now() } else { *t0 };
+                let modulo_budget_ms = if shard_modulo_on_own_budget(strict) {
+                    super::single_decl::followup_run_budget_ms()
+                } else {
+                    crate::zygote::remaining_timeout_ms(None, *t0)
+                };
                 let mut shard_verified_modulo = false;
                 let mod_reply = crate::zygote::eval_with_zygote_pool_for_targets_modulo_sorry(
                     store,
@@ -587,7 +705,7 @@ pub(super) fn check_single_file(
                     Path::new(&lean_bin),
                     &shard_src_owned,
                     &targets_vec,
-                    Some(crate::zygote::remaining_timeout_ms(None, *t0)),
+                    Some(modulo_budget_ms),
                     &file_lean_args,
                     true,
                 )?;
@@ -612,24 +730,17 @@ pub(super) fn check_single_file(
                         )?;
                     }
                     shard_verified_modulo = true;
-                    let this_used_sorry = shard_has_sorry
-                        || strict_refused
-                        || mod_reply.used_sorry
-                        || !mod_reply.sorry_decls.is_empty();
+                    let class = shard_modulo_pass_class(
+                        strict,
+                        certifiable,
+                        mod_reply.used_sorry || !mod_reply.sorry_decls.is_empty(),
+                    );
+                    let this_used_sorry = class == ShardModuloClass::PolicySorry;
                     file_used_sorry |= this_used_sorry;
-                    if this_used_sorry {
-                        policy_verified += 1;
+                    if class == ShardModuloClass::Uncertified {
+                        uncertified_verified += 1;
                     } else {
-                        // A sorry-free shard reaches the modulo run only after a strict check
-                        // that did not pass; one that refused at its verdict set
-                        // `this_used_sorry`, so this one never reached a verdict. Outside the
-                        // predicate a verdict would have certified nothing anyway: policy.
-                        debug_assert!(strict_unfinished, "a sorry-free modulo pass follows only an unfinished strict check");
-                        if certifiable {
-                            uncertified_verified += 1;
-                        } else {
-                            policy_verified += 1;
-                        }
+                        policy_verified += 1;
                     }
                     for sd in mod_reply.sorry_decls {
                         if !file_sorry_decls.contains(&sd) {
@@ -669,11 +780,14 @@ pub(super) fn check_single_file(
                 }
 
                 if !shard_verified_modulo {
-                    // A certifiable shard with no sorry in its text runs the certifying audit
-                    // first (no `--allow-sorry`) and the diagnostic audit of the same compiled
-                    // module only when that does not pass; only a certifying pass may back a
-                    // receipt. Any other shard takes the one diagnostic audit.
-                    let audit_mode = if shard_has_sorry || !certifiable {
+                    // A certifiable shard of a clean file, with no sorry in its text, runs the
+                    // certifying audit first (no `--allow-sorry`) and the diagnostic audit of the
+                    // same compiled module only when that does not pass; only a certifying pass
+                    // may back a receipt. Any other shard takes the one diagnostic audit: that
+                    // includes a shard certifiable only on its cone, because the audit compiles
+                    // the shard's own text, whose prefix stubs it exempts too, so a certifying
+                    // pass there would certify a text the predicate never judged.
+                    let audit_mode = if shard_has_sorry || !certifiable || strict_on_cone {
                         crate::zygote::AuditSorryMode::Diagnostic
                     } else {
                         crate::zygote::AuditSorryMode::CertifyThenDiagnose
@@ -687,7 +801,7 @@ pub(super) fn check_single_file(
                         &single_set,
                         &expected_pair,
                         &file_lean_args,
-                        Some(crate::zygote::remaining_timeout_ms(None, *t0)),
+                        Some(crate::zygote::remaining_timeout_ms(None, modulo_clock)),
                         audit_mode,
                     )?;
                     if !out.status.success() {
@@ -720,8 +834,10 @@ pub(super) fn check_single_file(
                     }
                     // A certifying refusal beside the diagnostic pass (a failing diagnostic
                     // bailed above) is sorry in the closure, so the shard is not clean even
-                    // when the diagnostic report names no sorry.
+                    // when the diagnostic report names no sorry; so is a strict refusal on the
+                    // shard's own text, which survives this modulo route's failed import.
                     let audit_clean = !shard_has_sorry
+                        && strict != ShardStrict::RefusedOnShard
                         && audit_rep.certification != crate::zygote::AuditCertification::Refused
                         && !audit_rep.used_sorry
                         && audit_rep.sorry_decls.is_empty();
@@ -731,13 +847,15 @@ pub(super) fn check_single_file(
                         policy_verified += 1;
                     } else if audit_clean && !audit_rep.certifies() {
                         // Verified with no sorry, but no certifying verdict: never stored, and
-                        // nothing to blame, so the uncertified class. A clean shard runs
+                        // nothing to blame, so the uncertified class. A clean file's shard runs
                         // `CertifyThenDiagnose`, whose certifying outcome is `Certified`,
                         // `Refused` or `Unfinished` once the compile succeeded (a failed
-                        // compile bailed above, and only `Diagnostic` reads `NotAttempted`), and
-                        // `audit_clean` excludes `Refused`; so only `Unfinished` gets here.
+                        // compile bailed above), and `audit_clean` excludes `Refused`; so only
+                        // `Unfinished` gets here for it. A shard certifiable only on its cone
+                        // ran the diagnostic audit alone, which reads `NotAttempted`.
                         match audit_rep.certification {
                             crate::zygote::AuditCertification::Unfinished => {}
+                            crate::zygote::AuditCertification::NotAttempted if strict_on_cone => {}
                             other => debug_assert!(
                                 false,
                                 "a clean audit with no certifying verdict reads Unfinished, never {other:?}"
@@ -780,8 +898,9 @@ pub(super) fn check_single_file(
 
             // Every miss above verified (a failure bails), in one of three classes: a clean
             // verify OWES its receipt; a verify that passed only modulo sorry, with no sorry
-            // used, after a strict check that never reached a verdict is not certified (an
-            // infrastructure miss, never stored, nothing to blame); and any other modulo-sorry
+            // used, after a strict check that reached no verdict on the shard (it did not
+            // finish, or its cone check refused) is not certified (never stored, nothing to
+            // blame); and any other modulo-sorry
             // verify is never stored on any env (policy). The last two verify again on the
             // next run. A degrade blames only the clean class. The batch is empty under a
             // degrade by construction (the mints above never built one), so
@@ -798,11 +917,12 @@ pub(super) fn check_single_file(
                 &attested_kths,
             )?;
             // The note reads `partial` for an uncertified verify, which a strict check that
-            // fails the same way every time (an import it cannot load, say) repeats on every
-            // run; one line names it, so the shortfall is not silent.
+            // fails the same way every time (an import it cannot load, or a cone that misses
+            // a dependency) repeats on every run; one line names it, so the shortfall is not
+            // silent.
             if uncertified_verified > 0 {
                 eprintln!(
-                    "[turbo-lean] warning: `{}` has {} shard(s) the strict check did not finish (crashed, timed out or failed its import); they verified only modulo sorry, are not stored, and verify again on the next run",
+                    "[turbo-lean] warning: `{}` has {} shard(s) the strict check reached no verdict on (it crashed, timed out or failed its import, or the check of the shard's dependency cone refused); they verified only modulo sorry, are not stored, and verify again on the next run",
                     file.display(),
                     uncertified_verified
                 );
