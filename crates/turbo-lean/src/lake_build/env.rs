@@ -194,15 +194,13 @@ struct SpawnedLakeEnv {
 
 impl SpawnedLakeEnv {
     /// The spawn-side `ValidatedLakeEnv` producer: `map` and `pairs` were built together,
-    /// so the tie holds by construction.
-    fn into_validated(self) -> (ValidatedLakeEnv, bool) {
-        (
-            ValidatedLakeEnv {
-                map: self.map,
-                pairs: self.pairs,
-            },
-            self.cacheable,
-        )
+    /// so the tie holds by construction. `cacheable` is read by name before the spawn is
+    /// consumed, so it is not returned here.
+    fn into_validated(self) -> ValidatedLakeEnv {
+        ValidatedLakeEnv {
+            map: self.map,
+            pairs: self.pairs,
+        }
     }
 }
 
@@ -227,7 +225,10 @@ fn spawn_lake_env_with_pairs(canon_proj: &ProjectDir) -> Result<SpawnedLakeEnv> 
     let mut lean_path_parts = Vec::new();
     // The collector validated each entry as it collected it; a skipped declared dir makes
     // the spawn uncacheable (`SpawnedLakeEnv::cacheable`).
-    let (collected, skipped_declared) = collect_project_lean_lib_dirs_with_skips(canon_proj)?;
+    let CollectedLeanLibDirs {
+        dirs: collected,
+        skipped_declared,
+    } = collect_project_lean_lib_dirs_with_skips(canon_proj)?;
     for (_, s) in collected {
         if !lean_path_parts.contains(&s) {
             lean_path_parts.push(s);
@@ -348,7 +349,7 @@ fn spawn_lake_env_with_pairs(canon_proj: &ProjectDir) -> Result<SpawnedLakeEnv> 
 pub(crate) fn spawn_and_serve_lake_env(project_dir: &Path) -> Result<HashMap<String, String>> {
     let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
     let canon_dir = absolute_project_dir(project_dir)?;
-    let (venv, _cacheable) = spawn_lake_env_with_pairs(&canon_dir)?.into_validated();
+    let venv = spawn_lake_env_with_pairs(&canon_dir)?.into_validated();
     venv.into_served(caller_lp.as_deref())
 }
 
@@ -1247,7 +1248,7 @@ fn resolve_env_tiers(
         }
         let _ = store.put_lake_env(key.as_str(), &cache_copy);
     }
-    let (mut venv, _cacheable) = spawned.into_validated();
+    let mut venv = spawned.into_validated();
     venv.sanitize_toolchain(canon_dir)?;
     Ok((venv.into_served(caller_lp)?, false))
 }
@@ -1307,7 +1308,16 @@ pub(super) fn sanitize_toolchain_env(project: &Path, env: &mut HashMap<String, S
 pub(crate) fn collect_project_lean_lib_dirs(
     project_dir: &ProjectDir,
 ) -> Result<Vec<(PathBuf, String)>> {
-    Ok(collect_project_lean_lib_dirs_with_skips(project_dir)?.0)
+    Ok(collect_project_lean_lib_dirs_with_skips(project_dir)?.dirs)
+}
+
+/// What the lean-lib collector found, by name, so the skip flag cannot be confused with
+/// any other bool at a call site.
+pub(crate) struct CollectedLeanLibDirs {
+    /// Each collected dir with its validated `LEAN_PATH` entry.
+    pub(crate) dirs: Vec<(PathBuf, String)>,
+    /// True when a declared dir was skipped; the spawn's `cacheable` flag is its negation.
+    pub(crate) skipped_declared: bool,
 }
 
 /// `collect_project_lean_lib_dirs` plus whether any declared dir was skipped: the spawn's
@@ -1315,7 +1325,7 @@ pub(crate) fn collect_project_lean_lib_dirs(
 /// existence themselves.
 pub(crate) fn collect_project_lean_lib_dirs_with_skips(
     project_dir: &ProjectDir,
-) -> Result<(Vec<(PathBuf, String)>, bool)> {
+) -> Result<CollectedLeanLibDirs> {
     let mut skipped_declared = false;
     let mut dirs = Vec::new();
     let root_pkg = crate::module_builder::resolve_package_config(project_dir, false).ok();
@@ -1374,7 +1384,10 @@ pub(crate) fn collect_project_lean_lib_dirs_with_skips(
             push_scanned_lean(&mut dirs, p);
         }
     }
-    Ok((dirs, skipped_declared))
+    Ok(CollectedLeanLibDirs {
+        dirs,
+        skipped_declared,
+    })
 }
 
 /// The lake-entry rule (`lake_env_entry_error`) as a `Result`, for sites that compose it
