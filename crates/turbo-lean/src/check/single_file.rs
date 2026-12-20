@@ -120,7 +120,8 @@ pub(super) enum ShardStrict {
     /// It passed: a certifiable shard is stored, since the check ran on the judged text.
     Passed,
     /// It refused at its verdict on the shard's own text: sorry in the closure, because the
-    /// modulo run differs only in `--allow-sorry`.
+    /// modulo run differs only in `--allow-sorry`. A pass that reports a sorry, on either
+    /// text, reads the same: `ok` alone is not proof of no sorry.
     RefusedOnShard,
     /// No verdict on the shard's own text: the check crashed, timed out or failed its
     /// import, or it ran on the shard's cone and refused there for any reason. The cone is a
@@ -130,11 +131,21 @@ pub(super) enum ShardStrict {
     NoVerdict,
 }
 
-/// The file arm's strict outcome, from whether the check ran, passed and finished, and
-/// whether it ran on the shard's cone. Pinned by `allow_sorry_file_arm_decision_table`.
-pub(super) fn shard_strict_outcome(ran: bool, passed: bool, unfinished: bool, on_cone: bool) -> ShardStrict {
+/// The file arm's strict outcome, from whether the check ran, passed, reported a sorry and
+/// finished, and whether it ran on the shard's cone. A reported sorry is a sorry in the
+/// shard's closure whichever text the check ran on (the cone is part of the shard's
+/// closure). Pinned by `allow_sorry_file_arm_decision_table`.
+pub(super) fn shard_strict_outcome(
+    ran: bool,
+    passed: bool,
+    sorry_reported: bool,
+    unfinished: bool,
+    on_cone: bool,
+) -> ShardStrict {
     if !ran {
         ShardStrict::NotRun
+    } else if passed && sorry_reported {
+        ShardStrict::RefusedOnShard
     } else if passed {
         ShardStrict::Passed
     } else if unfinished || on_cone {
@@ -645,7 +656,14 @@ pub(super) fn check_single_file(
                         && !strict_reply.crashed
                         && !strict_reply.timed_out
                         && c_abi_sound;
-                    strict = shard_strict_outcome(true, strict_passed, strict_unfinished, strict_on_cone);
+                    let strict_sorry_reported = strict_reply.used_sorry || !strict_reply.sorry_decls.is_empty();
+                    strict = shard_strict_outcome(
+                        true,
+                        strict_passed,
+                        strict_sorry_reported,
+                        strict_unfinished,
+                        strict_on_cone,
+                    );
                     if strict == ShardStrict::Passed {
                         if !expected_pair.is_empty() {
                             crate::zygote::verify_attested_decl_types(

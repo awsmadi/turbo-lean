@@ -7291,6 +7291,34 @@ fn remote_for_kernel_drops_the_remote_before_any_arm() {
     );
 }
 
+/// A strict reply that passes while reporting a sorry never certifies a decl: `ok` alone is
+/// not proof of no sorry, so it reads as a refusal for sorry, the modulo run follows, and
+/// the answer is `verified_modulo_sorry` with the sorry found, never stored. Controls: a
+/// clean pass is a pass; the other outcomes read as before.
+#[test]
+fn allow_sorry_strict_outcome_reads_a_reported_sorry() {
+    use super::single_decl::{allow_sorry_decl_answer, strict_outcome_of_reply, ModuloOutcome as M, StrictOutcome as S};
+    use crate::zygote::ZygoteEvalReply;
+    let reply = |ok: bool| ZygoteEvalReply { ok, import_ok: true, ..Default::default() };
+    assert_eq!(strict_outcome_of_reply(&reply(true), true), S::Passed, "control: a clean pass");
+    let names = ZygoteEvalReply { used_sorry: true, ..reply(true) };
+    assert_eq!(strict_outcome_of_reply(&names, true), S::RefusedForSorry, "a pass that says it used a sorry");
+    let lists = ZygoteEvalReply { sorry_decls: vec!["lemma_s".to_string()], ..reply(true) };
+    assert_eq!(strict_outcome_of_reply(&lists, true), S::RefusedForSorry, "a pass that lists a sorry decl");
+    let answer = allow_sorry_decl_answer(S::RefusedForSorry, M::Passed { sorry: false }, true);
+    assert!(answer.used_sorry && !answer.stored, "the reported sorry is found and nothing is stored: {answer:?}");
+    assert_eq!(answer.status, "verified_modulo_sorry");
+    assert_eq!(
+        strict_outcome_of_reply(&ZygoteEvalReply { timed_out: true, ..reply(false) }, false),
+        S::TimedOut
+    );
+    assert_eq!(
+        strict_outcome_of_reply(&ZygoteEvalReply { import_ok: false, ..reply(false) }, false),
+        S::Unfinished
+    );
+    assert_eq!(strict_outcome_of_reply(&reply(false), false), S::RefusedOther, "a refusal with no sorry lines");
+}
+
 /// The `--allow-sorry` file arm's decision table: what the strict check settled, which
 /// budget the shard's modulo run gets, and where a modulo pass is counted. The cone-check
 /// rows are the new route: a pass on the cone certifies the judged text (a certifiable
@@ -7303,19 +7331,21 @@ fn allow_sorry_file_arm_decision_table() {
         shard_modulo_on_own_budget, shard_modulo_pass_class, shard_strict_outcome, ShardModuloClass as C,
         ShardStrict as S,
     };
-    // (ran, passed, unfinished, on_cone) -> outcome
-    let outcomes: &[((bool, bool, bool, bool), S, &str)] = &[
-        ((false, false, false, false), S::NotRun, "the shard's own sorry: no strict run"),
-        ((false, false, false, true), S::NotRun, "the shard's own sorry, cone-predicated"),
-        ((true, true, false, false), S::Passed, "a pass on the shard's own text"),
-        ((true, true, false, true), S::Passed, "a pass on the cone certifies the judged text"),
-        ((true, false, false, false), S::RefusedOnShard, "a refusal on the shard's own text is sorry in the closure"),
-        ((true, false, false, true), S::NoVerdict, "a refusal of the cone check, of either kind, is no verdict on the shard"),
-        ((true, false, true, false), S::NoVerdict, "an unfinished check"),
-        ((true, false, true, true), S::NoVerdict, "an unfinished cone check"),
+    // (ran, passed, sorry_reported, unfinished, on_cone) -> outcome
+    let outcomes: &[((bool, bool, bool, bool, bool), S, &str)] = &[
+        ((false, false, false, false, false), S::NotRun, "the shard's own sorry: no strict run"),
+        ((false, false, false, false, true), S::NotRun, "the shard's own sorry, cone-predicated"),
+        ((true, true, false, false, false), S::Passed, "a pass on the shard's own text"),
+        ((true, true, false, false, true), S::Passed, "a pass on the cone certifies the judged text"),
+        ((true, true, true, false, false), S::RefusedOnShard, "a pass that reports a sorry never certifies"),
+        ((true, true, true, false, true), S::RefusedOnShard, "on the cone too: the cone is part of the closure"),
+        ((true, false, false, false, false), S::RefusedOnShard, "a refusal on the shard's own text is sorry in the closure"),
+        ((true, false, false, false, true), S::NoVerdict, "a refusal of the cone check, of either kind, is no verdict on the shard"),
+        ((true, false, false, true, false), S::NoVerdict, "an unfinished check"),
+        ((true, false, false, true, true), S::NoVerdict, "an unfinished cone check"),
     ];
-    for ((ran, passed, unfinished, on_cone), want, why) in outcomes {
-        assert_eq!(shard_strict_outcome(*ran, *passed, *unfinished, *on_cone), *want, "{why}");
+    for ((ran, passed, sorry_reported, unfinished, on_cone), want, why) in outcomes {
+        assert_eq!(shard_strict_outcome(*ran, *passed, *sorry_reported, *unfinished, *on_cone), *want, "{why}");
     }
     assert!(!shard_modulo_on_own_budget(S::NotRun), "no strict run came first: the run's budget");
     for strict in [S::RefusedOnShard, S::NoVerdict] {

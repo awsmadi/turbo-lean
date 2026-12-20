@@ -4001,6 +4001,28 @@ pub(super) fn allow_sorry_decl_answer(
     }
 }
 
+/// The strict outcome a reply reached; `passed` is the run's own pass test (import, verdict,
+/// no crash or timeout, the C ABI soundness check). A pass that reports a sorry is a
+/// refusal for sorry: `ok` alone is not proof of no sorry, the same belt the certifying
+/// audit applies (`certifying_reply`). The strict run reports a sorry only where the worker
+/// met one it did not exempt, so the report is sorry in the closure, and a pass beside it
+/// never certifies. Pinned by `allow_sorry_strict_outcome_reads_a_reported_sorry`.
+pub(super) fn strict_outcome_of_reply(r: &crate::zygote::ZygoteEvalReply, passed: bool) -> StrictOutcome {
+    if r.timed_out {
+        StrictOutcome::TimedOut
+    } else if passed && (r.used_sorry || !r.sorry_decls.is_empty()) {
+        StrictOutcome::RefusedForSorry
+    } else if passed {
+        StrictOutcome::Passed
+    } else if super::single_file::strict_reply_unfinished(r) {
+        StrictOutcome::Unfinished
+    } else if crate::zygote::strict_refusal_is_sorry_caused(r) {
+        StrictOutcome::RefusedForSorry
+    } else {
+        StrictOutcome::RefusedOther
+    }
+}
+
 /// Why an `--allow-sorry` decl answer is unaudited, stated as its true cause: never a sorry
 /// that does not exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4567,17 +4589,7 @@ pub(super) fn check_single_decl(
         } else {
             match run_strict(crate::zygote::remaining_timeout_ms(None, *t0)) {
                 Ok(r) => {
-                    let outcome = if r.timed_out {
-                        StrictOutcome::TimedOut
-                    } else if reply_passed(&r) {
-                        StrictOutcome::Passed
-                    } else if super::single_file::strict_reply_unfinished(&r) {
-                        StrictOutcome::Unfinished
-                    } else if crate::zygote::strict_refusal_is_sorry_caused(&r) {
-                        StrictOutcome::RefusedForSorry
-                    } else {
-                        StrictOutcome::RefusedOther
-                    };
+                    let outcome = strict_outcome_of_reply(&r, reply_passed(&r));
                     (outcome, Some(r))
                 }
                 // A request that failed outright (the pool could not spawn or answer) reached
