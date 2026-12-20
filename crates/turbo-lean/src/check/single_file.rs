@@ -354,6 +354,36 @@ pub(super) fn sharded_receipts_outcome(
     }
 }
 
+/// The whole-file arm's stored answer, over the two classes its uncached shards fall into:
+/// `keyed_owed`, a verify of a shard the lookup has a kernel type hash for, which the arm
+/// stores when the file is strictly clean, and `hashless_owed`, a verify of a shard it has
+/// none for (a file neither eligible for sharding nor in ambiguous scope), which no run of
+/// this arm can serve, so it is never stored: a policy class on any env, like a hygiene
+/// deferral. Over keyed verifies alone this is [`super::receipts_outcome_after_publish`] (a
+/// keyed publish that left no row the lookup serves turns `stored` into `partial`), so a
+/// file with hashes reads as it did; a hashless verify reads (false, not_due), which a
+/// directory counts as policy-gated, never as a shortfall, and which a degrade does not
+/// turn into a skip (nothing it blocked would have been stored).
+pub(super) fn whole_file_receipts_outcome(
+    keyed_owed: bool,
+    hashless_owed: bool,
+    hygiene_strictly_clean: bool,
+    degraded: bool,
+    left_unpublished: bool,
+) -> (bool, super::ReceiptsPersistence) {
+    let owed = keyed_owed || hashless_owed;
+    match super::receipts_outcome_by_class(
+        keyed_owed && hygiene_strictly_clean,
+        hashless_owed || (owed && !hygiene_strictly_clean),
+        degraded,
+    ) {
+        (true, super::ReceiptsPersistence::Stored) if left_unpublished => {
+            (false, super::ReceiptsPersistence::Partial)
+        }
+        outcome => outcome,
+    }
+}
+
 /// Gate the whole-file fresh read's compare on the cached and fresh DEGRADE STATES
 /// AGREEING. The relaxed arm (dep-independent fields only) is legal ONLY when the CACHED
 /// split was degraded too: the shard-publish gate keys on `split.deps_degraded()`, so a
@@ -548,7 +578,11 @@ pub(super) fn check_single_file(
             && kth_opt.is_some_and(|kth| {
                 store.has_attested_decl_receipt(client_att_key, "trusted", shard.decl_name(), kth)
             });
-        if raw_present && !raw_attested {
+        // A row under a key this lookup has no kernel type hash for is one this arm can
+        // neither serve nor replace (it publishes nothing for such a key, see the whole-file
+        // publish below), while the decl arm serves it under the hash it computes itself, so
+        // the eviction is kept for the keys this arm re-publishes.
+        if raw_present && !raw_attested && kth_opt.is_some() {
             store.invalidate_action_for_reattestation(&shard_key)?;
         }
         if !allow_sorry && client_att_present && !client_attested {
@@ -2199,10 +2233,13 @@ pub(super) fn check_single_file(
             })
             .collect()
         };
+        // The audit checks the reported decl types against `whole_expected_types` itself; the
+        // publish below reads each receipt's hash from `attested_kths`, so only the stdout
+        // comes back.
         let run_cli_audit =
-            |label: &str| -> Result<(String, std::collections::BTreeMap<String, String>)> {
+            |label: &str| -> Result<String> {
                 let names: HashSet<String> = split.shards.iter().map(|s| s.rooted_name()).collect();
-                let (out, cli_types) = crate::zygote::run_audited_lean_shard_at_with_types_report(
+                let (out, _cli_types) = crate::zygote::run_audited_lean_shard_at_with_types_report(
                     &store.root,
                     &store.fast_staging_dir(),
                     Path::new(&lean_bin),
@@ -2237,7 +2274,7 @@ pub(super) fn check_single_file(
                         file.display()
                     );
                 }
-                Ok((String::from_utf8_lossy(&out.stdout).to_string(), cli_types))
+                Ok(String::from_utf8_lossy(&out.stdout).to_string())
             };
         // Always run whole-file verification under the zygote's `strict_all` kernel gate first
         // when strictly hygiene-clean (`evalMode = false` -> `processCommandsChecked` +
@@ -2256,7 +2293,6 @@ pub(super) fn check_single_file(
                 t == "module" || t.starts_with("module ")
             });
         let mut kernel_audited = false;
-        let mut whole_verified_types = std::collections::BTreeMap::new();
         if can_audit_in_zygote {
             let rep = crate::zygote::eval_with_zygote_pool_audit_all(
                 store,
@@ -2282,7 +2318,6 @@ pub(super) fn check_single_file(
                     verified_via_zygote_eval = true;
                     eval_stdout_text = rep.stdout;
                     eval_messages = rep.messages;
-                    whole_verified_types = rep.decl_types;
                     kernel_audited = true;
                     if src.contains("#eval") {
                         match crate::zygote::try_local_zygote_eval_with_args(
@@ -2329,7 +2364,6 @@ pub(super) fn check_single_file(
                 } else if !src.contains("#eval") {
                     eval_stdout_text = rep.stdout;
                     eval_messages = rep.messages;
-                    whole_verified_types = rep.decl_types;
                     kernel_audited = true;
                 }
             } else if rep.crashed || rep.timed_out || rep.import_ok {
@@ -2370,9 +2404,7 @@ pub(super) fn check_single_file(
             }
         }
         if !kernel_audited {
-            let (stdout_text, cli_types) = run_cli_audit("Check")?;
-            eval_stdout_text = stdout_text;
-            whole_verified_types = cli_types;
+            eval_stdout_text = run_cli_audit("Check")?;
         }
         if emit_stdout && !json_output {
             if !eval_stdout_text.is_empty() {
@@ -2398,41 +2430,44 @@ pub(super) fn check_single_file(
         // env: a degraded def-only file has no publish to skip, so it reads true —
         // `false` there would blame a store that was never due. A hygiene deferral
         // dominates a degrade: it reads the policy pairing (false, "not_due"), since the
-        // arm would not have stored on a healthy env either. `owed` is bound here because
-        // the publish loop below consumes `uncached_shards`. `degraded` is the entrance's
-        // fail-closed binding over these same keys.
-        let owed = !uncached_shards.is_empty();
+        // arm would not have stored on a healthy env either. The two classes below are bound
+        // here because the publish loop consumes `uncached_shards`. `degraded` is the
+        // entrance's fail-closed binding over these same keys.
+        //
+        // The uncached shards fall into two classes. A KEYED shard is one the lookup above
+        // has an expected kernel type hash for (`attested_kths`), so a receipt published for
+        // it is served by this arm's next run. A HASHLESS one has none: a file that is
+        // neither eligible for sharding nor in ambiguous scope (one with `#eval`, say)
+        // leaves `attested_kths` empty, and that is a property of the source, so no run of
+        // this arm can ever serve a row for it. It is verified and never published, a
+        // policy class like a hygiene deferral, and the summary reads (false, not_due) for
+        // it rather than `partial` on every warm run. (A `--decl` check of the same theorem
+        // goes to the single-decl arm, which computes the decl's hash itself and stores its
+        // own receipt; the lookup above leaves that row alone.)
+        let keyed_owed = uncached_shards
+            .iter()
+            .any(|(k, _)| attested_kths.contains_key(k));
+        let hashless_owed = uncached_shards
+            .iter()
+            .any(|(k, _)| !attested_kths.contains_key(k));
         let degraded = wire_degraded;
-        // Set when a shard the gate below publishes leaves no row the next run's lookup
-        // serves: no lease for its key, a lease-backed write that wrote nothing, or a row
-        // that fails the lookup's own test. The summary reads it, so it reports the
-        // publishes that happened, not the ones the gate expected. The lookup above reads a
-        // shard's expected kernel type hash from `attested_kths` alone; the whole-verify
-        // fallback below fills a receipt's hash, never the lookup's. A file that is neither
-        // eligible for sharding nor in ambiguous scope (one with `#eval`, say) leaves
-        // `attested_kths` empty, so this arm's own next run serves no row it writes for it,
-        // and it reads `partial`. The write still has a reader: a `--decl` check of the
-        // same theorem goes to the single-decl arm (no ambiguous scope), which keys the
-        // shard the same way (`compute_shard_key_with_args` over the same lean args and
-        // kernel digest) and computes the decl's kernel type hash itself, while the receipt
-        // carries the hash the whole verify reported (`whole_verified_types`). The warm
-        // whole-file lookup invalidates such a row and this loop rewrites it, once per
-        // theorem per run.
+        // Set when a keyed shard the gate below publishes leaves no row the next run's
+        // lookup serves: no lease for its key, a lease-backed write that wrote nothing, or a
+        // row that fails the lookup's own test. The summary reads it, so it reports the
+        // publishes that happened, not the ones the gate expected.
         let mut left_unpublished = false;
         // A degraded split pre-skips the shard publishes (economy): its marked keys
         // would be refused at the store's lease and batch gates anyway.
-        if owed && actual_hygiene_strictly_clean && !degraded {
+        if keyed_owed && actual_hygiene_strictly_clean && !degraded {
             let now = db::now_unix();
+            let keyed_shards = uncached_shards
+                .into_iter()
+                .filter(|(k, _)| attested_kths.contains_key(k));
             if let Some(ref mut deferred) = defer_shard_publish {
-                for (shard_key, shard) in uncached_shards {
+                for (shard_key, shard) in keyed_shards {
                     // The caller publishes the deferral after its kernel verdict, so there is
-                    // no row to read back yet; a shard the lookup has no hash for can never
-                    // be served, whatever the caller writes.
-                    left_unpublished |= !attested_kths.contains_key(&shard_key);
-                    let kth_opt = attested_kths
-                        .get(&shard_key)
-                        .or_else(|| whole_verified_types.get(shard.decl_name()))
-                        .map(String::as_str);
+                    // no row to read back yet.
+                    let kth_opt = attested_kths.get(&shard_key).map(String::as_str);
                     let receipt = make_attested_shard_receipt_bytes(
                         shard.decl_name(),
                         &shard.prefix_env_hash,
@@ -2455,7 +2490,7 @@ pub(super) fn check_single_file(
                 // The rows that landed, each with the hash the lookup expects for it, read
                 // back after the loop by the lookup's own test.
                 let mut landed: Vec<(String, &str, Option<&str>)> = Vec::new();
-                for (shard_key, shard) in uncached_shards {
+                for (shard_key, shard) in keyed_shards {
                     // Verification already ran above; this loop only builds and publishes
                     // receipts, so only a lease publishes one.
                     let lease =
@@ -2478,10 +2513,7 @@ pub(super) fn check_single_file(
                                 continue;
                             }
                         };
-                    let kth_opt = attested_kths
-                        .get(&shard_key)
-                        .or_else(|| whole_verified_types.get(shard.decl_name()))
-                        .map(String::as_str);
+                    let kth_opt = attested_kths.get(&shard_key).map(String::as_str);
                     let receipt = make_attested_shard_receipt_bytes(
                         shard.decl_name(),
                         &shard.prefix_env_hash,
@@ -2533,7 +2565,13 @@ pub(super) fn check_single_file(
         kernel_prov.insert_json_fields(&mut out_json);
         let persisted = super::note_receipts_state(
             &mut out_json,
-            super::receipts_outcome_after_publish(owed, actual_hygiene_strictly_clean, degraded, left_unpublished),
+            whole_file_receipts_outcome(
+                keyed_owed,
+                hashless_owed,
+                actual_hygiene_strictly_clean,
+                degraded,
+                left_unpublished,
+            ),
             super::split_degrade_reason(split),
             file,
         );

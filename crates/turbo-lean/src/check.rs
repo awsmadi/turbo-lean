@@ -1416,7 +1416,8 @@ fn publish_deferred_after_alien_verdict(
 /// - `Stored`: the arm's publishes ran for everything the run owed the store.
 /// - `NotDue`: no publish was due. Two shapes share it: nothing to store (every shard
 ///   hit), which reads true, and receipts this arm never stores by design (modulo-sorry
-///   replays, a kernel-gate deferral, the kernel-audit arm), which reads false: the
+///   replays, a kernel-gate deferral, the kernel-audit arm, a whole-file verify of a shard
+///   its lookup has no kernel type hash for), which reads false: the
 ///   pairing (false, "not_due") is the machine-readable policy-gated signature, which
 ///   directory mode counts apart from degrade skips. A directory reads it the same way:
 ///   any policy-gated file in it makes the directory (false, "not_due").
@@ -1438,8 +1439,8 @@ fn publish_deferred_after_alien_verdict(
 ///   read (they still serve a standard-kernel check); an `--emit-olean` deferral still
 ///   unpublished after the engine match (a belt no arm reaches today); a gate-expected
 ///   store whose publish left no row the lookup serves (`receipts_outcome_after_publish`;
-///   the whole-file arm reaches it for a file that is neither eligible for sharding nor in
-///   ambiguous scope, whose lookup has no expected kernel type hash); and one
+///   the parallel and sharded modulo-sorry publish helpers fold a receipt minted with no
+///   kernel type hash into it, a belt no input reaches today); and one
 ///   release-only fallback for a sub-run that broke its contract (a directory sub-run
 ///   summary the fold could not read). Always reads false.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1604,12 +1605,13 @@ fn receipts_outcome(
 /// kernel type hash for. That turns a gate's `stored` into `partial`; every other state
 /// stands, since it already claims no store. The first two causes are belts (only a
 /// degrade-marked key goes without a lease, only a marked lease writes nothing, and both
-/// lease-publishing arms skip their publishes on a degrade). The third is live in the
-/// whole-file arm: a file that is neither eligible for sharding nor in ambiguous scope gets
-/// a row its lookup has no kernel type hash to serve. The fourth is the parallel and
-/// sharded modulo-sorry arms' fold over their mints (`single_file::publish_parallel_verified`,
-/// `single_file::publish_sharded_clean_receipts`), a belt no input reaches today: both arms
-/// run only once every shard key has its hash.
+/// lease-publishing arms skip their publishes on a degrade). The third is a belt in the
+/// whole-file arm, which publishes only the shards its lookup has a kernel type hash for
+/// (`single_file::whole_file_receipts_outcome` classes the others as policy) and reads back
+/// a row a concurrent run left under a hash the lookup does not expect. The fourth is the
+/// parallel and sharded modulo-sorry arms' fold over their mints
+/// (`single_file::publish_parallel_verified`, `single_file::publish_sharded_clean_receipts`),
+/// a belt no input reaches today: both arms run only once every shard key has its hash.
 fn receipts_outcome_after_publish(
     owed: bool,
     policy_stores: bool,

@@ -377,17 +377,18 @@ fn receipts_outcome_by_class_lets_a_degrade_blame_only_the_storable_class() {
 /// The after-publish rule, all sixteen cells: a verify the gate expected to store that left
 /// no row the next run's lookup serves turns only the gate's `stored` into `partial`, and
 /// leaves every state that already claims no store as it was. The whole-file shard loop, the
-/// `--decl` CAS path, the parallel arm and the sharded modulo-sorry arm report by it. This is
-/// coverage of the predicate alone, so it makes no red-first claim. The flag itself is live:
-/// a row the lookup cannot serve drives it end to end through the whole-file arm
-/// (`whole_file_arm_reports_partial_for_a_row_its_lookup_cannot_serve`), and a receipt minted
-/// with no kernel type hash drives it through the publish helpers of the parallel and sharded
+/// `--decl` CAS path, the parallel arm and the sharded modulo-sorry arm report by it, and the
+/// whole-file arm over its keyed shards (`whole_file_receipts_outcome`). This is coverage of
+/// the predicate alone, so it makes no red-first claim. The flag itself is driven by a receipt
+/// minted with no kernel type hash through the publish helpers of the parallel and sharded
 /// modulo-sorry arms (`parallel_deferral_reads_partial_for_a_receipt_with_no_kernel_type_hash`,
 /// `parallel_batch_reads_partial_for_a_receipt_with_no_kernel_type_hash`,
-/// `sharded_modulo_arm_reads_partial_for_a_clean_receipt_with_no_kernel_type_hash`). Only its
-/// lease and empty-write causes are belts no cell drives (only a degrade-marked key goes
-/// without a lease or writes nothing, and both lease-publishing arms skip their publishes on a
-/// degrade); for those causes these cells are green by design.
+/// `sharded_modulo_arm_reads_partial_for_a_clean_receipt_with_no_kernel_type_hash`); the
+/// whole-file arm publishes no such receipt
+/// (`whole_file_arm_reads_policy_for_a_shard_its_lookup_can_never_serve`). Only its lease and
+/// empty-write causes are belts no cell drives (only a degrade-marked key goes without a lease
+/// or writes nothing, and both lease-publishing arms skip their publishes on a degrade); for
+/// those causes these cells are green by design.
 #[test]
 fn receipts_outcome_after_publish_turns_only_an_unbacked_store_into_partial() {
     for owed in [false, true] {
@@ -421,6 +422,57 @@ fn receipts_outcome_after_publish_turns_only_an_unbacked_store_into_partial() {
         receipts_outcome_after_publish(true, true, true, true),
         (false, ReceiptsPersistence::SkippedDegraded),
         "a degrade still decides first, spelled out"
+    );
+}
+
+/// The whole-file arm's stored answer, all thirty-two cells. Over keyed verifies alone it is
+/// the after-publish rule, so a file whose lookup has its hashes reads as before. A hashless
+/// verify (a shard the lookup has no kernel type hash for, so no run of the arm can serve it)
+/// is the policy class on every env: (false, not_due). The arm once read it as `partial` on
+/// every warm run, or as `skipped_degraded` under a degrade that blocked nothing it would
+/// have stored. A keyed verify beside it (no input mixes the two today: the hashes come for every
+/// shard of a file or for none) still lets a degrade decide first.
+#[test]
+fn whole_file_receipts_outcome_classes_a_hashless_verify_as_policy() {
+    use super::single_file::whole_file_receipts_outcome;
+    use ReceiptsPersistence::{NotDue, SkippedDegraded};
+    for clean in [false, true] {
+        for degraded in [false, true] {
+            for left in [false, true] {
+                for keyed in [false, true] {
+                    assert_eq!(
+                        whole_file_receipts_outcome(keyed, false, clean, degraded, left),
+                        receipts_outcome_after_publish(keyed, clean, degraded, left),
+                        "keyed verifies alone keep the after-publish rule (keyed={keyed} clean={clean} degraded={degraded} left={left})"
+                    );
+                }
+                assert_eq!(
+                    whole_file_receipts_outcome(false, true, clean, degraded, left),
+                    (false, NotDue),
+                    "a hashless verify is the policy class (clean={clean} degraded={degraded} left={left})"
+                );
+                let mixed = if clean && degraded {
+                    (false, SkippedDegraded)
+                } else {
+                    (false, NotDue)
+                };
+                assert_eq!(
+                    whole_file_receipts_outcome(true, true, clean, degraded, left),
+                    mixed,
+                    "a keyed verify beside a hashless one (clean={clean} degraded={degraded} left={left})"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        whole_file_receipts_outcome(false, true, true, false, true),
+        (false, NotDue),
+        "the cell the old fold read as `partial` on every warm run, spelled out"
+    );
+    assert_eq!(
+        whole_file_receipts_outcome(false, false, true, true, false),
+        (true, NotDue),
+        "nothing owed reads true whatever the env, spelled out"
     );
 }
 
@@ -8080,16 +8132,18 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
     }
 }
 
-/// The whole-file arm reports its receipts by the lookup's own test, not by row presence.
 /// A file with `#eval` is clean for certification but not eligible for sharding, so it is
 /// checked whole, and the single-file lookup has no expected kernel type hash for its
 /// shards: it reads only `attested_kths`, which an ineligible file outside ambiguous scope
-/// leaves empty. The arm still writes a trusted row for the theorem, so a row-presence test
-/// reads `stored`. The next run's lookup can never serve that row, so the truth is
-/// `partial`, and the second run pins it with no shard hit. The row count is the control
-/// that the first run's write landed.
+/// leaves empty, so no run of this arm can serve a row for them. The arm verifies such a
+/// shard and publishes nothing for it, and reads (false, not_due), the policy pairing a
+/// directory counts apart from a shortfall, on every warm run, where it once read
+/// `partial` forever after a lease, a write and a read-back per theorem. The decl arm
+/// serves the same theorem under the hash it computes itself and stores its own receipt
+/// under the same key; a warm whole-file run leaves that row alone, so the next `--decl`
+/// check is a cache hit. The trusted row count is the control on each step.
 #[test]
-fn whole_file_arm_reports_partial_for_a_row_its_lookup_cannot_serve() -> Result<()> {
+fn whole_file_arm_reads_policy_for_a_shard_its_lookup_can_never_serve() -> Result<()> {
     let fixture_root = session_fixture_root();
     let _guard = crate::pack::tests::env_test_lock()
         .lock()
@@ -8114,10 +8168,12 @@ fn whole_file_arm_reports_partial_for_a_row_its_lookup_cannot_serve() -> Result<
     let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
     let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
     else {
+        eprintln!("skipping whole-file policy class: no Lean toolchain");
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     };
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping whole-file policy class: no working Lean binary");
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     }
@@ -8137,15 +8193,15 @@ fn whole_file_arm_reports_partial_for_a_row_its_lookup_cannot_serve() -> Result<
                 |r| r.get(0),
             )?)
         };
-        let check_file = |store: &mut TurboStore| {
+        let check = |store: &mut TurboStore, warm: bool, decl: Option<&str>| {
             run_check_command_inner(
                 store,
-                true,
+                warm,
                 true,
                 false,
                 false,
                 evals_file.clone(),
-                None,
+                decl.map(str::to_string),
                 proj.clone(),
                 None,
                 false,
@@ -8154,42 +8210,47 @@ fn whole_file_arm_reports_partial_for_a_row_its_lookup_cannot_serve() -> Result<
             )
         };
         let before = trusted_shard_rows(&store)?;
-        let first = check_file(&mut store)?;
+        let first = check(&mut store, true, None)?;
         assert_eq!(first["status"], "file_verified", "{first}");
-        assert_eq!(first["shard_misses"], 1, "{first}");
-        assert!(
-            trusted_shard_rows(&store)? > before,
-            "control: the whole-file arm wrote a trusted row: {first}"
-        );
-        assert_receipts_fields(&first, false, "partial");
-        let second = check_file(&mut store)?;
-        assert_eq!(second["status"], "file_verified", "{second}");
+        assert_eq!(first["shard_misses"], 1, "control: the shard was verified: {first}");
+        assert_receipts_fields(&first, false, "not_due");
         assert_eq!(
-            second["shard_hits"], 0,
-            "the next run's lookup cannot serve the row the first run wrote: {second}"
+            trusted_shard_rows(&store)?,
+            before,
+            "the arm publishes nothing for a shard its lookup can never serve: {first}"
         );
-        assert_receipts_fields(&second, false, "partial");
-        // A cold run (`db_warm_on_open` false) skips the warm lookup's invalidation, so the
-        // publish loop's lease finds the row the second run wrote and answers `CacheHit`.
-        // That row is read back by the lookup's own test like a fresh write, so the run
-        // still reads `partial`, never `stored`. (The concurrent shape, a waiter reading
-        // the leader's `.done`, reaches the same arm; it is not built here.)
-        let cold = run_check_command_inner(
-            &mut store,
-            false,
-            true,
-            false,
-            false,
-            evals_file.clone(),
-            None,
-            proj.clone(),
-            None,
-            false,
-            None,
-            false,
-        )?;
+        // A cold run (`db_warm_on_open` false) reads no rows and reaches the same class.
+        let cold = check(&mut store, false, None)?;
         assert_eq!(cold["status"], "file_verified", "{cold}");
-        assert_receipts_fields(&cold, false, "partial");
+        assert_receipts_fields(&cold, false, "not_due");
+        assert_eq!(trusted_shard_rows(&store)?, before, "{cold}");
+
+        // The decl arm stores its own receipt for the theorem.
+        let decl_first = check(&mut store, true, Some("evals_ok"))?;
+        assert_eq!(decl_first["status"], "theorem_verified", "{decl_first}");
+        assert_receipts_fields(&decl_first, true, "stored");
+        let with_decl_row = trusted_shard_rows(&store)?;
+        assert_eq!(
+            with_decl_row,
+            before + 1,
+            "control: the decl arm wrote its row: {decl_first}"
+        );
+        // A warm whole-file run still cannot serve it, still reads the policy class, and
+        // leaves the row in place.
+        let warm = check(&mut store, true, None)?;
+        assert_eq!(warm["status"], "file_verified", "{warm}");
+        assert_eq!(warm["shard_hits"], 0, "{warm}");
+        assert_receipts_fields(&warm, false, "not_due");
+        assert_eq!(
+            trusted_shard_rows(&store)?,
+            with_decl_row,
+            "a warm whole-file run does not evict a row it can neither serve nor replace: {warm}"
+        );
+        let decl_again = check(&mut store, true, Some("evals_ok"))?;
+        assert_eq!(
+            decl_again["status"], "theorem_cache_hit",
+            "the decl arm serves its own receipt after a whole-file run: {decl_again}"
+        );
         Ok(())
     }));
     let _ = fs::remove_dir_all(&tmp_dir);
