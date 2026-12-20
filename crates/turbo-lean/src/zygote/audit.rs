@@ -4250,7 +4250,7 @@ fn run_audited_lean_shard_impl(
     // reads the status from the diagnostic run whenever that outcome is not a pass.
     let (parsed_reply, certification) = match mode {
         AuditSorryMode::Certifying => (
-            parse_audit_modules_reply(&run_audit(false)?, mod_names)?,
+            certifying_reply(&run_audit(false)?, mod_names)?,
             AuditCertification::Certified,
         ),
         AuditSorryMode::Diagnostic => (
@@ -4306,6 +4306,21 @@ fn run_audited_lean_shard_impl(
             certification,
         },
     ))
+}
+
+/// The reply of a single `Certifying` run: a pass it stands behind that reports no sorry. A
+/// pass that names sorry use is a rejection like any other, the rule
+/// [`certifying_audit_outcome`] applies: `ok` alone is not proof of no sorry, and the
+/// wrappers that keep only the decl types or the output must not return such a pass as a
+/// success.
+fn certifying_reply(out: &std::process::Output, mod_names: &[String]) -> Result<ZygoteAuditModulesReply> {
+    let reply = parse_audit_modules_reply(out, mod_names)?;
+    anyhow::ensure!(
+        !reply.used_sorry && reply.sorry_decls.is_empty(),
+        "[TurboLean.KernelGate] the certifying audit of {mod_names:?} passed while reporting sorry use ({:?}); a certifying pass reports none",
+        reply.sorry_decls
+    );
+    Ok(reply)
 }
 
 /// The certifying audit's outcome in `CertifyThenDiagnose`: its reply when it passed with no
@@ -4496,6 +4511,35 @@ mod audited_shard_certify_gate_tests {
         assert_eq!(outcome(Some(&out(1, refused))), Err(AuditCertification::Refused));
         assert_eq!(outcome(Some(&out(137, ""))), Err(AuditCertification::Unfinished));
         assert_eq!(outcome(None), Err(AuditCertification::Unfinished));
+    }
+
+    /// The single `Certifying` run passes only with no sorry reported, the rule
+    /// `CertifyThenDiagnose` applies to its certifying run: the wrappers that keep only the
+    /// decl types or the output would otherwise return a sorry-reporting pass as plain
+    /// success. A clean pass is the control; a rejection stays an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_certifying_run_rejects_a_pass_that_reports_sorry() {
+        let out = |code: i32, stdout: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        };
+        let mods = ["M".to_string()];
+        let pass = r#"{"ok":true,"audited":["M"],"violations":[],"decls":["M.t"]}"#;
+        assert_eq!(
+            certifying_reply(&out(0, pass), &mods).expect("control: a clean pass").audited,
+            Some(vec!["M".to_string()])
+        );
+        for reports_sorry in [
+            r#"{"ok":true,"audited":["M"],"violations":[],"used_sorry":true}"#,
+            r#"{"ok":true,"audited":["M"],"violations":[],"sorry_decls":["M.t"]}"#,
+        ] {
+            let err = certifying_reply(&out(0, reports_sorry), &mods).expect_err("a pass that reports sorry");
+            assert!(format!("{err:#}").contains("reporting sorry use"), "{err:#}");
+        }
+        let refused = r#"{"ok":false,"audited":["M"],"violations":["sorryAx"]}"#;
+        assert!(certifying_reply(&out(1, refused), &mods).is_err(), "a rejection stays an error");
     }
 }
 
