@@ -3317,6 +3317,7 @@ impl TurboStore {
                     0
                 };
 
+                drop_stale_attestations_before_publish(&tx, &row.action_key, &manifest_hash, &staged.trust_domain)?;
                 let updated = ins_act.execute(params![
                     row.action_key,
                     staged.toolchain,
@@ -11577,6 +11578,39 @@ mod tests {
             "a commit with nothing staged writes nothing"
         );
         assert!(store.has_cached_action_readonly("lease_row_key", "trusted")?, "control: the trusted row stands");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The in-flight theorem-shard batch applies the rule every publisher applies before
+    /// its upsert: a trusted batch keeps only the claims that describe the row it writes.
+    /// Controls: a trusted rebatch of the same outputs keeps the claim. Then a batch of
+    /// changed outputs drops it, and a trusted batch over an untrusted row drops the claim
+    /// recorded on that row.
+    #[test]
+    fn inflight_trusted_batch_drops_claims_that_no_longer_describe_the_row() -> Result<()> {
+        let (dir, store) = tmp_store("inflight_stale_claims")?;
+        let toolchain = "leanprover/lean4:v4.36.0";
+        let claims = |key: &str| -> Result<i64> {
+            Ok(store.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = ?1", [key], |r| r.get(0))?)
+        };
+        let batch = |key: &str, domain: &str, bytes: &[u8]| -> Result<()> {
+            let items = vec![(key.to_string(), "thm_claims".to_string(), bytes.to_vec(), 2i64)];
+            assert_eq!(store.begin_inflight_publish_theorem_shards(toolchain, domain, &items)?, InflightBegin::Staged);
+            store.commit_inflight_publish()
+        };
+        let (first, changed) = (&b"{\"decl\":\"thm_claims\",\"ok\":true}"[..], &b"{\"decl\":\"thm_claims\",\"ok\":true,\"rev\":2}"[..]);
+        batch("shard_claims", "trusted", first)?;
+        store.record_attestation("shard_claims", "trusted", "turbo-lean-ci-gate", "test", &[], None)?;
+        batch("shard_claims", "trusted", first)?;
+        assert_eq!(claims("shard_claims")?, 1, "control: a trusted rebatch of the same outputs keeps the claim");
+        batch("shard_claims", "trusted", changed)?;
+        assert_eq!(claims("shard_claims")?, 0, "a trusted batch of changed outputs must drop the claim about the old ones");
+        batch("shard_was_untrusted", "untrusted", first)?;
+        store.record_attestation("shard_was_untrusted", "untrusted", "turbo-lean-ci-gate", "test", &[], None)?;
+        assert_eq!(claims("shard_was_untrusted")?, 1, "precondition: the untrusted row carries a claim");
+        batch("shard_was_untrusted", "trusted", first)?;
+        assert_eq!(claims("shard_was_untrusted")?, 0, "a trusted batch over an untrusted row must drop that row's claim");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
