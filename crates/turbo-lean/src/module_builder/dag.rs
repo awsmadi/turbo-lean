@@ -16749,7 +16749,7 @@ mod tests {
 
     /// The branch-switch shape on an ordinary trusted resolve: two branches pin different
     /// revisions of a dependency, both fetched, and its checkout holds the new pin but sits at
-    /// the old one. The Lake materialization query runs the revision check, by design, and refuses
+    /// the earlier one. The Lake materialization query runs the revision check, by design, and refuses
     /// before Lake would move the checkout. The commit is present, so the refusal names checking
     /// it out, not a fetch. Control: at its pin the query runs.
     #[test]
