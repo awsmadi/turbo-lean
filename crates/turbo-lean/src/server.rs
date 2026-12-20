@@ -88,7 +88,13 @@ fn materialize_request_body(body: Vec<u8>, shared: Option<&str>) -> Result<(Vec<
 /// in force. An untrusted caller and every `/mcp` request always install one, so neither
 /// can reach the process default; only an authorized trusted caller keeps tags, and only
 /// the request and MCP runtime keys. An explicit `null` reads as absent, the tolerated
-/// nothing-to-send spelling.
+/// nothing-to-send spelling. A PRESENT map that is not string-to-string installs the
+/// empty policy for every caller, all-or-nothing: the empty policy is the strict posture
+/// (it grants nothing beyond the default and masks the ambient env), so an unreadable
+/// map can lose tags but never widen the posture or fall through to the process default.
+/// `None` relies on the thread holding no policy yet: the handler clears it on entry and
+/// its connection guard clears it on exit, and a handler that reads this before that
+/// entry clear would inherit the previous request's policy.
 fn inbound_policy_from_body(
     body: &[u8],
     caller_authorized_trusted: bool,
@@ -98,10 +104,13 @@ fn inbound_policy_from_body(
         .ok()
         .and_then(|v| v.get("policy_tags").cloned())
         .filter(|p| !p.is_null())
-        .and_then(|p| {
-            serde_json::from_value::<std::collections::BTreeMap<String, String>>(p)
-                .map_err(|_| crate::zygote::warn_malformed_policy_tags_once("the raw-body peek"))
-                .ok()
+        .map(|p| {
+            serde_json::from_value::<std::collections::BTreeMap<String, String>>(p).unwrap_or_else(
+                |_| {
+                    crate::zygote::warn_malformed_policy_tags_once("the raw-body peek");
+                    std::collections::BTreeMap::new()
+                },
+            )
         })
         .or_else(|| {
             (!caller_authorized_trusted || path == "/mcp").then(std::collections::BTreeMap::new)
@@ -573,6 +582,30 @@ mod tests {
             assert_eq!(super::inbound_policy_from_body(&absent, true, "/eval"), None);
             assert_eq!(super::inbound_policy_from_body(&absent, true, "/mcp"), Some(empty.clone()));
             assert_eq!(super::inbound_policy_from_body(&absent, false, "/eval"), Some(empty.clone()));
+        }
+    }
+
+    /// A PRESENT `policy_tags` that is not a string-to-string map installs the empty policy
+    /// for every caller, a trusted non-`/mcp` one included: never the process default.
+    /// All-or-nothing, so a mixed map loses its valid half too.
+    #[test]
+    fn malformed_policy_tags_install_the_empty_policy() {
+        let key = crate::zygote::REQUEST_POLICY_KEYS[0];
+        let empty = std::collections::BTreeMap::<String, String>::new();
+        for tags in [
+            format!(r#"{{"{key}":3}}"#),
+            format!(r#"{{"{key}":"A.b","depth":3}}"#),
+            "[]".to_string(),
+            r#""x""#.to_string(),
+        ] {
+            let body = format!(r#"{{"request":{{}},"policy_tags":{tags}}}"#).into_bytes();
+            for (trusted, path) in [(true, "/eval"), (true, "/mcp"), (false, "/eval")] {
+                assert_eq!(
+                    super::inbound_policy_from_body(&body, trusted, path),
+                    Some(empty.clone()),
+                    "policy_tags {tags} (trusted {trusted}, {path}) must install the empty policy"
+                );
+            }
         }
     }
 
