@@ -1245,7 +1245,8 @@ pub(crate) fn store_csimp_observation_bytes(
     };
     // The key does not bind the trust domain, so read a refusal before staging (see
     // `TurboStore::publish_would_be_refused`): staged bytes no row points at are GC's.
-    if store.publish_would_be_refused(lease.action_key(), trust_domain)? {
+    // A failed read stages anyway and lets the publish decide (`refusal_foreseen`).
+    if super::refusal_foreseen(store.publish_would_be_refused(lease.action_key(), trust_domain), lease.action_key()) {
         return Ok(false);
     }
     let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;

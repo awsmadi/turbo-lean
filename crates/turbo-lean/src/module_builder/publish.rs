@@ -5327,7 +5327,7 @@ pub(super) fn read_consistent_module_cas_blobs_locked(
 /// publish's own upsert decides either way, so a failed read (a busy store under
 /// concurrent builders, say) warns and reads as no refusal instead of failing the build.
 /// Every site that reads the refusal before staging goes through here.
-pub(super) fn refusal_foreseen(read: Result<bool>, action_key: &str) -> bool {
+pub(crate) fn refusal_foreseen(read: Result<bool>, action_key: &str) -> bool {
     match read {
         Ok(refused) => refused,
         Err(e) => {

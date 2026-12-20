@@ -1878,9 +1878,12 @@ impl OutputTxn {
 }
 
 /// Publishes `target`'s Lake link under `key` when its inputs did not change while Lake linked it.
-/// Answers whether the link was recorded in the worktree: a publish refused over a trusted
-/// row still records it (its worktree rows land), so only a degrade refusal, which the bare
-/// hex exe-link key never meets, reads `false` among the publisher's answers.
+/// Answers whether the link was recorded in the worktree. It reads `false` when the link
+/// is not cacheable here (no linked paths, or a closure that moved), when the store already
+/// shows the publish would be refused (the exe-link key does not bind the trust domain, so
+/// a trusted row can hold it; nothing is staged then), and on a degrade refusal, which the
+/// bare hex exe-link key never meets. A refusal the pre-read did not see still records the
+/// link, since its worktree rows land.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn publish_linked_executable(
     store: &mut TurboStore, canon_dir: &Path, project_name: &str, cfg: &crate::module_builder::ProjectConfig, toolchain: &str,
@@ -1890,6 +1893,7 @@ pub(super) fn publish_linked_executable(
     let _fresh = ExeTxnHashScope::enter();
     let Some(paths) = linked_executable_paths(cfg, target)? else { return Ok(false) };
     if !executable_closure_is_fresh(canon_dir, cfg, std::slice::from_ref(target)) { return Ok(false); }
+    if crate::module_builder::refusal_foreseen(store.publish_would_be_refused(key, domain), key) { return Ok(false); }
     let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
     let (outputs, reg_blobs) = stage_lake_build_outputs(store, canon_dir, Some(cfg), None, Some(&paths), trusted_audit, None)?;
     let staged: std::collections::BTreeSet<PathBuf> = outputs.iter().map(|o| canon_dir.join(&o.rel_path)).collect();
@@ -2464,8 +2468,10 @@ fn run_build(
         let link: Vec<_> = misses.iter().map(|(t, _)| t.clone()).collect();
         link_resolved_executables(&link)?;
         for (t, key) in misses.iter().filter_map(|(t, k)| Some((t, k.as_ref()?))) {
-            if let Err(e) = publish_linked_executable(store, &canon_dir, &project_name, cfg, &toolchain, key, t, &effective_trust_domain, pin_level, trusted_audit) {
-                eprintln!("[turbo-lean] executable `{}` linked but not cached: {e:#}", t.lake_spec);
+            match publish_linked_executable(store, &canon_dir, &project_name, cfg, &toolchain, key, t, &effective_trust_domain, pin_level, trusted_audit) {
+                Ok(true) => {}
+                Ok(false) => eprintln!("[turbo-lean] executable `{}` linked but not cached: its link is not cacheable here, or the store refuses the publish", t.lake_spec),
+                Err(e) => eprintln!("[turbo-lean] executable `{}` linked but not cached: {e:#}", t.lake_spec),
             }
         }
         Ok(restored)
@@ -2586,6 +2592,15 @@ fn run_build(
                 if local_only || has_out_of_tree_dep_build_dir(&canon_dir) {
                     break 'stage (Vec::new(), String::new(), 0usize);
                 }
+                // A publish the store already shows it would refuse stages nothing: its
+                // bytes would sit in the CAS with no row pointing at them until GC.
+                // (`TurboStore::publish_would_be_refused`; a failed read stages anyway.)
+                if crate::module_builder::refusal_foreseen(
+                    store.publish_would_be_refused(&action_key, &effective_trust_domain),
+                    &action_key,
+                ) {
+                    break 'stage (Vec::new(), String::new(), 0usize);
+                }
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
                 let selected = (!targets.is_empty()).then_some(build_report.staged_target_paths.as_slice());
                 let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir, Some(cfg), explicit_dag.as_ref(), selected, trusted_audit, None)?;
@@ -2603,9 +2618,9 @@ fn run_build(
                 // The resolver persists the raw env itself; publishing the SERVED map here
                 // would cache the caller's merged LEAN_PATH under the project's own key.
                 // A refusal published no action, so the report says nothing was published, in
-                // the same empty spelling as the skip paths above. An untrusted run refused
-                // over a trusted row still recorded its worktree files, and the report counts
-                // them.
+                // the same empty spelling as the skip paths above. A run refused over a
+                // trusted row that landed after the pre-read still recorded its worktree
+                // files, and the report counts them.
                 let (manifest_hash, linked) = match store.publish_ingested_worktree_action(
                     lease_opt.as_ref(), &action_key, &toolchain, "module_full", &canon_dir, &project_name,
                     &reg_blobs, &outputs, dur_ms, &effective_trust_domain, pin_level, None,
