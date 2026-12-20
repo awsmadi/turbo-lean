@@ -4333,21 +4333,25 @@ fn certifying_audit_outcome(
     match parse_audit_modules_reply(out, mod_names) {
         Ok(reply) if !reply.used_sorry && reply.sorry_decls.is_empty() => Ok(reply),
         Ok(_) => Err(AuditCertification::Refused),
-        Err(_) if audit_reply_reached_verdict(out) => Err(AuditCertification::Refused),
+        Err(_) if audit_reply_refused(out) => Err(AuditCertification::Refused),
         Err(_) => Err(AuditCertification::Unfinished),
     }
 }
 
-/// Whether an auditor run produced a reply it stands behind (its JSON verdict line), as
-/// opposed to dying, timing out or printing nothing: what tells a refused certifying audit
-/// from an unfinished one.
-fn audit_reply_reached_verdict(out: &std::process::Output) -> bool {
+/// Whether an auditor run's own verdict line (its last JSON line) rejects: `ok` false, a
+/// violation, or a sorry reported. That tells a refused certifying audit from an unfinished
+/// one, a run that died, timed out, printed nothing, or printed a passing line and then
+/// failed (exited non-zero, was killed, or failed its diagnostics check). Only a rejection
+/// the auditor stated is a refusal, which the report then reads as sorry use, so a crash
+/// after a passing line is never reported as a sorry the decl does not have.
+fn audit_reply_refused(out: &std::process::Output) -> bool {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .rev()
         .map(str::trim)
         .find(|l| l.starts_with('{') && l.ends_with('}'))
-        .is_some_and(|l| serde_json::from_str::<ZygoteAuditModulesReply>(l).is_ok())
+        .and_then(|l| serde_json::from_str::<ZygoteAuditModulesReply>(l).ok())
+        .is_some_and(|r| !r.ok || !r.violations.is_empty() || r.used_sorry || !r.sorry_decls.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4459,7 +4463,8 @@ mod audited_shard_certify_gate_tests {
         assert_eq!(AuditedShardReport::default().certification, AuditCertification::NotAttempted);
     }
 
-    /// What tells a refused certifying audit from an unfinished one: a verdict line.
+    /// What tells a refused certifying audit from an unfinished one: a verdict line that
+    /// rejects. A passing line from a run that then failed is no refusal.
     #[cfg(unix)]
     #[test]
     fn a_refusal_reached_its_verdict_and_a_dead_run_did_not() {
@@ -4469,11 +4474,17 @@ mod audited_shard_certify_gate_tests {
             stderr: Vec::new(),
         };
         let refused = r#"{"ok":false,"audited":["M"],"violations":["sorryAx"]}"#;
-        assert!(audit_reply_reached_verdict(&out(1, refused)));
-        assert!(audit_reply_reached_verdict(&out(1, &format!("noise\n{refused}"))));
-        assert!(!audit_reply_reached_verdict(&out(137, "")));
-        assert!(!audit_reply_reached_verdict(&out(1, "PANIC at something")));
-        assert!(!audit_reply_reached_verdict(&out(1, "{not json}")));
+        assert!(audit_reply_refused(&out(1, refused)));
+        assert!(audit_reply_refused(&out(1, &format!("noise\n{refused}"))));
+        assert!(audit_reply_refused(&out(1, r#"{"ok":true,"audited":["M"],"violations":["v"]}"#)));
+        assert!(audit_reply_refused(&out(1, r#"{"ok":true,"audited":["M"],"used_sorry":true}"#)));
+        assert!(audit_reply_refused(&out(1, r#"{"ok":true,"audited":["M"],"sorry_decls":["M.t"]}"#)));
+        assert!(!audit_reply_refused(&out(137, "")));
+        assert!(!audit_reply_refused(&out(1, "PANIC at something")));
+        assert!(!audit_reply_refused(&out(1, "{not json}")));
+        let passed = r#"{"ok":true,"audited":["M"],"violations":[]}"#;
+        assert!(!audit_reply_refused(&out(1, passed)), "a passing line, then a non-zero exit");
+        assert!(!audit_reply_refused(&out(137, passed)), "a passing line, then a kill");
     }
 
     /// The certifying run of `CertifyThenDiagnose`: only a pass that reports no sorry
@@ -4505,6 +4516,10 @@ mod audited_shard_certify_gate_tests {
         let refused = r#"{"ok":false,"audited":["M"],"violations":["sorryAx"]}"#;
         assert_eq!(outcome(&out(1, refused)), Err(AuditCertification::Refused));
         assert_eq!(outcome(&out(137, "")), Err(AuditCertification::Unfinished));
+        // A run that printed a passing line and then failed never stated a rejection: it is
+        // unfinished, never a refusal the report would read as sorry use.
+        assert_eq!(outcome(&out(1, pass)), Err(AuditCertification::Unfinished));
+        assert_eq!(outcome(&out(137, pass)), Err(AuditCertification::Unfinished));
     }
 
     /// The single `Certifying` run passes only with no sorry reported, the rule
