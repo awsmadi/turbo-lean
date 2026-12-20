@@ -8648,7 +8648,7 @@ fn register_private_lake_packages(
     if pins.is_empty() {
         return Ok(());
     }
-    let file = ".lake/package-overrides.json";
+    let file = crate::module_builder::LAKE_PACKAGE_OVERRIDES_FILE;
     anyhow::ensure!(project.canonicalize()? != source.canonicalize()?,
         "Lake package overrides require a private snapshot");
     anyhow::ensure!(!source.join(file).try_exists()? && !source.join(file).is_symlink(),
@@ -26591,7 +26591,8 @@ end ParityNs
         let private = project.join(rel);
         assert!(!private.is_symlink() && !private.join(".git").exists());
         assert_eq!(fs::read_to_string(private.join("Dep.lean"))?, source);
-        let path = project.join(".lake/package-overrides.json");
+        let overrides_file = crate::module_builder::LAKE_PACKAGE_OVERRIDES_FILE;
+        let path = project.join(overrides_file);
         let pins = [("dep".to_owned(), private.clone(), rev.clone())];
         let register = || register_private_lake_packages(&project, &root, &pins);
         let saved = fs::read(&path)?;
@@ -26601,7 +26602,7 @@ end ParityNs
         std::os::unix::fs::symlink(&dep, &path)?;
         assert!(register().is_err());
         fs::remove_file(&path)?;
-        let host = root.join(".lake/package-overrides.json");
+        let host = root.join(overrides_file);
         fs::write(&host, "{}")?;
         assert!(register().is_err());
         fs::remove_file(&host)?;
@@ -26625,12 +26626,16 @@ end ParityNs
         fs::rename(original, project.join(".lake"))?;
         register()?;
         assert_eq!(fs::read(&path)?, saved);
+        // The trusted stock-lake guard passes the overrides the writer produced, as written.
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let snapshot_cfg = crate::module_builder::resolve_project_config_with_trust(&project, false)?;
+        crate::module_builder::ensure_trusted_stock_lake_may_load_workspace(&snapshot_cfg)?;
         stock_statement_build_with_trust(&project, None, false, false)?;
         assert!(project.join(".lake/build/lib/lean/App.olean").is_file());
         assert_eq!(fs::read_to_string(private.join("Dep.lean"))?, source);
         assert_eq!(fs::read_to_string(project.join("lake-manifest.json"))?, manifest);
         assert!(!private.join(".git").exists());
-        assert!(!root.join(".lake/package-overrides.json").exists());
+        assert!(!root.join(overrides_file).exists());
         assert!(!dep.join(".lake/build").exists());
         Ok(())
     }

@@ -9494,9 +9494,11 @@ pub(crate) fn apply_offline_lake_git_env<'a>(cmd: &'a mut Command, packages_dir:
 ///   even when its subdirectory is missing at HEAD. A repository that lacks the pinned commit
 ///   passes, since Lake would have to fetch it;
 /// - an entry of `.lake/package-overrides.json` other than a `path` entry onto the package
-///   directory the manifest gives the same name, read by the resolve: Lake applies that file over
-///   the manifest by name, and the resolve reads only the manifest. The file the trusted head
-///   snapshot writes, which points a pinned package at its private copy, has exactly that shape.
+///   directory the manifest gives the same name, read by the resolve, with that manifest entry's
+///   `configFile` and no other `manifestFile`: Lake applies that file over the manifest by name
+///   and loads the config file the override entry names, and the resolve reads only the manifest.
+///   The file the trusted head snapshot writes, which points a pinned package at its private copy
+///   and copies the manifest entry's other fields, has exactly that shape.
 ///
 /// Outside this guard: with no `lake-manifest.json`, Lake resolves the root's `require`s itself,
 /// so a `path` require loads a config the resolve never read (a Git or Reservoir `require` fails
@@ -9653,11 +9655,24 @@ fn checkout_lacks_commit(checkout: &Path, rev: &str) -> bool {
     git.output().is_ok_and(|out| out.status.code() == Some(1))
 }
 
+/// Lake's optional string field `key` of a JSON entry: absent or `null` reads as `None`, a
+/// string as itself, and anything else as `Err`.
+fn optional_str_field(entry: &serde_json::Value, key: &str) -> std::result::Result<Option<String>, ()> {
+    match entry.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(()),
+    }
+}
+
 /// Every entry of [`LAKE_PACKAGE_OVERRIDES_FILE`] is a `path` entry onto the package directory
-/// the manifest gives the same name, and the resolve read that directory (one of `roots`). Lake
-/// applies the file over the manifest's entries by name, so any other entry would make Lake load
-/// a package, a revision of one, or another package's tree under its name, which the resolve
-/// never read as that package.
+/// the manifest gives the same name, the resolve read that directory (one of `roots`), and the
+/// entry names the same `configFile` as the manifest's entry, and no `manifestFile` other than
+/// the manifest entry's. Lake applies the file over the manifest's entries by name and loads the
+/// config the override entry names (Lake 4.37, `Workspace.materializeDeps` and
+/// `MaterializedDep.configFile`), so any other entry would make Lake load a package, a revision
+/// of one, another package's tree under its name, or another config file in the read
+/// directory, none of which the resolve read as that package.
 fn ensure_package_overrides_name_read_packages(cfg: &ProjectConfig, roots: &HashSet<&Path>) -> Result<()> {
     let file = cfg.root_pkg.pkg_root.join(LAKE_PACKAGE_OVERRIDES_FILE);
     let refuse = |what: String| {
@@ -9677,22 +9692,46 @@ fn ensure_package_overrides_name_read_packages(cfg: &ProjectConfig, roots: &Hash
     let Some(entries) = val.get("packages").and_then(|v| v.as_array()) else {
         return Err(refuse("which hold no `packages` list the gate can read; remove the file".to_string()));
     };
+    // The manifest's own entries, read as Lake reads them, for the `manifestFile` an override
+    // may repeat; the resolved entries keep no such field.
+    let manifest_entries: Vec<serde_json::Value> = fs::read_to_string(cfg.root_pkg.pkg_root.join("lake-manifest.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("packages").and_then(|p| p.as_array()).cloned())
+        .unwrap_or_default();
     for entry in entries {
         let raw_name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let override_dir = (entry.get("type").and_then(|v| v.as_str()) == Some("path"))
             .then(|| entry.get("dir").and_then(|v| v.as_str()))
             .flatten()
             .and_then(|d| canonicalize_dir_cached(&cfg.root_pkg.pkg_root.join(d)));
-        let manifest_dir = manifest_entry_names(raw_name)
-            .and_then(|(_, name)| cfg.manifest_packages.iter().find(|mp| mp.name == name))
-            .and_then(|mp| canonicalize_dir_cached(&mp.dir));
+        let manifest_entry = manifest_entry_names(raw_name)
+            .and_then(|(_, name)| cfg.manifest_packages.iter().find(|mp| mp.name == name));
+        let manifest_dir = manifest_entry.and_then(|mp| canonicalize_dir_cached(&mp.dir));
         let vouched = matches!(
             (&override_dir, &manifest_dir),
             (Some(o), Some(m)) if o == m && roots.contains(o.as_path())
         );
-        if !vouched {
+        let Some(mp) = manifest_entry.filter(|_| vouched) else {
             return Err(refuse(format!(
                 "whose entry `{raw_name}` is not a `path` entry onto the package directory the manifest gives that name, the only override the gate can vouch for; remove the entry"
+            )));
+        };
+        let same_config = optional_str_field(entry, "configFile").is_ok_and(|c| c == mp.config_file);
+        let same_manifest_file = match optional_str_field(entry, "manifestFile") {
+            Ok(None) => true,
+            Ok(Some(file)) => manifest_entries
+                .iter()
+                .filter(|m| {
+                    m.get("name").and_then(|n| n.as_str()).and_then(manifest_entry_names).map(|(_, n)| n).as_ref()
+                        == Some(&mp.name)
+                })
+                .any(|m| optional_str_field(m, "manifestFile") == Ok(Some(file.clone()))),
+            Err(()) => false,
+        };
+        if !(same_config && same_manifest_file) {
+            return Err(refuse(format!(
+                "whose entry `{raw_name}` names a `configFile` or `manifestFile` other than the manifest's entry for that package, so Lake would read a file the resolve never read; remove the entry"
             )));
         }
     }
@@ -16727,9 +16766,11 @@ mod tests {
 
     /// Lake applies `.lake/package-overrides.json` over the manifest by name, and the resolve reads
     /// only the manifest. The trusted stock-lake guard lets an override stand only as a `path`
-    /// entry onto the package directory the manifest gives the same name, which is the shape the
-    /// trusted head snapshot writes for a private copy, and refuses every other entry (another
-    /// read package's directory under that name included) and a file it cannot parse.
+    /// entry onto the package directory the manifest gives the same name, with the manifest
+    /// entry's config file and no other manifest file, which is the shape the trusted head
+    /// snapshot writes for a private copy. It refuses every other entry (another read package's
+    /// directory under that name, and another config file in the read directory, included) and a
+    /// file it cannot parse.
     #[test]
     fn trusted_stock_lake_refuses_a_package_override_onto_an_unread_package() -> Result<()> {
         let _env_lock = crate::pack::tests::env_test_lock()
@@ -16755,23 +16796,53 @@ mod tests {
         )?;
         let other_rev = "3".repeat(40);
         let elsewhere_dir = elsewhere.display().to_string();
-        for (shape, packages) in [
+        fs::write(fx.otherdep_dir.join("Evil.lean"), "import Lake\nopen Lake DSL\npackage «otherdep»\n")?;
+        let read_dir = ".lake/packages/otherdep";
+        let not_vouched = "the only override the gate can vouch for";
+        let other_file = "names a `configFile` or `manifestFile` other than the manifest's entry";
+        for (shape, name, expected, packages) in [
             (
                 "a path entry onto a package the resolve never read",
+                "otherdep",
+                not_vouched,
                 serde_json::json!([{"type": "path", "name": "otherdep", "dir": elsewhere_dir, "inherited": false}]),
             ),
             (
                 "a git entry",
+                "otherdep",
+                not_vouched,
                 serde_json::json!([{"type": "git", "name": "otherdep", "url": "https://example.invalid/otherdep.git", "rev": other_rev, "inherited": false}]),
             ),
-            ("a path entry with no directory", serde_json::json!([{"type": "path", "name": "otherdep", "inherited": false}])),
+            ("a path entry with no directory", "otherdep", not_vouched, serde_json::json!([{"type": "path", "name": "otherdep", "inherited": false}])),
             (
                 "a path entry onto another read package's directory",
+                "otherdep",
+                not_vouched,
                 serde_json::json!([{"type": "path", "name": "otherdep", "dir": ".lake/packages/recip", "inherited": false}]),
             ),
             (
                 "a path entry under a name the manifest does not list",
-                serde_json::json!([{"type": "path", "name": "nobody", "dir": ".lake/packages/otherdep", "inherited": false}]),
+                "nobody",
+                not_vouched,
+                serde_json::json!([{"type": "path", "name": "nobody", "dir": read_dir, "inherited": false}]),
+            ),
+            (
+                "a path entry onto the read directory naming another config file",
+                "otherdep",
+                other_file,
+                serde_json::json!([{"type": "path", "name": "otherdep", "dir": read_dir, "configFile": "Evil.lean", "inherited": false}]),
+            ),
+            (
+                "a path entry onto the read directory with a config file that is not a string",
+                "otherdep",
+                other_file,
+                serde_json::json!([{"type": "path", "name": "otherdep", "dir": read_dir, "configFile": 7, "inherited": false}]),
+            ),
+            (
+                "a path entry onto the read directory naming a manifest file the manifest entry does not",
+                "otherdep",
+                other_file,
+                serde_json::json!([{"type": "path", "name": "otherdep", "dir": read_dir, "manifestFile": "other-manifest.json", "inherited": false}]),
             ),
         ] {
             write(packages)?;
@@ -16780,12 +16851,25 @@ mod tests {
                 Err(e) => format!("{e:#}"),
             };
             assert!(
-                err.contains(LAKE_PACKAGE_OVERRIDES_FILE)
-                    && (err.contains("`otherdep`") || err.contains("`nobody`"))
-                    && err.contains("the only override the gate can vouch for"),
+                err.contains(LAKE_PACKAGE_OVERRIDES_FILE) && err.contains(&format!("`{name}`")) && err.contains(expected),
                 "{shape}: {err}"
             );
         }
+        // The manifest entry names a config file and the override names none: Lake would take its
+        // default for the override, which need not be the file the resolve read. Naming the same
+        // file passes.
+        let mut named = cfg.clone();
+        for mp in named.manifest_packages.iter_mut().filter(|mp| mp.name == "otherdep") {
+            mp.config_file = Some("lakefile.lean".to_string());
+        }
+        write(serde_json::json!([{"type": "path", "name": "otherdep", "dir": read_dir, "inherited": false}]))?;
+        let err = match ensure_trusted_stock_lake_may_load_workspace(&named) {
+            Ok(()) => panic!("trusted stock lake must refuse an override that drops the manifest entry's config file"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("`otherdep`") && err.contains(other_file), "{err}");
+        write(serde_json::json!([{"type": "path", "name": "otherdep", "dir": read_dir, "configFile": "lakefile.lean", "inherited": false}]))?;
+        ensure_trusted_stock_lake_may_load_workspace(&named)?;
         fs::write(&overrides, "{ not json")?;
         let err = match ensure_trusted_stock_lake_may_load_workspace(&cfg) {
             Ok(()) => panic!("trusted stock lake must refuse an overrides file it cannot parse"),
