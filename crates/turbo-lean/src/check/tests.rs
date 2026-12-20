@@ -7291,57 +7291,103 @@ fn remote_for_kernel_drops_the_remote_before_any_arm() {
     );
 }
 
-/// The `--allow-sorry` decl arm's audit gate, pinned as a predicate (the integration cell
-/// below exercises the wiring only where Lean is installed). A storable decl runs its
-/// strict check first and never a second audit. Any other decl runs the modulo check
-/// first, and the strict audit follows only when the decl's own text holds no sorry and the
-/// modulo run passed with no sorry reported in its closure. A modulo failure or a reported
-/// sorry ends the check after one run. The audit starts a budget of its own, so the modulo
-/// run cannot leave it too little: an audit that ran out of a spent budget would read as
-/// unfinished and leave a decl unaudited that its own budget could audit.
+/// The `--allow-sorry` decl arm's decision table, end to end: what runs after the strict
+/// check, and the answer every combination of outcomes gives. The integration cell below
+/// exercises the wiring only where Lean is installed; this pins the table itself.
+/// Columns: the strict outcome (the sorry-caused gate is its `RefusedForSorry` row), the
+/// modulo route's outcome, and the one certifiability predicate. A strict pass is the
+/// answer only for a certifiable decl; every modulo run after a strict run gets a budget
+/// of its own; a strict refusal, once reached, is sorry in the closure whatever a later run
+/// does; a strict failure that is not sorry-caused, or a strict timeout, fails the check in
+/// one run.
 #[test]
-fn allow_sorry_decl_arm_audits_an_unstorable_decl_only_after_a_clean_modulo_pass_with_its_own_budget() {
-    use super::single_decl::{decl_strict_audit_due, followup_run_budget_ms};
-    assert!(
-        decl_strict_audit_due(false, false, true),
-        "control: an unstorable decl whose closure the modulo run found clean is audited"
-    );
-    assert!(!decl_strict_audit_due(true, false, true), "a storable decl ran its strict check first: no second audit");
-    assert!(!decl_strict_audit_due(false, false, false), "a modulo failure or a reported sorry: one run");
-    assert!(!decl_strict_audit_due(false, true, true), "a sorry in the decl's own text: one run");
-    assert!(!decl_strict_audit_due(true, true, false));
+fn allow_sorry_decl_decision_table() {
+    use super::single_decl::{
+        allow_sorry_decl_answer, allow_sorry_modulo_run, DeclAnswer, ModuloOutcome, ModuloRun,
+        StrictOutcome,
+    };
+    use crate::zygote::AuditCertification as Cert;
+    use ModuloOutcome as M;
+    use StrictOutcome as S;
 
-    let budget_ms = 10_000;
-    let long_ago = std::time::Instant::now()
-        .checked_sub(std::time::Duration::from_secs(60))
-        .expect("the clock reaches a minute back");
-    assert_eq!(
-        crate::zygote::remaining_timeout_ms(Some(budget_ms), long_ago),
-        0,
-        "control: a run past its budget has nothing left on that budget"
-    );
-    // The fresh budget starts inside the call, so a scheduling pause between that start and
-    // its read can take a few ms off it; half the budget is far from both answers.
-    let fresh = followup_run_budget_ms(Some(budget_ms));
-    assert!(
-        fresh > budget_ms / 2 && fresh <= budget_ms,
-        "the strict check after the modulo run gets a budget of its own: {fresh}"
-    );
+    let answer = |status, used_sorry, sorry_unaudited, stored, uncertified| DeclAnswer {
+        status,
+        used_sorry,
+        sorry_unaudited,
+        stored,
+        uncertified,
+    };
+    let verified = answer("theorem_verified", false, false, true, false);
+    let found = answer("verified_modulo_sorry", true, false, false, false);
+    let unaudited = answer("verified_modulo_sorry", false, true, false, false);
+    let uncertified = answer("verified_modulo_sorry", false, true, false, true);
+
+    assert_eq!(allow_sorry_modulo_run(S::Passed), ModuloRun::None);
+    assert_eq!(allow_sorry_modulo_run(S::NotRunOwnSorry), ModuloRun::OnRunBudget);
+    for strict in [S::RefusedForSorry, S::Unfinished] {
+        assert_eq!(allow_sorry_modulo_run(strict), ModuloRun::OnOwnBudget, "{strict:?}: a post-strict run has its own budget");
+    }
+    for strict in [S::RefusedOther, S::TimedOut] {
+        assert_eq!(allow_sorry_modulo_run(strict), ModuloRun::FailWithStrictReply, "{strict:?}: one run");
+    }
+
+    let audited = |certification| M::Audited { certification, sorry: false };
+    let rows: &[(StrictOutcome, ModuloOutcome, bool, DeclAnswer, &str)] = &[
+        (S::Passed, M::NotRun, true, verified, "a certifiable strict pass verifies and is stored, one run"),
+        (S::Passed, M::NotRun, false, unaudited, "a strict pass outside the predicate certifies nothing"),
+        (S::RefusedForSorry, M::Passed { sorry: true }, true, found, "the closure's sorry, two runs"),
+        (S::RefusedForSorry, M::Passed { sorry: false }, true, found, "the refusal is the sorry the modulo reply did not name"),
+        (S::RefusedForSorry, audited(Cert::NotAttempted), true, found, "a reached refusal survives the modulo route's import failure"),
+        (S::Unfinished, M::Passed { sorry: false }, true, uncertified, "an unfinished strict check certifies nothing"),
+        (S::Unfinished, M::Passed { sorry: false }, false, unaudited, "outside the predicate it is policy, not uncertified"),
+        (S::Unfinished, M::Passed { sorry: true }, true, found, "a reported sorry"),
+        (S::Unfinished, audited(Cert::Certified), true, verified, "a certifying audit stands in"),
+        (S::Unfinished, audited(Cert::Certified), false, unaudited, "only for a certifiable decl"),
+        (S::Unfinished, audited(Cert::Refused), true, found, "a certifying refusal is sorry"),
+        (S::Unfinished, audited(Cert::Unfinished), true, uncertified, "no verdict anywhere"),
+        (S::NotRunOwnSorry, M::Passed { sorry: true }, false, found, "the decl's own sorry"),
+        (S::NotRunOwnSorry, M::Passed { sorry: false }, false, found, "the decl's own sorry, unnamed by the reply"),
+        (S::NotRunOwnSorry, audited(Cert::NotAttempted), false, found, "the decl's own sorry through the audit"),
+    ];
+    for (strict, modulo, certifiable, want, why) in rows {
+        assert_eq!(
+            allow_sorry_decl_answer(*strict, *modulo, *certifiable),
+            *want,
+            "{why}: {strict:?} x {modulo:?} x certifiable={certifiable}"
+        );
+    }
 }
 
-/// The `--allow-sorry` decl status: `theorem_verified` only after a certifying verdict (a
-/// strict or certifying-audit pass) with no sorry found. Without one (no strict check in the
-/// file, or a strict check that crashed, timed out or failed its import) the decl reads
-/// `verified_modulo_sorry` with its sorry unaudited, never a claimed sorry; a found sorry
-/// reads `verified_modulo_sorry`. A predicate cell: the call site passes the arm's
-/// `certified` (green-by-design at the integration level; a strict crash is not built here).
+/// The certifiability predicate is computed by the host from the source text of the file
+/// and of the decl's cone, never from a zygote reply: the worker exempts an in-file
+/// `:= sorry` lemma as a host stub in both the strict and the modulo run, so no reply names
+/// that lemma's sorry, and only the cone text can. A decl that uses such a lemma is
+/// therefore not certifiable; a clean decl beside a sorry sibling it does not use is; a
+/// decl beside a non-sorry blocking item is not (the plain path decides that file in the
+/// compiled-module audit). A clean file is the control.
 #[test]
-fn allow_sorry_decl_status_claims_theorem_verified_only_after_a_strict_check() {
-    use super::single_decl::allow_sorry_decl_status;
-    assert_eq!(allow_sorry_decl_status(false, true), ("theorem_verified", false), "control: certified, no sorry");
-    assert_eq!(allow_sorry_decl_status(false, false), ("verified_modulo_sorry", true), "no certifying verdict: unaudited");
-    assert_eq!(allow_sorry_decl_status(true, true), ("verified_modulo_sorry", false), "a found sorry");
-    assert_eq!(allow_sorry_decl_status(true, false), ("verified_modulo_sorry", false), "a found sorry is not unaudited");
+fn allow_sorry_decl_certifiability_reads_the_cone_source() -> Result<()> {
+    use super::single_decl::{build_cone_scoped_decl_audit_source, decl_certifiable};
+    let cell = |src: &str, decl: &str| -> Result<(bool, String)> {
+        let split = crate::splitter::split_lean_source(src, &[]);
+        let idx = crate::splitter::find_decl_shard_index(&split.shards, decl)?.context("decl shard")?;
+        let cone = build_cone_scoped_decl_audit_source(src, &split.shards[idx]);
+        Ok((decl_certifiable(&split.hygiene, &cone), cone))
+    };
+    let (clean, _) = cell("theorem clean_thm : 2 + 2 = 4 := rfl\n", "clean_thm")?;
+    assert!(clean, "control: a clean file is certifiable");
+    let (uses, cone) = cell("theorem sib_bad : 1 = 1 := sorry\ntheorem uses_sib : 1 = 1 := sib_bad\n", "uses_sib")?;
+    assert!(cone.contains("sib_bad : 1 = 1 := sorry"), "control: the used lemma is in the cone: {cone}");
+    assert!(!uses, "a decl whose cone holds an in-file `:= sorry` lemma is not certifiable");
+    let (beside, cone) = cell("theorem sibling_bad : 1 = 2 := sorry\ntheorem sibling_ok : 2 + 2 = 4 := rfl\n", "sibling_ok")?;
+    assert!(!cone.contains("sorry"), "control: an unused sorry sibling is outside the cone: {cone}");
+    assert!(beside, "a clean decl beside a sorry sibling it does not use is certifiable");
+    let (impl_by, _) = cell(
+        "def implF (n : Nat) : Nat := n\n@[implemented_by implF] def f (n : Nat) : Nat := n\ntheorem two : 2 + 2 = 4 := rfl\n",
+        "two",
+    )?;
+    assert!(!impl_by, "a file that is not clean modulo sorry certifies no decl here");
+    Ok(())
 }
 
 /// `check --decl --allow-sorry` stores a receipt only on a STRICT verdict, and reports the
@@ -7352,13 +7398,16 @@ fn allow_sorry_decl_status_claims_theorem_verified_only_after_a_strict_check() {
 /// strict check refuses it. Nothing may be stored, and the status may not read
 /// `theorem_verified`: the two checks differ only in `--allow-sorry`, so the refusal is sorry
 /// in the closure, attributed to the target because no reply names it. Only the strict check
-/// can see that hidden sorry. A storable decl runs the strict check first; a refusal is
-/// followed by the modulo run, which gives the status, so a decl that reaches the imported
-/// sorry'd lemma directly reads `verified_modulo_sorry` with the sorry found. A clean decl in
-/// a file that is not clean for certification (a sibling holds a sorry) cannot be stored,
-/// so its modulo run goes first, and its clean closure earns the strict audit:
-/// `theorem_verified` after the audit, still not stored. A clean decl in another file is the
-/// control that this test can see a store and a clean status at all.
+/// can see that hidden sorry. Every decl with no sorry in its own text runs the strict check
+/// first; a sorry-caused refusal is followed by the modulo run, which gives the status, so a
+/// decl that reaches the imported sorry'd lemma directly reads `verified_modulo_sorry` with
+/// the sorry found. A clean decl beside a sorry sibling it does not use is certifiable: one
+/// strict run verifies and stores it, and the next check serves the receipt. A clean decl
+/// that USES an in-file `:= sorry` lemma passes the strict check (the worker exempts that
+/// lemma as a host stub) but is not certifiable: it reads `verified_modulo_sorry` with its
+/// sorry unaudited, nothing is stored, and the file entrance stores and serves nothing for
+/// it either. A clean decl in another file is the control that this test can see a store
+/// and a clean status at all.
 #[test]
 fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
     let fixture_root = session_fixture_root();
@@ -7397,12 +7446,17 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
         &uses_bad_file,
         "import Dep.Helper\ntheorem uses_bad : helperBad 0 = helperBad 0 := rfl\n",
     )?;
-    // A clean decl in a file that is not clean for certification (a sibling holds a
-    // sorry): it cannot be stored, and its clean closure earns the strict audit.
+    // A clean decl beside a sorry sibling it does not use: certifiable, so stored.
     let sibling_file = proj.join("Mod/Sibling.lean");
     fs::write(
         &sibling_file,
         "theorem sibling_bad : 1 = 2 := sorry\ntheorem sibling_ok : 2 + 2 = 4 := rfl\n",
+    )?;
+    // A clean decl that uses an in-file `:= sorry` lemma: its strict pass certifies nothing.
+    let uses_sib_file = proj.join("Mod/UsesSib.lean");
+    fs::write(
+        &uses_sib_file,
+        "theorem sib_bad : 1 = 1 := sorry\ntheorem uses_sib : 1 = 1 := sib_bad\n",
     )?;
 
     let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
@@ -7491,14 +7545,32 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
         let sibling = check(&sibling_file, "sibling_ok")?;
         assert_eq!(
             sibling["status"], "theorem_verified",
-            "an unstorable decl whose clean closure passed the strict audit reads theorem_verified: {sibling}"
+            "a certifiable decl beside an unused sorry sibling verifies on its strict pass: {sibling}"
         );
-        assert_eq!(sibling["sorry_unaudited"], false, "the strict audit audited its sorry: {sibling}");
+        assert_eq!(sibling["sorry_unaudited"], false, "the strict pass audited its sorry: {sibling}");
         assert_eq!(clean["sorry_unaudited"], false, "control: a strict pass audited the sorry: {clean}");
         assert_eq!(sibling["used_sorry"], false, "no sorry is known, so none is claimed: {sibling}");
         assert_eq!(sibling["sorry_count"], 0, "and none is attributed: {sibling}");
-        assert_eq!(sibling["receipts_persisted"], false, "a file not clean for certification never stores: {sibling}");
+        assert_eq!(sibling["receipts_persisted"], true, "a certifiable strict pass is stored: {sibling}");
+        let sibling_hit = check(&sibling_file, "sibling_ok")?;
+        assert_eq!(sibling_hit["status"], "theorem_cache_hit", "the stored receipt serves with no run: {sibling_hit}");
+        let uses_sib = check(&uses_sib_file, "uses_sib")?;
+        assert_eq!(
+            uses_sib["status"], "verified_modulo_sorry",
+            "a strict pass over an exempted `:= sorry` lemma is no certification: {uses_sib}"
+        );
+        assert_eq!(uses_sib["sorry_unaudited"], true, "no check audited its cone's sorry: {uses_sib}");
+        assert_eq!(uses_sib["used_sorry"], false, "no reply names a sorry, so none is claimed: {uses_sib}");
+        assert_eq!(uses_sib["receipts_persisted"], false, "nothing is stored for it: {uses_sib}");
+        assert_eq!(uses_sib["receipts_persistence"], "not_due", "the miss is policy: {uses_sib}");
+        let uses_sib_key = uses_sib["shard_key"].as_str().context("uses_sib shard_key")?.to_string();
+        let uses_sib_again = check(&uses_sib_file, "uses_sib")?;
+        assert_eq!(uses_sib_again["status"], "verified_modulo_sorry", "and no receipt serves it later: {uses_sib_again}");
         drop(check);
+        assert!(
+            store.get_cached_action_no_hit_bump(&uses_sib_key, "trusted")?.is_none(),
+            "no trusted row for a decl whose cone holds a sorry"
+        );
         assert!(
             store.get_cached_action_no_hit_bump(&clean_key, "trusted")?.is_some(),
             "control: the clean decl's trusted row exists"
@@ -7543,6 +7615,19 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
                 .as_array()
                 .is_some_and(|d| d.iter().any(|n| n == "loopF_refl")),
             "{looped_whole}"
+        );
+        // The file entrance applies the same predicate: the decl that uses the in-file
+        // `:= sorry` lemma passes its strict check, is stored nowhere, and serves no hit on
+        // the next run.
+        let uses_sib_whole = check_file(&uses_sib_file)?;
+        assert_eq!(uses_sib_whole["status"], "verified_modulo_sorry", "{uses_sib_whole}");
+        assert_eq!(uses_sib_whole["clean_shards_cached"], 0, "no shard of that file is stored: {uses_sib_whole}");
+        let uses_sib_again = check_file(&uses_sib_file)?;
+        assert_eq!(uses_sib_again["shard_hits"], 0, "and serves no hit for it: {uses_sib_again}");
+        drop(check_file);
+        assert!(
+            store.get_cached_action_no_hit_bump(&uses_sib_key, "trusted")?.is_none(),
+            "the file entrance stores no trusted row for it either"
         );
         Ok(())
     }));

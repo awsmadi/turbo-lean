@@ -750,6 +750,68 @@ pub struct ZygoteEvalReply {
     pub race_fork_jobs: Option<usize>,
 }
 
+/// One error line a strict check writes for a sorry the modulo-sorry check tolerates: a head,
+/// a tail, and between them a declaration name when `names_a_decl`, else nothing.
+pub(crate) struct StrictSorryRefusalLine {
+    pub(crate) head: &'static str,
+    pub(crate) tail: &'static str,
+    pub(crate) names_a_decl: bool,
+}
+
+impl StrictSorryRefusalLine {
+    fn matches(&self, line: &str) -> bool {
+        match line.strip_prefix(self.head).and_then(|rest| rest.strip_suffix(self.tail)) {
+            Some(name) if self.names_a_decl => !name.is_empty() && !name.contains(['`', '\n']),
+            Some(name) => name.is_empty(),
+            None => false,
+        }
+    }
+}
+
+/// The worker's own lines for every sorry the modulo-sorry check tolerates and the strict
+/// check refuses (pinned against the worker source by
+/// `strict_sorry_refusal_lines_are_the_workers_own`). The modulo run differs from the strict
+/// one only in admitting `sorryAx` at three sites: a new declaration's axiom closure
+/// (`auditNewKernelDecls`), the partial/`_unsafe_rec` pairing audit (its strict line is the
+/// same as a genuine forgery's, so a forgery keyed here pays a second run that fails the
+/// same way), and the stubbed-prefix gate (which the modulo run replaces with a prefix
+/// sorry scan).
+pub(crate) const STRICT_SORRY_REFUSAL_LINES: [StrictSorryRefusalLine; 3] = [
+    StrictSorryRefusalLine {
+        head: "[TurboLean.KernelGate] declaration `",
+        tail: "` transitively depends on disallowed axiom `sorryAx`",
+        names_a_decl: true,
+    },
+    StrictSorryRefusalLine {
+        head: "[TurboLean.KernelGate] forged or unpaired _unsafe_rec/partial declaration `",
+        tail: "` is forbidden",
+        names_a_decl: true,
+    },
+    StrictSorryRefusalLine {
+        head: "[TurboLean.KernelGate] stubbed prefix holds a `sorry` theorem this check does not exempt",
+        tail: "",
+        names_a_decl: false,
+    },
+];
+
+/// Whether a strict check refused at its verdict for sorry alone: every error line is one
+/// of `STRICT_SORRY_REFUSAL_LINES`. A Lean diagnostic among them means the proof itself
+/// failed (its declaration still carries a synthetic sorry, so the axiom line can sit beside
+/// it), and no structured field tells the two apart: `used_sorry` and `sorry_decls` are
+/// filled only under `--allow-sorry`, and `target_axioms` holds `sorryAx` for a broken proof
+/// too. A missed sorry reads as a proof failure, which is loud.
+pub(crate) fn strict_refusal_is_sorry_caused(reply: &ZygoteEvalReply) -> bool {
+    !reply.ok
+        && reply.import_ok
+        && !reply.crashed
+        && !reply.timed_out
+        && !reply.errors.is_empty()
+        && reply
+            .errors
+            .iter()
+            .all(|e| STRICT_SORRY_REFUSAL_LINES.iter().any(|l| l.matches(e)))
+}
+
 /// Version of the host-side reply vetting (`StderrScan` + `mark_runtime_panic` + `decl_types`).
 /// Bump whenever a reply that an older host accepted could now be rejected, so persisted replies
 /// are not replayed.

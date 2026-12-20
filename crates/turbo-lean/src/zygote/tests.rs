@@ -13091,3 +13091,55 @@ exec '{real}' "$@"
             "a mixed map must read EMPTY (the peek's own all-or-nothing), never its valid half"
         );
     }
+
+    /// The three strict-refusal lines the sorry-caused gate admits are the worker's own,
+    /// pinned against its source: the line a new decl's `sorryAx` closure writes, the
+    /// partial/`_unsafe_rec` pairing audit's line (the one audit that admits `sorryAx` under
+    /// `--allow-sorry` beside the axiom gate), and the stubbed-prefix line the modulo run
+    /// replaces with a prefix sorry scan. A worker that rewords any of them fails here, at
+    /// build time, instead of reading a sorry-caused refusal as a proof failure at run time.
+    #[test]
+    fn strict_sorry_refusal_lines_are_the_workers_own() {
+        let worker = include_str!("../../../../lean/TurboLean/ZygoteWorker.lean");
+        let audit = include_str!("../../../../lean/TurboLean/ZygoteWorker/KernelAudit.lean");
+        let [axiom, partial, prefix] = &STRICT_SORRY_REFUSAL_LINES;
+        assert!(axiom.names_a_decl && partial.names_a_decl && !prefix.names_a_decl);
+        assert_eq!(axiom.tail, "` transitively depends on disallowed axiom `sorryAx`");
+        assert!(
+            audit.contains(&format!("{}{{name}}` transitively depends on disallowed axiom `{{ax}}`", axiom.head)),
+            "the axiom gate's line"
+        );
+        assert!(audit.contains(r#"Name.mkSimple ("sor" ++ "ryAx")"#), "the axiom the gate names");
+        assert!(audit.contains(&format!("{}{{name}}{}", partial.head, partial.tail)), "the partial pairing audit's line");
+        assert!(worker.contains(&format!("\"{}\"", prefix.head)), "the stubbed-prefix line");
+        assert!(prefix.tail.is_empty());
+    }
+
+    /// A strict refusal is sorry-caused only when it reached its verdict and every error
+    /// line is one of the three sorry lines. A Lean diagnostic beside them (a broken proof
+    /// also leaves a synthetic sorry in its closure), another axiom, a line with extra text,
+    /// or a reply with no error lines is not; a pass, a timeout, a crash and an import
+    /// failure are no refusal at all.
+    #[test]
+    fn strict_refusal_is_sorry_caused_only_on_the_sorry_lines() {
+        let [axiom, partial, prefix] = &STRICT_SORRY_REFUSAL_LINES;
+        let line = |l: &StrictSorryRefusalLine, name: &str| format!("{}{}{}", l.head, name, l.tail);
+        let refused = |errors: Vec<String>| ZygoteEvalReply { ok: false, import_ok: true, errors, ..Default::default() };
+        assert!(strict_refusal_is_sorry_caused(&refused(vec![line(axiom, "uses_bad")])), "control: an imported sorry");
+        assert!(strict_refusal_is_sorry_caused(&refused(vec![line(partial, "loopF"), line(axiom, "loopF._unsafe_rec")])));
+        assert!(strict_refusal_is_sorry_caused(&refused(vec![line(prefix, "")])));
+        let mismatch = "<zygote-decl>:3:2: error: type mismatch".to_string();
+        assert!(!strict_refusal_is_sorry_caused(&refused(vec![line(axiom, "t"), mismatch.clone()])), "a broken proof");
+        assert!(!strict_refusal_is_sorry_caused(&refused(vec![mismatch])));
+        let other_axiom = "[TurboLean.KernelGate] declaration `t` transitively depends on disallowed axiom `Classical.foo`";
+        assert!(!strict_refusal_is_sorry_caused(&refused(vec![other_axiom.to_string()])));
+        assert!(!strict_refusal_is_sorry_caused(&refused(vec![format!("{} extra", line(axiom, "t"))])));
+        assert!(!strict_refusal_is_sorry_caused(&refused(vec![line(axiom, "")])), "the decl slot is never empty");
+        assert!(!strict_refusal_is_sorry_caused(&refused(vec![format!("{} x", prefix.head)])));
+        assert!(!strict_refusal_is_sorry_caused(&refused(Vec::new())));
+        let sorry_only = vec![line(axiom, "t")];
+        assert!(!strict_refusal_is_sorry_caused(&ZygoteEvalReply { ok: true, ..refused(sorry_only.clone()) }));
+        assert!(!strict_refusal_is_sorry_caused(&ZygoteEvalReply { timed_out: true, ..refused(sorry_only.clone()) }));
+        assert!(!strict_refusal_is_sorry_caused(&ZygoteEvalReply { crashed: true, ..refused(sorry_only.clone()) }));
+        assert!(!strict_refusal_is_sorry_caused(&ZygoteEvalReply { import_ok: false, ..refused(sorry_only) }));
+    }

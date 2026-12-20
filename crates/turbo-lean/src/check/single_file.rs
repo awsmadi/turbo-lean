@@ -357,15 +357,26 @@ pub(super) fn check_single_file(
     }
     let cas_verify_started = Instant::now();
     let hygiene_strictly_clean = split.hygiene.is_clean_for_certification();
+    // The decl arm's one certifiability predicate (`single_decl::decl_certifiable`), applied
+    // per shard: the gate a receipt is served under and the gate a verify is stored under. A
+    // shard whose cone holds an in-file `:= sorry` decl passes the strict check with that
+    // decl exempt as a host stub, so its pass certifies nothing. A shard of a file that is
+    // not clean is certifiable only when the source is at hand to build its cone from.
+    let shard_certifiable = |shard: &splitter::TheoremShard, src: &str| {
+        hygiene_strictly_clean
+            || (!src.is_empty()
+                && super::single_decl::decl_certifiable(
+                    &split.hygiene,
+                    &super::single_decl::build_cone_scoped_decl_audit_source(src, shard),
+                ))
+    };
     for (idx, shard) in split.shards.iter().enumerate() {
         let shard_key = file_shard_keys[idx].clone();
         let client_att_key = &client_attested_keys[idx];
         let raw_present = cached_map.contains_key(&shard_key);
         let client_att_present = cached_map.contains_key(client_att_key);
         let hygiene_ok_for_hit = if allow_sorry {
-            hygiene_strictly_clean
-                || (split.hygiene.is_clean_modulo_sorry()
-                    && !shard_text_contains_sorry_or_admit(shard))
+            shard_certifiable(shard, src)
         } else {
             hygiene_strictly_clean
         };
@@ -478,6 +489,7 @@ pub(super) fn check_single_file(
             let mut policy_verified = 0usize;
             for (shard_key, shard) in &uncached_shards {
                 let shard_has_sorry = shard_text_contains_sorry_or_admit(shard);
+                let certifiable = shard_certifiable(shard, src);
                 let rooted_target = shard.rooted_name();
                 let single_set = HashSet::from([rooted_target.clone()]);
                 let shard_src_owned = if shard.shard_source.is_empty() {
@@ -534,6 +546,12 @@ pub(super) fn check_single_file(
                                 &strict_reply.decl_types,
                                 &expected_pair,
                             )?;
+                        }
+                        if !certifiable {
+                            // A strict pass outside the predicate certifies nothing: never
+                            // stored, and no sorry is known, so none is attributed.
+                            policy_verified += 1;
+                            continue;
                         }
                         clean_verified += 1;
                         if !degraded {
@@ -604,9 +622,14 @@ pub(super) fn check_single_file(
                     } else {
                         // A sorry-free shard reaches the modulo run only after a strict check
                         // that did not pass; one that refused at its verdict set
-                        // `this_used_sorry`, so this one never reached a verdict.
+                        // `this_used_sorry`, so this one never reached a verdict. Outside the
+                        // predicate a verdict would have certified nothing anyway: policy.
                         debug_assert!(strict_unfinished, "a sorry-free modulo pass follows only an unfinished strict check");
-                        uncertified_verified += 1;
+                        if certifiable {
+                            uncertified_verified += 1;
+                        } else {
+                            policy_verified += 1;
+                        }
                     }
                     for sd in mod_reply.sorry_decls {
                         if !file_sorry_decls.contains(&sd) {
@@ -646,11 +669,11 @@ pub(super) fn check_single_file(
                 }
 
                 if !shard_verified_modulo {
-                    // A shard with no sorry in its text runs the certifying audit first (no
-                    // `--allow-sorry`) and the diagnostic audit of the same compiled module
-                    // only when that does not pass; only a certifying pass may back a
-                    // receipt. A sorry-bearing shard takes the one diagnostic audit.
-                    let audit_mode = if shard_has_sorry {
+                    // A certifiable shard with no sorry in its text runs the certifying audit
+                    // first (no `--allow-sorry`) and the diagnostic audit of the same compiled
+                    // module only when that does not pass; only a certifying pass may back a
+                    // receipt. Any other shard takes the one diagnostic audit.
+                    let audit_mode = if shard_has_sorry || !certifiable {
                         crate::zygote::AuditSorryMode::Diagnostic
                     } else {
                         crate::zygote::AuditSorryMode::CertifyThenDiagnose
@@ -702,7 +725,11 @@ pub(super) fn check_single_file(
                         && audit_rep.certification != crate::zygote::AuditCertification::Refused
                         && !audit_rep.used_sorry
                         && audit_rep.sorry_decls.is_empty();
-                    if audit_clean && !audit_rep.certifies() {
+                    if audit_clean && !certifiable {
+                        // Verified with no sorry reported, outside the predicate: the
+                        // diagnostic audit certifies nothing. Never stored, nothing to blame.
+                        policy_verified += 1;
+                    } else if audit_clean && !audit_rep.certifies() {
                         // Verified with no sorry, but no certifying verdict: never stored, and
                         // nothing to blame, so the uncertified class. A clean shard runs
                         // `CertifyThenDiagnose`, whose certifying outcome is `Certified`,
