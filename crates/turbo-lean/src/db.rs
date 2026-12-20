@@ -1100,36 +1100,43 @@ fn begin_bulk_write<'a>(
     write_tx(conn)
 }
 
-/// The one rule every action publisher applies before its upsert: a TRUSTED publish keeps
-/// only the attestations of `action_key` that describe the row it writes, a trusted row
-/// whose output manifest is `manifest_hash`. It drops them when the row it replaces was
-/// not trusted (an earlier run's claims about outputs this publish replaces), when that
-/// row's output manifest differs, and when no row is under them at all. The native-peer
-/// borrow check reads a `module_full` row's attestations and joins them by action key
-/// alone, so a claim left over changed outputs would vouch for blobs it never saw. A
-/// trusted republish of the same outputs keeps them. The foreign key from `attestations`
-/// to `actions` refuses a claim with no row and cascades a deleted row's claims, so the
-/// last case needs a writer that bypassed it; the predicate does not rely on that.
+/// The one rule every action publisher applies before its upsert: a publish the upsert
+/// admits keeps only the attestations of `action_key` that describe the row it writes, a
+/// row of `trust_domain` whose output manifest is `manifest_hash`. It drops them when the
+/// row it replaces is of another domain (an untrusted run's claims under a trusted
+/// publish, say), when that row's output manifest differs, and when no row is under them
+/// at all. The native-peer borrow check reads a `module_full` row's attestations and joins
+/// them by action key alone, so a claim left over changed outputs would vouch for blobs it
+/// never saw. A republish of the same outputs in the same domain keeps them. The foreign
+/// key from `attestations` to `actions` refuses a claim with no row and cascades a deleted
+/// row's claims, so the last case needs a writer that bypassed it; the predicate does not
+/// rely on that.
 ///
 /// It runs inside the publish transaction, before the upsert: afterwards the prior row is
 /// gone (SQLite's RETURNING yields only the new values). The transaction is IMMEDIATE, so
-/// no writer can change the row in between, and the upsert always admits a trusted
-/// publish, so the replacement is certain. A publish that is not trusted drops nothing: the
-/// upsert may refuse it over a trusted row, whose claims must then survive.
+/// no writer can change the row in between. The upsert always admits a trusted publish,
+/// and admits any other only when no trusted row holds the key; a publish it will refuse
+/// drops nothing here, since the trusted row's claims must then survive.
 fn drop_stale_attestations_before_publish(
     tx: &rusqlite::Transaction<'_>,
     action_key: &str,
     manifest_hash: &str,
     trust_domain: &str,
 ) -> Result<()> {
-    if trust_domain != "trusted" {
+    if trust_domain != "trusted"
+        && tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM actions WHERE action_key = ?1 AND trust_domain = 'trusted')",
+            params![action_key],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
         return Ok(());
     }
     tx.execute(
         "DELETE FROM attestations WHERE action_key = ?1
            AND NOT EXISTS (SELECT 1 FROM actions WHERE action_key = ?1
-                             AND trust_domain = 'trusted' AND output_manifest_hash IS ?2)",
-        params![action_key, manifest_hash],
+                             AND trust_domain = ?3 AND output_manifest_hash IS ?2)",
+        params![action_key, manifest_hash, trust_domain],
     )?;
     Ok(())
 }
@@ -9848,6 +9855,44 @@ mod tests {
         )?;
         assert_eq!(manifest, "pack-manifest-b", "precondition: the import replaced A with B");
         assert_eq!(attestations(&store, "pack_changed")?, 0, "pack import: the claim about A must not survive onto B");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A publish that is not trusted, admitted because no trusted row holds its key, keeps
+    /// only the claims that describe the row it writes in its own domain, so an untrusted
+    /// republish of changed outputs drops the claim about the old ones. Control: an
+    /// untrusted republish of the same outputs keeps it. (A publish refused over a trusted
+    /// row keeps that row's claim: the test above.)
+    #[test]
+    fn untrusted_republish_of_changed_outputs_drops_the_claim() -> Result<()> {
+        let (dir, mut store) = tmp_store("untrusted_changed_outputs_attestation")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8]| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", "untrusted:ci", 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let (out_a, out_b) = (entry(b"untrusted-changed-a")?, entry(b"untrusted-changed-b")?);
+        let claims = |st: &TurboStore| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = 'untrusted_changed'", [], |r| r.get(0))?)
+        };
+        let publish = |st: &mut TurboStore, out: &BlobEntry| {
+            st.publish_ingested_worktree_action(
+                None, "untrusted_changed", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(out),
+                1, "untrusted:ci", 0, None,
+            )
+        };
+        assert!(publish(&mut store, &out_a)?.published().is_some(), "precondition: A lands");
+        store.record_attestation("untrusted_changed", "untrusted:ci", "turbo-lean-ci-gate", "test", &[], None)?;
+        assert!(publish(&mut store, &out_a)?.published().is_some());
+        assert_eq!(claims(&store)?, 1, "control: a same-outputs republish keeps the claim");
+        assert!(publish(&mut store, &out_b)?.published().is_some(), "B replaces A");
+        assert_eq!(claims(&store)?, 0, "the untrusted claim about A must not survive onto B");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
