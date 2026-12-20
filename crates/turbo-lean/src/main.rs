@@ -3303,6 +3303,45 @@ mod eval_gate_tests {
         );
     }
 
+    /// The githash-bound route end to end: a toolchain lib holding an `Init.olean` the
+    /// toolchain's own compiler stamped passes for the githash in that header, and the same
+    /// lib under another githash refuses. So a githash check that always fails (eval always
+    /// refused) fails the first half, and one that ignores the githash fails the second.
+    #[test]
+    fn a_stamped_toolchain_init_passes_only_for_its_githash() {
+        let root = scratch("stamped_init");
+        let tc_lib = root.join("tc/lib/lean");
+        std::fs::create_dir_all(&tc_lib).unwrap();
+        std::fs::write(tc_lib.join("Init.lean"), "prelude\n").unwrap();
+        // The spawn resolves `lean` through the env, so it runs under the env lock that
+        // every env-moving test holds.
+        let output = {
+            let _guard = pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::process::Command::new("lean")
+                .args(["-o", "Init.olean", "Init.lean"])
+                .current_dir(&tc_lib)
+                .output()
+                .expect("the toolchain's `lean` runs")
+        };
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let (_, githash) =
+            module_builder::read_olean_header_version_and_githash(&tc_lib.join("Init.olean"))
+                .expect("compiled Init.olean header");
+        let resolved = |gh: String| {
+            let lib = tc_lib.clone();
+            move || -> Result<(String, PathBuf)> { Ok((gh, lib)) }
+        };
+        // A prelude-less file: its one import is the implicit `Init`.
+        assert_eq!(gate(false, "#eval 1\n", resolved(githash.clone()), || Ok(None)), Ok(None));
+        let other = if githash.starts_with('0') { "1" } else { "0" }.repeat(40);
+        let reason = gate(false, "#eval 1\n", resolved(other), || Ok(None))
+            .expect_err("an `Init.olean` stamped with another githash is no builtin");
+        assert!(reason.contains("`Init` is not a builtin"), "{reason}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A pass hands back the caller's path the gate read and vetted, so the fallback
     /// evaluates on that value and nothing reads the environment a second time.
     #[test]
