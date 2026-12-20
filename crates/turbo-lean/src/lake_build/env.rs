@@ -1240,7 +1240,9 @@ fn resolve_env_tiers(
     // form fails outright instead of serving; it also gates both persists, so nothing
     // reaches either store unvalidated.
     let spawned = spawn_lake_env_with_pairs(canon_dir)?;
-    check_cache_form(&spawned.map)?;
+    // The rule's wording speaks of a cached env; this map was just spawned, so the context
+    // says whose check failed.
+    check_cache_form(&spawned.map).context("a fresh Lake env spawn failed its own cache-form check")?;
     // Served but never persisted when uncacheable (`SpawnedLakeEnv::cacheable`), so only a
     // cacheable spawn pays for the copy it persists, whose mint checks the map again.
     if spawned.cacheable {
