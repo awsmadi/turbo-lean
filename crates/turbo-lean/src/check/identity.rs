@@ -1889,14 +1889,24 @@ end Consumer
     /// reader path: it is absent from the binds, the cache gates and the joins.
     #[test]
     fn empty_extra_dir_confirms_like_no_extra_dir() {
-        let _guard = crate::pack::tests::env_test_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!(
-            "turbo_identity_empty_extra_e2e_{}",
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!(
+            "identity-empty-extra-{}",
             crate::pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir).unwrap();
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // The confirmations stage probes and cache identities under the staging root, so it
+        // is this test's own: the shared default root would keep them after the test.
+        let staging = dir.join("staging");
+        let _restore_staging = crate::pack::tests::ScopedEnvVar::set(
+            "TURBO_LEAN_STAGING_DIR",
+            staging.to_str().expect("the fixture root is UTF-8"),
+        );
         fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         let file = dir.join("M.lean");
         let src = "theorem target : True := trivial\n";
@@ -1915,7 +1925,10 @@ end Consumer
         )
         .expect("an empty extra dir confirms like no extra dir");
         assert_eq!(plain, with_empty);
-        fs::remove_dir_all(dir).unwrap();
+        assert!(
+            crate::shm_cache::identity_cache_dir().is_some_and(|d| d.starts_with(&staging)),
+            "control: the identity cache resolves under this test's own staging root"
+        );
     }
 
     /// The coarse cache must let a repeated confirmation of the same declaration resolve from
