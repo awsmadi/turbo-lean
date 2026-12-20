@@ -3130,9 +3130,16 @@ fn clean_pinned_git_checkout_in_scope(
             }
         }
     }
+    // `None`: Git could not be run on this checkout (no trusted Git, a command that could not be
+    // set up or spawned). That may pass on the next call, so it is never memoized and reads as not
+    // clean only for this call. `Some(false)` is Git's own answer (a refused gitlink, a failed
+    // listing, a moved HEAD, a dirty tree) and holds for the memo window.
     let computed = (|| -> Option<bool> {
+        // Set up the first command before any Git runs, so a Git that cannot be set up for this
+        // checkout reads as `None`, not as the gitlink check's refusal.
+        let mut rev_cmd = crate::trusted_tools::git_readonly_checkout(&canon).ok()?;
         let mut allowed_gitlinks: Vec<PathBuf> = Vec::new();
-        if crate::trusted_tools::reject_gitlinks_readonly(
+        if let Err(err) = crate::trusted_tools::reject_gitlinks_readonly(
             &canon,
             &[expected],
             Path::new("."),
@@ -3143,14 +3150,12 @@ fn clean_pinned_git_checkout_in_scope(
                 }
                 touches
             },
-        )
-        .is_err()
-        {
-            return Some(false);
+        ) {
+            // An I/O error means Git did not run; any other error is its refusal.
+            return if err.chain().any(|e| e.is::<std::io::Error>()) { None } else { Some(false) };
         }
         allowed_gitlinks.sort();
         allowed_gitlinks.dedup();
-        let mut rev_cmd = crate::trusted_tools::git_readonly_checkout(&canon).ok()?;
         let rev_out = rev_cmd
             .args([
                 "--no-optional-locks",
@@ -3227,7 +3232,10 @@ fn clean_pinned_git_checkout_in_scope(
         // A subDir must be a directory of the pinned commit: a gitignored directory or a file
         // there passes `git status` but is not covered by the pin.
         if let PinScope::SubDir { dir, .. } = scope {
-            let spec = format!("{expected}:{}", dir.to_str()?);
+            let Some(dir) = dir.to_str() else {
+                return Some(false);
+            };
+            let spec = format!("{expected}:{dir}");
             let mut tree_cmd = crate::trusted_tools::git_readonly_checkout(&canon).ok()?;
             let tree_out = tree_cmd
                 .args(["-C", &canon.to_string_lossy(), "cat-file", "-t", &spec])
@@ -3238,14 +3246,13 @@ fn clean_pinned_git_checkout_in_scope(
             }
         }
         Some(true)
-    })()
-    .unwrap_or(false);
-    if let Ok(mut guard) = memo.lock() {
+    })();
+    if let (Some(ok), Ok(mut guard)) = (computed, memo.lock()) {
         if current_memo_window() == window {
-            guard.insert(key, (window, computed));
+            guard.insert(key, (window, ok));
         }
     }
-    computed
+    computed.unwrap_or(false)
 }
 
 pub(super) fn spec_in_clean_git_pinned_manifest_package(
@@ -12278,11 +12285,11 @@ lean_lib Smoke where
     }
 
     /// Within one memo window a `subDir` verdict, the tree check included, is computed once per
-    /// checkout and pin: asking again for another module of the package runs no Git. A verdict
-    /// Git could not produce is never remembered as a pass.
+    /// checkout and pin: asking again for another module of the package runs no Git. When Git
+    /// could not be run there is no verdict, so nothing is memoized and the next call runs Git.
     #[cfg(unix)]
     #[test]
-    fn subdir_pinned_package_verdict_is_memoized_and_errors_are_not_passes() -> Result<()> {
+    fn subdir_pinned_package_verdict_is_memoized_unless_git_could_not_run() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -12307,6 +12314,26 @@ lean_lib Smoke where
             "a same-window subDir verdict must be served from the memo without running Git"
         );
 
+        // A Git that cannot be set up for the checkout (here, over a broken repository config)
+        // gives no verdict to keep: the call fails closed, and once the config is repaired the
+        // next call in the same window runs Git again and passes.
+        let fx = subdir_pin_fixture("memo_no_git", false, false)?;
+        let config = fx.repo.join(".git/config");
+        let good = fs::read(&config)?;
+        let mut broken = good.clone();
+        broken.extend_from_slice(b"[broken\n");
+        fs::write(&config, &broken)?;
+        assert!(
+            !subdir_pin_verdict(&fx, "lean"),
+            "a checkout Git cannot be run on must fail closed"
+        );
+        fs::write(&config, &good)?;
+        assert!(
+            subdir_pin_verdict(&fx, "lean"),
+            "a verdict Git could not produce must not be memoized, so the repaired checkout passes"
+        );
+
+        // An unreadable object store fails closed, and a new memo window reads Git again.
         let fx = subdir_pin_fixture("memo_err", false, false)?;
         let objects = fx.repo.join(".git/objects");
         let moved = fx.repo.join(".git/objects.moved");
@@ -12314,10 +12341,6 @@ lean_lib Smoke where
         assert!(
             !subdir_pin_verdict(&fx, "lean"),
             "an unreadable object store must fail closed"
-        );
-        assert!(
-            !subdir_pin_verdict(&fx, "lean"),
-            "a verdict that failed on a Git error must not be remembered as a pass"
         );
         fs::rename(&moved, &objects)?;
         reset_lake_inputs_tag_memo();
