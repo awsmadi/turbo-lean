@@ -9517,8 +9517,10 @@ pub(crate) fn offline_lake_packages_dirs(root: &Path, config_packages_dir: &Path
 /// [`apply_offline_lake_git_env`], and Lake reads the manifest as a lockfile, materializing only
 /// the entries a `require` reaches. So an entry with no repository is either never touched (a
 /// stale entry, or one behind a `meta if` that is off) or fails at fetch: Lake initializes an
-/// empty repository there and loads no config. It passes here. Four shapes need no transport,
-/// and each is refused:
+/// empty repository there and loads no config. It passes here, unless that directory resolves
+/// outside the manifest's packages directory (a symbolic link out of it, say): Git run there
+/// searches from the link's target, past the directories that bound its search, so it is
+/// refused. Four shapes need no transport, and each is refused:
 /// - a present package directory with no config: Lake can check a pinned revision out of that
 ///   directory's own Git objects and load a config the gate never classed;
 /// - a Git entry whose repository is present and holds the entry's revision but is not at it, or
@@ -9604,7 +9606,8 @@ fn manifest_entry_checkout(packages_dir: &Path, dir: &Path) -> Option<PathBuf> {
 /// A `subDir` entry is checked on its repository too: the subdirectory may be missing at HEAD
 /// and present at the pinned commit. When the repository lacks the commit, or there is none,
 /// Lake has to fetch, which the offline environment stops, and an entry no `require` reaches is
-/// never touched; that passes here.
+/// never touched; that passes here, unless the directory with no repository resolves outside
+/// the packages directory, where the packages directories do not bound Git's search.
 ///
 /// HEAD is read from the repository's Git files without running Git, and from trusted Git when
 /// those files do not resolve it ([`checkout_head_by_git`]); whether the repository holds the
@@ -9646,6 +9649,28 @@ fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, remedy: &st
             );
         };
         if matches!(fs::symlink_metadata(checkout.join(".git")), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            // Lake makes a repository in a present directory with no `.git` and runs Git
+            // there, and Git searches from where the directory really is. A directory that
+            // resolves outside the packages directory is past the ceilings that bound that
+            // search, so a repository above its target (the checkout of a linked worktree that
+            // holds it, say) is one the gate never checked.
+            if fs::symlink_metadata(&checkout).is_ok() {
+                let inside = match (fs::canonicalize(&checkout), fs::canonicalize(&packages_dir)) {
+                    (Ok(c), Ok(p)) => c.starts_with(&p) && c != p,
+                    _ => false,
+                };
+                if !inside {
+                    let _ = c_abi::verify_static_lake_config(true, true, false, false);
+                    anyhow::bail!(
+                        "Lake would materialize dependency `{}` in {}, which resolves to {} outside the manifest's packages directory {}, so Git run there searches past the directories that bound it; make {} a directory under the packages directory, or remove it: fail-closed static Lake config gate",
+                        mp.name,
+                        checkout.display(),
+                        fs::canonicalize(&checkout).map_or_else(|e| format!("nothing the gate can read ({e})"), |c| c.display().to_string()),
+                        packages_dir.display(),
+                        checkout.display()
+                    );
+                }
+            }
             continue;
         }
         let refuse = |what: String| {
@@ -16934,6 +16959,54 @@ mod tests {
         fs::write(&head, format!("{pinned}\n"))?;
         ensure_trusted_stock_lake_may_load_workspace(&nested)?;
         fs::remove_dir_all(fx.otherdep_dir.join(".git"))?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        Ok(())
+    }
+
+    /// A Git entry's directory with no `.git` gets a repository from Lake, and Git run there
+    /// searches from where the directory really is. One that is a symbolic link out of the
+    /// manifest's packages directory is refused, naming where it resolves: the packages
+    /// directories do not bound Git there, so a repository above the link's target is one the
+    /// gate never checked. Control: the same directory moved back under the packages directory
+    /// passes.
+    #[test]
+    fn trusted_stock_lake_refuses_a_git_entry_directory_linked_outside_the_packages_directory() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("linked-out")?;
+        fx.apply_env(&env_guard);
+        clear_p4_h1_in_process_memos_for_test();
+        clear_search_dir_canonical_memo();
+        let cfg = resolve_project_config_impl(&fx.proj, false, true)?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        let outside = fx.root.join("outside").join("otherdep");
+        fs::create_dir_all(fx.root.join("outside"))?;
+        fs::rename(&fx.otherdep_dir, &outside)?;
+        std::os::unix::fs::symlink(&outside, &fx.otherdep_dir)?;
+        clear_search_dir_canonical_memo();
+        let cfg = resolve_project_config_impl(&fx.proj, false, true)?;
+        let target = outside.canonicalize()?;
+        assert!(
+            cfg.dep_pkgs.iter().any(|p| p.pkg_root == target),
+            "premise: the resolve reads the dependency through the link"
+        );
+        let err = match ensure_trusted_stock_lake_may_load_workspace(&cfg) {
+            Ok(()) => panic!("a Git entry directory linked out of the packages directory must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("`otherdep`")
+                && err.contains(&target.display().to_string())
+                && err.contains("outside the manifest's packages directory")
+                && !err.contains(UNREAD_LAKE_PACKAGE_REMEDY),
+            "{err}"
+        );
+        fs::remove_file(&fx.otherdep_dir)?;
+        fs::rename(&outside, &fx.otherdep_dir)?;
+        clear_search_dir_canonical_memo();
+        let cfg = resolve_project_config_impl(&fx.proj, false, true)?;
         ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
         Ok(())
     }
