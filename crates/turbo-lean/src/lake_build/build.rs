@@ -2107,15 +2107,17 @@ impl BuildCoverage {
         crate::module_builder::ensure_caller_lean_path_utf8()?;
         let mut prefixes = Vec::new();
         let Some(raw) = crate::module_builder::raw_caller_lean_path_os() else { return Ok(prefixes) };
-        // The base is read only when a relative entry needs it, so an all-absolute value
-        // never fails on a base it does not use.
-        let relative: Vec<PathBuf> = crate::module_builder::split_lean_path_entries(&raw).filter(|p| p.is_relative()).collect();
-        if relative.is_empty() { return Ok(prefixes) }
+        // The base is read only when an entry needs it, so an all-absolute value never fails
+        // on a base it does not use. An empty segment needs one too: `split_lean_path_entries`
+        // drops it, but Lake and Lean keep it and read it against their cwd, so a value
+        // carrying one (a trailing `:`) fails closed on a bad base. It plans no prefix.
+        let entries: Vec<PathBuf> = std::env::split_paths(&raw).collect();
+        if entries.iter().all(|p| p.is_absolute()) { return Ok(prefixes) }
         let base = crate::module_builder::default_lean_path_anchor_cwd()?.ok_or_else(|| anyhow::anyhow!("relative LEAN_PATH requires a valid absolute caller cwd"))?;
         let resolve = |p: &Path| -> Result<Option<PathBuf>> {
             match p.canonicalize() { Ok(path) => Ok(Some(path)), Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None), Err(e) => Err(e.into()) }
         };
-        for dir in relative {
+        for dir in entries.into_iter().filter(|p| !p.as_os_str().is_empty() && p.is_relative()) {
             let caller = resolve(&base.join(&dir))?;
             for pkg in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs) {
                 anyhow::ensure!(resolve(&pkg.pkg_root.join(&dir))? == caller, "inconsistent LEAN_PATH prefix {} for package {}", dir.display(), pkg.name);
@@ -3301,9 +3303,12 @@ fn sourceless_root_lib_lean_oleans_fail_closed_for_toolchain_and_dep_pkgs() -> R
     res
 }
 
-/// The build plan's relative-prefix read takes the anchor base only when a relative entry
-/// needs it: under a scope whose cwd is relative, an all-absolute caller value plans with no
-/// prefixes, while a relative entry still fails closed.
+/// The build plan's relative-prefix read takes the anchor base only when an entry needs it:
+/// under a scope whose cwd is relative, an all-absolute caller value plans with no prefixes.
+/// A trailing `:` (an empty segment, which Lake and Lean read against their cwd) reaches the
+/// plan's own base read and fails closed with the bad scope named. A relative entry fails
+/// closed earlier, at the caller-value check the plan runs first
+/// (`ensure_caller_lean_path_utf8`), so its message is that check's, never the bad-scope one.
 #[cfg(test)]
 #[test]
 fn relative_prefixes_read_the_base_only_for_a_relative_entry() -> Result<()> {
@@ -3340,12 +3345,25 @@ fn relative_prefixes_read_the_base_only_for_a_relative_entry() -> Result<()> {
             "an all-absolute caller value needs no base, so a bad scope must not fail the plan"
         );
     }
+    let bad_scope = "the scoped caller cwd `rel/caller` is not an absolute path, so it cannot anchor an entry";
+    {
+        let _s = scope(format!("{}:", dir.join("abs-entry").display()));
+        let msg = format!(
+            "{:#}",
+            BuildCoverage::relative_prefixes(&cfg)
+                .expect_err("an empty segment under a bad scope must fail closed at the plan's base read")
+        );
+        assert!(msg.contains(bad_scope), "{msg}");
+    }
     let _s = scope("rel-entry".to_string());
     let msg = format!(
         "{:#}",
         BuildCoverage::relative_prefixes(&cfg)
             .expect_err("a relative caller entry under a bad scope must fail closed")
     );
-    assert!(msg.contains("absolute"), "{msg}");
+    assert!(
+        msg.contains("relative LEAN_PATH requires a valid absolute caller cwd") && !msg.contains(bad_scope),
+        "a relative entry must fail at the caller-value check, before the plan's base read: {msg}"
+    );
     Ok(())
 }
