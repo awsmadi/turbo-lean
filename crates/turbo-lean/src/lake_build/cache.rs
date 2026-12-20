@@ -2048,16 +2048,28 @@ pub(crate) fn shm_file_splits_dir(store: &TurboStore) -> PathBuf {
 // row set may persist"), not whether the best-effort write succeeded: callers key the
 // store put on it, and a serialization failure must not change what the store holds.
 
+/// The fields of one `st_` row, named at every call site: the two hex strings and the
+/// flag are positional nowhere, so a swap cannot compile (a swapped `src_blake3` would
+/// silently miss every read that filters on it).
+pub(crate) struct ShmCachedSplitRow<'a> {
+    pub split_key: String,
+    pub src_blake3: String,
+    pub split: &'a splitter::SplitResult,
+    pub prefix_src: String,
+    pub known_modified: bool,
+    pub dep_hashes: Vec<String>,
+}
+
 /// One `st_` row, through the shm-split persist gate (see the block comment above).
-pub(crate) fn write_shm_cached_split(
-    st_path: &Path,
-    split_key: String,
-    src_blake3: String,
-    split: &splitter::SplitResult,
-    prefix_src: String,
-    known_modified: bool,
-    dep_hashes: Vec<String>,
-) {
+pub(crate) fn write_shm_cached_split(st_path: &Path, row: ShmCachedSplitRow<'_>) {
+    let ShmCachedSplitRow {
+        split_key,
+        src_blake3,
+        split,
+        prefix_src,
+        known_modified,
+        dep_hashes,
+    } = row;
     if split_row_degraded(&dep_hashes, split.deps_degraded()) {
         return;
     }
@@ -2666,12 +2678,14 @@ pub(crate) fn load_and_split_files_with_hashes_cached(
                 // validate on re-read and would overwrite a healthy `st_` row.
                 write_shm_cached_split(
                     &st_path,
-                    String::new(),
-                    src_blake3.clone(),
-                    &split,
-                    String::new(),
-                    false,
-                    dep_hashes.clone(),
+                    ShmCachedSplitRow {
+                        split_key: String::new(),
+                        src_blake3: src_blake3.clone(),
+                        split: &split,
+                        prefix_src: String::new(),
+                        known_modified: false,
+                        dep_hashes: dep_hashes.clone(),
+                    },
                 );
             }
             results[orig_idx] = Some((p, src_blake3, src, split, dep_hashes));
@@ -2892,12 +2906,14 @@ pub(crate) fn split_and_audit_with_hashes_cached(
                     // like every other writer.
                     write_shm_cached_split(
                         &st_path,
-                        String::new(),
-                        file_keys[idx].0.clone(),
-                        sp,
-                        String::new(),
-                        false,
-                        file_deps[idx].clone(),
+                        ShmCachedSplitRow {
+                            split_key: String::new(),
+                            src_blake3: file_keys[idx].0.clone(),
+                            split: sp,
+                            prefix_src: String::new(),
+                            known_modified: false,
+                            dep_hashes: file_deps[idx].clone(),
+                        },
                     );
                 }
             }

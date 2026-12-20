@@ -4488,16 +4488,20 @@ pub fn evaluate_agent_step_value(
                     // validating re-read above can never match.
                     crate::lake_build::write_shm_cached_split(
                         st_path,
-                        crate::db::TurboStore::compute_file_split_key_from_src_hash(&src_b3),
-                        src_b3,
-                        &sp,
-                        if src_text.len() <= 64 * 1024 {
-                            src_text.clone()
-                        } else {
-                            String::new()
+                        crate::lake_build::ShmCachedSplitRow {
+                            split_key: crate::db::TurboStore::compute_file_split_key_from_src_hash(
+                                &src_b3,
+                            ),
+                            src_blake3: src_b3,
+                            split: &sp,
+                            prefix_src: if src_text.len() <= 64 * 1024 {
+                                src_text.clone()
+                            } else {
+                                String::new()
+                            },
+                            known_modified: false,
+                            dep_hashes,
                         },
-                        false,
-                        dep_hashes,
                     );
                 }
                 sp

@@ -24,7 +24,7 @@ use crate::db::TurboStore;
 use crate::lake_build::{
     collect_lean_files, compute_imported_olean_interface_hashes, compute_single_stat_hash,
     detect_toolchain, shm_file_splits_dir, split_and_audit_cached, write_shm_cached_split,
-    ShmCachedFileSplit,
+    ShmCachedFileSplit, ShmCachedSplitRow,
 };
 use crate::pr_verify::{try_fast_split_single_file, try_fast_split_single_file_from_path};
 use crate::splitter::{self, split_lean_source};
@@ -219,12 +219,14 @@ pub(super) fn cache_shm_stat_split_with_prefix(
         let st_path = shm_file_splits_dir(store).join(format!("st_{}.json", &st_hash[..24]));
         write_shm_cached_split(
             &st_path,
-            TurboStore::compute_file_split_key_from_src_hash(src_b3),
-            src_b3.to_string(),
-            split,
-            prefix_src,
-            false,
-            dep_hashes,
+            ShmCachedSplitRow {
+                split_key: TurboStore::compute_file_split_key_from_src_hash(src_b3),
+                src_blake3: src_b3.to_string(),
+                split,
+                prefix_src,
+                known_modified: false,
+                dep_hashes,
+            },
         );
     }
 }
@@ -763,12 +765,14 @@ pub(crate) fn run_check_command_inner(
             // Through the shm-split persist gate's single-row entrance.
             write_shm_cached_split(
                 st_path,
-                String::new(),
-                String::new(),
-                &fast_sp,
-                pref_src.clone(),
-                true,
-                fast_deps,
+                ShmCachedSplitRow {
+                    split_key: String::new(),
+                    src_blake3: String::new(),
+                    split: &fast_sp,
+                    prefix_src: pref_src.clone(),
+                    known_modified: true,
+                    dep_hashes: fast_deps,
+                },
             );
         }
         (pref_src, None, fast_sp, 0usize)
@@ -783,12 +787,14 @@ pub(crate) fn run_check_command_inner(
             if let Some((ref st_path, _)) = st_paths_opt {
                 write_shm_cached_split(
                     st_path,
-                    TurboStore::compute_file_split_key_from_src_hash(&src_b3),
-                    src_b3.clone(),
-                    &sp,
-                    String::new(),
-                    false,
-                    dep_hashes.clone(),
+                    ShmCachedSplitRow {
+                        split_key: TurboStore::compute_file_split_key_from_src_hash(&src_b3),
+                        src_blake3: src_b3.clone(),
+                        split: &sp,
+                        prefix_src: String::new(),
+                        known_modified: false,
+                        dep_hashes: dep_hashes.clone(),
+                    },
                 );
             }
             opt_src_b3 = Some(src_b3);
@@ -829,12 +835,14 @@ pub(crate) fn run_check_command_inner(
                 };
                 write_shm_cached_split(
                     st_path,
-                    split_key,
-                    src_b3,
-                    &fast_res.0,
-                    pref_src,
-                    fast_res.1 == 0,
-                    dep_hashes.clone(),
+                    ShmCachedSplitRow {
+                        split_key,
+                        src_blake3: src_b3,
+                        split: &fast_res.0,
+                        prefix_src: pref_src,
+                        known_modified: fast_res.1 == 0,
+                        dep_hashes: dep_hashes.clone(),
+                    },
                 );
             }
             if fast_res.2 > 0 && fast_res.2 < loaded_src.len() {
@@ -865,12 +873,14 @@ pub(crate) fn run_check_command_inner(
             if let Some((ref st_path, _)) = st_paths_opt {
                 write_shm_cached_split(
                     st_path,
-                    split_key,
-                    src_b3.clone(),
-                    &sp,
-                    String::new(),
-                    false,
-                    dep_hashes.clone(),
+                    ShmCachedSplitRow {
+                        split_key,
+                        src_blake3: src_b3.clone(),
+                        split: &sp,
+                        prefix_src: String::new(),
+                        known_modified: false,
+                        dep_hashes: dep_hashes.clone(),
+                    },
                 );
             }
             opt_src_b3 = Some(src_b3);

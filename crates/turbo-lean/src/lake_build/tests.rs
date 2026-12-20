@@ -2859,6 +2859,22 @@ mod check_ownership {
         Ok(())
     }
 
+    /// One `st_` row the persist-gate tests write: fixed keys, the split and dep list
+    /// under test.
+    fn test_row(
+        split: &crate::splitter::SplitResult,
+        dep_hashes: Vec<String>,
+    ) -> ShmCachedSplitRow<'_> {
+        ShmCachedSplitRow {
+            split_key: "k".into(),
+            src_blake3: "b3".into(),
+            split,
+            prefix_src: String::new(),
+            known_modified: false,
+            dep_hashes,
+        }
+    }
+
     /// Degraded hash lists never persist: the belt entry is unique to its one call, so a
     /// row keyed or stamped with it can never be matched again. The split records the
     /// degrade AT FOLD TIME (the hashes are one-way after that), and the one shm-split
@@ -2883,43 +2899,19 @@ mod check_ownership {
         let clean_split = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
         assert!(!clean_split.deps_degraded());
         let st_list = dir.join("st_list.json");
-        write_shm_cached_split(
-            &st_list,
-            "k".into(),
-            "b3".into(),
-            &clean_split,
-            String::new(),
-            false,
-            vec![degraded.clone()],
-        );
+        write_shm_cached_split(&st_list, test_row(&clean_split, vec![degraded.clone()]));
         assert!(
             !st_list.exists(),
             "a degraded dep list must not persist a shm split"
         );
         let st_flag = dir.join("st_flag.json");
-        write_shm_cached_split(
-            &st_flag,
-            "k".into(),
-            "b3".into(),
-            &degraded_split,
-            String::new(),
-            false,
-            vec!["abc123".to_string()],
-        );
+        write_shm_cached_split(&st_flag, test_row(&degraded_split, vec!["abc123".to_string()]));
         assert!(
             !st_flag.exists(),
             "a degraded split must not persist a shm split"
         );
         let st_clean = dir.join("st_clean.json");
-        write_shm_cached_split(
-            &st_clean,
-            "k".into(),
-            "b3".into(),
-            &clean_split,
-            String::new(),
-            false,
-            vec!["abc123".to_string()],
-        );
+        write_shm_cached_split(&st_clean, test_row(&clean_split, vec!["abc123".to_string()]));
         assert!(
             st_clean.exists(),
             "control: a clean list and split still persist"
@@ -2940,29 +2932,13 @@ mod check_ownership {
         let src = "import App\ndef x : Nat := 1\n";
         let clean_split = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
         let st_mid = dir.join("st_mid.json");
-        write_shm_cached_split(
-            &st_mid,
-            "k".into(),
-            "b3".into(),
-            &clean_split,
-            String::new(),
-            false,
-            vec![mid],
-        );
+        write_shm_cached_split(&st_mid, test_row(&clean_split, vec![mid]));
         assert!(
             !st_mid.exists(),
             "a dep list whose marker sits mid-entry must not persist a shm split"
         );
         let st_clean = dir.join("st_clean.json");
-        write_shm_cached_split(
-            &st_clean,
-            "k".into(),
-            "b3".into(),
-            &clean_split,
-            String::new(),
-            false,
-            vec!["abc123".to_string()],
-        );
+        write_shm_cached_split(&st_clean, test_row(&clean_split, vec!["abc123".to_string()]));
         assert!(
             st_clean.exists(),
             "control: a clean list and split still persist"
