@@ -1100,6 +1100,31 @@ fn begin_bulk_write<'a>(
     write_tx(conn)
 }
 
+/// The trusted-row admission rule, as an `actions` upsert's conflict condition: a write
+/// replaces a row unless that row is trusted and the write is not. Every publisher's upsert
+/// and the pack import use this text, and `trusted_row_holds_sql!` is the same rule read
+/// ahead of a write, so the places cannot drift apart.
+macro_rules! trusted_row_admits_sql {
+    () => {
+        "(actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted')"
+    };
+}
+
+/// Whether the action keyed `?1` holds a trusted row: the rule `trusted_row_admits_sql!`
+/// writes, read ahead of a write that it would refuse.
+macro_rules! trusted_row_holds_sql {
+    () => {
+        "EXISTS (SELECT 1 FROM actions WHERE action_key = ?1 AND trust_domain = 'trusted')"
+    };
+}
+
+/// Whether `action_key` holds a trusted row (`trusted_row_holds_sql!`).
+fn trusted_row_holds(conn: &rusqlite::Connection, action_key: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(concat!("SELECT ", trusted_row_holds_sql!()))?
+        .query_row(params![action_key], |r| r.get(0))?)
+}
+
 /// The one rule every action publisher applies before its upsert: a publish the upsert
 /// admits keeps only the attestations of `action_key` that describe the row it writes, a
 /// row of `trust_domain` whose output manifest is `manifest_hash`. It drops them when the
@@ -1116,28 +1141,23 @@ fn begin_bulk_write<'a>(
 /// gone (SQLite's RETURNING yields only the new values). The transaction is IMMEDIATE, so
 /// no writer can change the row in between. The upsert always admits a trusted publish,
 /// and admits any other only when no trusted row holds the key; a publish it will refuse
-/// drops nothing here, since the trusted row's claims must then survive.
+/// drops nothing here, since the trusted row's claims must then survive. Both statements
+/// are cached: a bulk publish runs them once per row under its write lock.
 fn drop_stale_attestations_before_publish(
     tx: &rusqlite::Transaction<'_>,
     action_key: &str,
     manifest_hash: &str,
     trust_domain: &str,
 ) -> Result<()> {
-    if trust_domain != "trusted"
-        && tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM actions WHERE action_key = ?1 AND trust_domain = 'trusted')",
-            params![action_key],
-            |r| r.get::<_, bool>(0),
-        )?
-    {
+    if trust_domain != "trusted" && trusted_row_holds(tx, action_key)? {
         return Ok(());
     }
-    tx.execute(
+    tx.prepare_cached(
         "DELETE FROM attestations WHERE action_key = ?1
            AND NOT EXISTS (SELECT 1 FROM actions WHERE action_key = ?1
                              AND trust_domain = ?3 AND output_manifest_hash IS ?2)",
-        params![action_key, manifest_hash, trust_domain],
-    )?;
+    )?
+    .execute(params![action_key, manifest_hash, trust_domain])?;
     Ok(())
 }
 
@@ -2203,11 +2223,7 @@ impl TurboStore {
         if trust_domain == "trusted" {
             return Ok(false);
         }
-        Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM actions WHERE action_key = ?1 AND trust_domain = 'trusted')",
-            params![action_key],
-            |r| r.get(0),
-        )?)
+        trusted_row_holds(&self.conn, action_key)
     }
 
     pub fn get_cached_action_no_hit_bump(
@@ -3281,7 +3297,7 @@ impl TurboStore {
                     pin_level = MAX(blobs.pin_level, excluded.pin_level),
                     trust_domain = CASE WHEN blobs.trust_domain = 'trusted' THEN 'trusted' ELSE excluded.trust_domain END",
             )?;
-            let mut ins_act = self.conn.prepare_cached(
+            let mut ins_act = self.conn.prepare_cached(concat!(
                 "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
                                       output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
                  VALUES (?1, ?2, 'theorem_shard', 'completed', ?3, ?4, ?5, 0, 0, ?6, ?7, ?8)
@@ -3293,8 +3309,9 @@ impl TurboStore {
                     trust_domain = excluded.trust_domain,
                     updated_at = excluded.updated_at,
                     hit_count = actions.hit_count + excluded.hit_count
-                 WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
-            )?;
+                 WHERE ",
+                trusted_row_admits_sql!()
+            ))?;
             let mut del_out = self
                 .conn
                 .prepare_cached("DELETE FROM action_outputs WHERE action_key = ?1")?;
@@ -3569,7 +3586,8 @@ impl TurboStore {
 
         drop_stale_attestations_before_publish(&tx, &lease.action_key, &manifest_hash, trust_domain)?;
         let act_updated = tx.execute(
-            "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+            concat!(
+                "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
                                   output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
              VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(action_key) DO UPDATE SET
@@ -3582,7 +3600,9 @@ impl TurboStore {
                 trust_domain = excluded.trust_domain,
                 updated_at = excluded.updated_at,
                 hit_count = actions.hit_count + excluded.hit_count
-             WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
+             WHERE ",
+                trusted_row_admits_sql!()
+            ),
             params![
                 lease.action_key,
                 lease.toolchain,
@@ -3704,7 +3724,8 @@ impl TurboStore {
                 tx.execute(BLOBS_SYNC_UPSERT_SQL, params![blob_hash, kind, size, inode, now, 0i64, trust_domain])?;
                 drop_stale_attestations_before_publish(&tx, &lease.action_key, &manifest_hash, trust_domain)?;
                 act_updated = tx.execute(
-                    "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                    concat!(
+                        "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
                                           output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
                      VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, 0, 0, ?7, ?8, ?9)
                      ON CONFLICT(action_key) DO UPDATE SET
@@ -3712,7 +3733,9 @@ impl TurboStore {
                         output_manifest_hash = excluded.output_manifest_hash, duration_ms = excluded.duration_ms,
                         peak_pss_bytes = 0, heartbeats = 0, trust_domain = excluded.trust_domain,
                         updated_at = excluded.updated_at, hit_count = actions.hit_count + excluded.hit_count
-                     WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
+                     WHERE ",
+                        trusted_row_admits_sql!()
+                    ),
                     params![lease.action_key, lease.toolchain, lease.kind, fencing_token, manifest_hash, duration_ms, trust_domain, now, waiters],
                 )?;
                 if act_updated > 0 {
@@ -3747,9 +3770,13 @@ impl TurboStore {
     /// `trust_domain`. Only a trusted run attests a TRUSTED row: the native-peer borrow
     /// check reads a `module_full` row's attestations by action key alone, so an untrusted
     /// run that could attach a claim to a trusted key would vouch for outputs it never
-    /// built. The callers bind the trust domain into the action key, so an untrusted run
-    /// cannot name a trusted key today; this keeps the rule on every route that writes an
-    /// attestation, and refuses a violation loudly. The check and the write are one
+    /// built. Its callers, ci-verify's two cache-hit arms, use the ci-verify action key,
+    /// whose header binds the trust domain (`ci_verify_action_key_header`, for the key and
+    /// for the standard-kernel key a ConLeche decline falls back to), so an untrusted run
+    /// cannot name a trusted key today. A new caller whose key does not bind the domain (the
+    /// exe-link and module-unit keys do not) meets this refusal as an error. This keeps the
+    /// rule on every route that writes an attestation, and refuses a violation loudly. The
+    /// check and the write are one
     /// statement, so no trusted publish can land between them. The other order, a trusted
     /// publish over a row an untrusted run attested, is the publishers' rule
     /// (`drop_stale_attestations_before_publish`).
@@ -3773,15 +3800,19 @@ impl TurboStore {
         let axioms_json = serde_json::to_string(axioms)?;
         let now = now_unix();
         let written = self.upsert(
-            "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
+            concat!(
+                "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6
               WHERE ?7 = 'trusted'
-                 OR NOT EXISTS (SELECT 1 FROM actions WHERE action_key = ?1 AND trust_domain = 'trusted')
+                 OR NOT ",
+                trusted_row_holds_sql!(),
+                "
              ON CONFLICT(action_key, checker_name) DO UPDATE SET
                 checker_version = excluded.checker_version,
                 axioms_json = excluded.axioms_json,
                 signature = excluded.signature,
-                verified_at = excluded.verified_at",
+                verified_at = excluded.verified_at"
+            ),
             params![action_key, checker_name, checker_version, axioms_json, signature, now, trust_domain],
         )?;
         anyhow::ensure!(
@@ -4517,7 +4548,8 @@ impl TurboStore {
             drop_stale_attestations_before_publish(&tx, action_key, &manifest_hash, trust_domain)?;
 
             act_updated = tx.execute(
-                "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                concat!(
+                    "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
                                       output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
                  VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, 0, 0, ?7, ?8, ?9)
                  ON CONFLICT(action_key) DO UPDATE SET
@@ -4525,7 +4557,9 @@ impl TurboStore {
                     output_manifest_hash = excluded.output_manifest_hash, duration_ms = excluded.duration_ms,
                     trust_domain = excluded.trust_domain, updated_at = excluded.updated_at,
                     hit_count = actions.hit_count + excluded.hit_count
-                 WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
+                 WHERE ",
+                    trusted_row_admits_sql!()
+                ),
                 params![action_key, toolchain, kind, fencing_token, manifest_hash, duration_ms, trust_domain, now, waiters],
             )?;
 
@@ -6059,7 +6093,7 @@ pub(crate) fn batch_import_pack_metadata_with_domain(
         for (blob_hash, kind, size_bytes, inode) in blobs {
             ins_blob.execute(params![blob_hash, kind, size_bytes, inode, now, td])?;
         }
-        let mut ins_act = conn.prepare_cached(
+        let mut ins_act = conn.prepare_cached(concat!(
             "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
                                   output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at)
              VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -6068,11 +6102,13 @@ pub(crate) fn batch_import_pack_metadata_with_domain(
                 output_manifest_hash = excluded.output_manifest_hash,
                 trust_domain = excluded.trust_domain,
                 updated_at = excluded.updated_at
-             WHERE (actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted')
+             WHERE ",
+            trusted_row_admits_sql!(),
+            "
                AND (actions.status != 'completed'
                     OR actions.trust_domain != excluded.trust_domain
                     OR actions.output_manifest_hash IS NOT excluded.output_manifest_hash)",
-        )?;
+        ))?;
         let mut del_out =
             conn.prepare_cached("DELETE FROM action_outputs WHERE action_key = ?1")?;
         let mut ins_out = conn.prepare_cached(
@@ -9950,6 +9986,20 @@ mod tests {
         assert_eq!(version(&store, "guarded_no_row")?, None, "control: a key with no row takes no claim");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// The trusted-row admission rule is written once, in `trusted_row_admits_sql!` and
+    /// `trusted_row_holds_sql!`: no statement in this file spells either condition out on
+    /// its own, so the publishers, the pack import, the early refusal read, the stale-claim
+    /// drop and the attestation gate cannot drift apart. The needles are assembled at run
+    /// time so this test's own text does not count; the macro bodies are the one hit each.
+    #[test]
+    fn the_trusted_row_rule_is_written_once() {
+        let src = include_str!("db.rs");
+        let admits = ["actions.trust_domain != 'trusted'", " OR excluded.trust_domain = 'trusted'"].concat();
+        let holds = ["WHERE action_key = ?1", " AND trust_domain = 'trusted')"].concat();
+        assert_eq!(src.matches(admits.as_str()).count(), 1, "the upsert rule lives in its macro alone");
+        assert_eq!(src.matches(holds.as_str()).count(), 1, "the read of the rule lives in its macro alone");
     }
 
     /// A trusted publish keeps only the claims that describe the row it writes, so a claim
