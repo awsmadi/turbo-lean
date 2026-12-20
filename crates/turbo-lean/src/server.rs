@@ -107,7 +107,7 @@ fn inbound_policy_from_body(
         .map(|p| {
             serde_json::from_value::<std::collections::BTreeMap<String, String>>(p).unwrap_or_else(
                 |_| {
-                    crate::zygote::warn_malformed_policy_tags_once("the raw-body peek");
+                    crate::zygote::warn_malformed_policy_tags_once();
                     std::collections::BTreeMap::new()
                 },
             )

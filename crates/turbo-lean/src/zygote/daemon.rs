@@ -2170,11 +2170,11 @@ pub(crate) struct McpForwardBody {
     #[serde(default)]
     pub(crate) project_dir: Option<PathBuf>,
     pub(crate) cache_dir: PathBuf,
-    /// Lenient on the wire, like the server's own raw-body peek: the handler serves raw
-    /// requests from other clients. `default` alone covers only a MISSING key
-    /// (`"policy_tags": null` or a wrong-typed value would still 400), so any shape that is
-    /// not the field's own deserializes to the default.
-    #[serde(default, deserialize_with = "lenient_policy_tags")]
+    /// Written by the client, never read back through this struct: the server's raw-body
+    /// peek (`inbound_policy_from_body`, which serves every POST path) is the one read of
+    /// the policy, so the handler skips the key on deserialize and no second read can
+    /// disagree with the peek.
+    #[serde(skip_deserializing)]
     pub(crate) policy_tags: std::collections::BTreeMap<String, String>,
     /// Same leniency: the raw peek tolerates `"timeout_ms": "5000"`, `-1` or `1.5` by
     /// reading its default, so the typed field does too.
@@ -2182,37 +2182,17 @@ pub(crate) struct McpForwardBody {
     pub(crate) timeout_ms: Option<u64>,
 }
 
-/// Any wire shape that is not a string-to-string map reads as the empty default — the
-/// raw-request tolerance the handler promises. ALL-OR-NOTHING, exactly like the server's
-/// raw-body peek (each runs ONE `from_value` over the whole map): a mixed map reads
-/// empty, never its valid half, so the two reads cannot disagree on which tags arrived.
-/// A non-null malformed value is NAMED once per process (`null` stays silent: the
-/// tolerated nothing-to-send spelling, not a malformed map).
-fn lenient_policy_tags<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<std::collections::BTreeMap<String, String>, D::Error> {
-    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
-    let is_null = v.is_null();
-    Ok(serde_json::from_value(v).unwrap_or_else(|_| {
-        if !is_null {
-            warn_malformed_policy_tags_once("the typed forward-body read");
-        }
-        Default::default()
-    }))
-}
-
 /// The policy-tags leniency is DELIBERATE and fail-safe: an unreadable map reads as
 /// EMPTY, the forced untrusted posture, never a widened one. One line per process names
 /// it, so a trusted caller whose tags arrive wrong-typed learns why it ran untrusted
 /// (once, not per request: a client that sends one malformed body tends to send
 /// thousands).
-pub(crate) fn warn_malformed_policy_tags_once(read: &str) {
+pub(crate) fn warn_malformed_policy_tags_once() {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
         eprintln!(
             "[turbo-lean] warning: a request carried a `policy_tags` value that is not a \
-             string-to-string map; it reads as EMPTY (the untrusted posture) — first seen \
-             at {read}"
+             string-to-string map; it reads as EMPTY (the untrusted posture)"
         );
     });
 }

@@ -13063,32 +13063,32 @@ exec '{real}' "$@"
                 && min.timeout_ms.is_none(),
             "absent optional fields default to None (serde default tolerance)"
         );
-        // The LENIENT half, past `default`'s reach: `"policy_tags": null` and a
-        // wrong-typed `timeout_ms` are PRESENT keys the raw-body peek reads as their
-        // defaults, so the typed field must too: `default` alone covers only a MISSING
-        // key and would 400 both shapes.
+        // The LENIENT half, past `default`'s reach: a wrong-typed `timeout_ms` is a
+        // PRESENT key the raw-body peek reads as its default, so the typed field must
+        // too (`default` alone covers only a MISSING key and would 400 it). A null or
+        // malformed `policy_tags` cannot 400 either: the handler never reads that key.
         let nulled: crate::zygote::McpForwardBody = serde_json::from_str(
             r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c","policy_tags":null,"timeout_ms":"5000"}"#,
         )
         .expect("a null policy_tags and a string timeout_ms must deserialize leniently");
         assert!(
-            nulled.policy_tags.is_empty(),
-            "a null policy_tags must read as the empty default, not 400"
-        );
-        assert!(
             nulled.timeout_ms.is_none(),
             "a wrong-typed timeout_ms must read as None (the env-derived default applies)"
         );
-        // ALL-OR-NOTHING, the exact peek agreement: a MIXED map (one good entry, one
-        // wrong-typed value) reads as EMPTY — never as its valid half — because the
-        // raw-body peek and this field each run ONE `from_value` over the whole map.
-        let mixed: crate::zygote::McpForwardBody = serde_json::from_str(
+        serde_json::from_str::<crate::zygote::McpForwardBody>(
             r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c","policy_tags":{"trust":"untrusted","depth":3}}"#,
         )
-        .expect("a mixed policy_tags must deserialize leniently");
+        .expect("a malformed policy_tags must not fail the typed read");
+        // ONE read of the policy on the serve side: the raw-body peek. The typed struct
+        // never consumes `policy_tags`, so even a well-formed map on the wire reads empty
+        // here, and no second read can disagree with the peek.
+        let tagged: crate::zygote::McpForwardBody = serde_json::from_str(
+            r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c","policy_tags":{"trust":"untrusted"}}"#,
+        )
+        .expect("a well-formed policy_tags deserializes");
         assert!(
-            mixed.policy_tags.is_empty(),
-            "a mixed map must read EMPTY (the peek's own all-or-nothing), never its valid half"
+            tagged.policy_tags.is_empty(),
+            "the typed read must not consume policy_tags (the peek is its one read)"
         );
     }
 
