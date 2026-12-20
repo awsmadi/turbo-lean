@@ -9587,9 +9587,15 @@ fn git_search_stops_at(dir: &Path) -> bool {
 /// whose target starts `refs/`, or a file that names a ref under `refs/` (`ref: refs/...`, with
 /// only spaces, tabs and line breaks between) or a commit id (`validate_headref`), and `objects`
 /// and `refs` that Git can enter, in the directory a `commondir` file names (relative to
-/// `gitdir`, or absolute) when there is one. Where this reading could differ from Git's it
-/// answers no, the side on which the ceiling guard refuses: it takes `objects` and `refs` only
-/// as directories, and a `commondir` it cannot read as no repository.
+/// `gitdir`, or absolute) when there is one. Its one reader is the ceiling guard
+/// ([`ensure_unnamed_ceilings_bound_no_package`], through [`git_search_stops_at`]), where "no
+/// repository" means refuse, so where this reading could differ from Git's it answers no. Three
+/// such places: an `objects` or `refs` that is an executable file (Git's `access(X_OK)` takes
+/// it; this takes only directories), a `commondir` that cannot be read, a dangling link say (Git
+/// treats one it cannot stat as absent; this as no repository), and a bare repository at an
+/// ancestor (Git's search tests each directory itself as well as its `.git`; this reads only the
+/// `.git`). Each makes the guard refuse a workspace Git would bound. A check that must not
+/// refuse on such a reading asks Git itself, as [`ensure_no_tracked_compiled_configs`] does.
 fn git_directory_is_repository(gitdir: &Path) -> bool {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
@@ -9764,60 +9770,108 @@ pub(crate) fn tracked_lake_output(rel: &Path, mode: &str) -> Option<TrackedLakeO
     (name.ends_with(".olean") || name.ends_with(".olean.trace")).then_some(TrackedLakeOutput::CompiledOutput)
 }
 
-/// The workspace's Git tracks nothing under [`LAKE_COMPILED_CONFIG_DIR`]. Lake writes that cache
-/// itself, untracked, and imports a compiled config from it in place of the config text the
-/// gate read whenever the cache's trace matches that text (Lake 4.37, `importConfigFile`). A
-/// cache that arrives in a commit is not one Lake made from the text the gate read, and it could
-/// hold any compiled config, so the guard refuses a workspace whose Git tracks any entry there,
-/// a submodule's included, or tracks `.lake` or `.lake/config` itself (a submodule or a link
-/// there brings a cache the workspace's index does not list file by file). A workspace with no
-/// cache directory has nothing Lake would import,
-/// and one that no repository holds has nothing tracked ([`git_search_stops_at`] from the
-/// workspace upward), so neither runs Git. A Git that cannot answer is refused.
+/// The workspace's Git tracks no Lake output under the workspace's `.lake`
+/// ([`tracked_lake_output`]): no compiled config under [`LAKE_COMPILED_CONFIG_DIR`], no `.olean`
+/// or `.olean.trace` there, no link or submodule there outside the package directories. Lake
+/// writes these itself, untracked, and imports a compiled config whose trace matches the config
+/// text the gate read in place of that text (Lake 4.37, `importConfigFile`). One that arrives in
+/// a commit is not one Lake made from that text, and it could hold any compiled config.
+///
+/// The check runs only where Lake could import a compiled config: a `.lake/config` in the
+/// workspace, or an `.olean` or `.olean.trace` directly in its `.lake` (a layout that keeps the
+/// compiled config there). It asks Git itself whether a repository's work tree holds the
+/// workspace (`rev-parse --is-inside-work-tree`), not a reading of the files above it, which
+/// takes repositories Git does not use. With no repository Git uses (past a filesystem boundary,
+/// behind a gitfile naming nothing), or none with a work tree there (inside a bare repository or
+/// a `.git`), nothing tracks the workspace's files, so it passes: Trusted Git runs with
+/// `LC_ALL=C`, so "not a git repository" is Git's own wording. A Git that cannot answer
+/// otherwise (one that doubts the repository's ownership, a corrupt repository) is refused, since
+/// what it tracks is unknown. The list is read with an `icase` pathspec, as a case-insensitive
+/// checkout writes `.LAKE/Config/...` into the directory Lake reads.
 fn ensure_no_tracked_compiled_configs(cfg: &ProjectConfig) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
     let root = cfg.root_pkg.pkg_root.as_path();
-    let cache = root.join(LAKE_COMPILED_CONFIG_DIR);
-    if matches!(fs::symlink_metadata(&cache), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(());
-    }
-    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    if !canonical.ancestors().any(git_search_stops_at) {
+    let lake = root.join(".lake");
+    let holds_a_compiled_config =
+        !matches!(fs::symlink_metadata(root.join(LAKE_COMPILED_CONFIG_DIR)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            || fs::read_dir(&lake).is_ok_and(|entries| {
+                entries.flatten().any(|e| {
+                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    name.ends_with(".olean") || name.ends_with(".olean.trace")
+                })
+            });
+    if !holds_a_compiled_config {
         return Ok(());
     }
     let refuse = |what: String| {
         let _ = c_abi::verify_static_lake_config(true, true, false, false);
         anyhow::anyhow!(
-            "Lake would import the compiled configs under {} in place of the config text the gate read, {what}: fail-closed static Lake config gate",
-            cache.display()
+            "Lake would take the Lake output under {} as its own in place of what it makes from the config text and sources the gate read, {what}: fail-closed static Lake config gate",
+            lake.display()
         )
     };
-    let listing = crate::trusted_tools::git(root).and_then(|mut git| {
-        Ok(git
-            .arg("-C")
-            .arg(root)
-            .args(["ls-files", "-z", "--cached", "--", ".lake"])
-            .output()?)
-    });
-    let out = listing.map_err(|e| {
+    let no_repository = |text: &str| text.contains("fatal: not a git repository");
+    let run = |args: &[&str]| -> Result<std::process::Output> {
+        let mut git = crate::trusted_tools::git(root)?;
+        Ok(git.arg("-C").arg(root).args(args).output()?)
+    };
+    let probe = match run(&["rev-parse", "--is-inside-work-tree"]) {
+        Ok(out) => out,
+        // Trusted Git reads the repository's config before any command: a gitfile naming
+        // nothing fails there, with Git's own "not a git repository".
+        Err(e) if no_repository(&format!("{e:#}")) => return Ok(()),
+        Err(e) => {
+            return Err(refuse(format!(
+                "and the gate cannot run Git to read whether a repository tracks it ({e:#}); run the command again with Git available"
+            )))
+        }
+    };
+    if !probe.status.success() {
+        let stderr = String::from_utf8_lossy(&probe.stderr);
+        if no_repository(&stderr) {
+            return Ok(());
+        }
+        return Err(refuse(format!(
+            "and the workspace's Git cannot say whether a repository holds it ({}); fix what Git reports, or run as the repository's owner if Git doubts its ownership",
+            stderr.trim()
+        )));
+    }
+    if String::from_utf8_lossy(&probe.stdout).trim() != "true" {
+        return Ok(());
+    }
+    let out = run(&["ls-files", "-z", "-s", "--", ":(icase).lake"]).map_err(|e| {
         refuse(format!(
-            "and the gate cannot run Git to read whether the workspace's repository tracks them ({e:#}); run the command again with Git available, or remove the directory so Lake makes its own"
+            "and the gate cannot run Git to read what the workspace's repository tracks there ({e:#}); run the command again with Git available"
         ))
     })?;
     if !out.status.success() {
         return Err(refuse(format!(
-            "and the workspace's Git cannot list what it tracks there ({}); remove the directory so Lake makes its own",
+            "and the workspace's Git cannot list what it tracks there ({}); fix what Git reports",
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    let brings_a_cache = |entry: &[u8]| {
-        let dir = LAKE_COMPILED_CONFIG_DIR.as_bytes();
-        entry == b".lake" || entry == dir || (entry.starts_with(dir) && entry.get(dir.len()) == Some(&b'/'))
-    };
-    if let Some(tracked) = out.stdout.split(|&b| b == 0).find(|entry| brings_a_cache(entry)) {
-        let tracked = String::from_utf8_lossy(tracked);
-        return Err(refuse(format!(
-            "and the workspace's Git tracks `{tracked}`, so a commit supplies that cache, not Lake from that text; remove it from the repository (`git rm -r --cached {tracked}`) so Lake makes its own"
-        )));
+    for record in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        // `<mode> <object> <stage>\t<path>`
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+            return Err(refuse("and the workspace's Git listed an entry the gate cannot read; fix what Git reports".to_string()));
+        };
+        let mode = std::str::from_utf8(&record[..tab]).ok().and_then(|h| h.split(' ').next()).unwrap_or("");
+        let path = Path::new(std::ffi::OsStr::from_bytes(&record[tab + 1..]));
+        let Some(output) = tracked_lake_output(path, mode) else {
+            continue;
+        };
+        let tracked = path.display();
+        return Err(refuse(match output {
+            TrackedLakeOutput::CompiledConfig(_) => format!(
+                "and the workspace's Git tracks `{tracked}`, so a commit supplies that cache, not Lake from that text; remove it from the repository (run `git rm -r --cached -- .lake/config` in the workspace) so Lake makes its own"
+            ),
+            TrackedLakeOutput::CompiledOutput => format!(
+                "and the workspace's Git tracks `{tracked}`, a compiled Lean file, so a commit supplies it, not Lake from the sources; remove the tracked `.olean` and `.olean.trace` files under `.lake` from the repository so Lake builds its own"
+            ),
+            TrackedLakeOutput::Link => format!(
+                "and the workspace's Git tracks `{tracked}`, a link or a submodule, which brings files the index does not list one by one; remove it from the repository (`git rm --cached` on that entry) so Lake makes its own"
+            ),
+        }));
     }
     Ok(())
 }
@@ -18386,6 +18440,84 @@ mod tests {
         for (rel, mode, expected) in cases {
             assert_eq!(class(rel, mode), expected, "{rel} ({mode})");
         }
+    }
+
+    /// The workspace check asks Git whether a repository holds the workspace. A gitfile that
+    /// names nothing (a linked worktree whose administrative directory is gone) leaves none Git
+    /// uses, so the workspace passes, on every run. A repository that tracks the cache under
+    /// another ASCII case, or a compiled config kept directly in `.lake`, is refused with a fixed
+    /// command.
+    #[test]
+    fn tracked_lake_output_check_asks_git_and_reads_any_case() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("tracked-any-case")?;
+        fx.apply_env(&env_guard);
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&fx.proj)? else {
+            return Ok(());
+        };
+        // Restored on exit, so the Git this cell picks does not reach later tests.
+        let git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
+        if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+            git_guard.set("TURBO_LEAN_GIT", &git_bin);
+        }
+        let git = |args: &[&str]| -> Result<()> {
+            let out = Command::new(&git_bin)
+                .arg("-C")
+                .arg(&fx.proj)
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(())
+        };
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_impl(&fx.proj, false, true)?;
+        let slot = fx.proj.join(".lake/config/1");
+        fs::create_dir_all(&slot)?;
+        fs::write(slot.join("lakefile.olean"), b"compiled")?;
+        fs::write(slot.join("lakefile.olean.trace"), b"{}")?;
+
+        // A gitfile naming nothing: no repository Git uses holds the workspace.
+        fs::write(fx.proj.join(".git"), format!("gitdir: {}\n", fx.root.join("gone").display()))?;
+        for run in ["first", "second"] {
+            ensure_no_tracked_compiled_configs(&cfg)
+                .with_context(|| format!("a workspace behind a gitfile naming nothing must pass ({run} run)"))?;
+        }
+        fs::remove_file(fx.proj.join(".git"))?;
+
+        let refusal = || match ensure_no_tracked_compiled_configs(&cfg) {
+            Ok(()) => None,
+            Err(e) => Some(format!("{e:#}")),
+        };
+        git(&["init", "-q"])?;
+        assert_eq!(refusal(), None, "an untracked cache passes");
+        // The cache tracked under another case, as a case-insensitive checkout writes it.
+        let upper = fx.proj.join(".LAKE/Config/2");
+        fs::create_dir_all(&upper)?;
+        fs::write(upper.join("lakefile.olean"), b"compiled")?;
+        git(&["add", "-f", "--", ".LAKE/Config/2/lakefile.olean"])?;
+        let err = refusal().expect("a cache tracked under another case must be refused");
+        assert!(
+            err.to_ascii_lowercase().contains("tracks `.lake/config/2/lakefile.olean`")
+                && err.contains("git rm -r --cached -- .lake/config"),
+            "{err}"
+        );
+        git(&["rm", "-q", "-r", "--cached", "--", ".LAKE/Config/2/lakefile.olean"])?;
+        fs::remove_file(upper.join("lakefile.olean"))?;
+        assert_eq!(refusal(), None, "an untracked cache passes again");
+
+        // A compiled config kept directly in `.lake`, with no `.lake/config` at all.
+        fs::remove_dir_all(fx.proj.join(".lake/config"))?;
+        fs::write(fx.proj.join(".lake/lakefile.olean"), b"compiled")?;
+        git(&["add", "-f", "--", ".lake/lakefile.olean"])?;
+        let err = refusal().expect("a compiled config tracked directly in .lake must be refused");
+        assert!(err.contains("tracks `.lake/lakefile.olean`, a compiled Lean file"), "{err}");
+        Ok(())
     }
 
     /// A flank pinning a known limit, not a fix: with no `lake-manifest.json`, Lake resolves the
