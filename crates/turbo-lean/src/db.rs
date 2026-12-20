@@ -10032,18 +10032,91 @@ mod tests {
     /// time so this test's own text does not count; the macro bodies are the one hit each.
     /// The read is also caught with other qualifiers between the key and the domain (a
     /// status-qualified copy disagreed with the rule on a non-completed trusted row): one
-    /// line in the file reads an action's trusted row by key, the macro's.
+    /// statement in the file reads an action's row by key and requires it trusted, the
+    /// macro's. A cache read that admits a trusted row as one arm of a domain choice (the
+    /// `?2 = 'local_unaudited'` fallback) is a different rule and does not count.
+    ///
+    /// Every statement is matched by its shape, not its layout (`sql_shape`): a copy written
+    /// across lines, or without spaces around `=` as other statements in this file are, is
+    /// caught as the one-line macro text is. Each span between two `"` is read, whatever the
+    /// quote parity, so a string literal is always one of them (SQL holds no `"`). Planted
+    /// copies in both layouts must be caught, and a planted domain-choice read must not.
     #[test]
     fn the_trusted_row_rule_is_written_once() {
+        // Whitespace runs read as one space, none around `=`, `!`, `<`, `>`, `(`, `)` or `,`,
+        // and a line continuation reads as a space.
+        fn sql_shape(s: &str) -> String {
+            let collapsed = s.replace("\\\n", " ").split_whitespace().collect::<Vec<_>>().join(" ");
+            let tight = |c: char| "=!<>(),".contains(c);
+            let chars: Vec<char> = collapsed.chars().collect();
+            let mut out = String::with_capacity(collapsed.len());
+            for (i, &c) in chars.iter().enumerate() {
+                let beside_tight = (i > 0 && tight(chars[i - 1])) || chars.get(i + 1).is_some_and(|&n| tight(n));
+                if c == ' ' && beside_tight {
+                    continue;
+                }
+                out.push(c);
+            }
+            out
+        }
+        // An `OR` keyword in a shaped text: bounded by a space or a parenthesis.
+        fn has_or(s: &str) -> bool {
+            let b = s.as_bytes();
+            s.match_indices("OR").any(|(i, _)| {
+                (i == 0 || matches!(b[i - 1], b' ' | b')')) && b.get(i + 2).is_none_or(|&c| c == b' ' || c == b'(')
+            })
+        }
+        let shaped = |src: &str| src.split('"').map(sql_shape).collect::<Vec<_>>();
+        let admits = sql_shape(&["(actions.trust_domain != 'trusted'", " OR excluded.trust_domain = 'trusted')"].concat());
+        let holds = sql_shape(&["WHERE action_key = ?1", " AND trust_domain = 'trusted')"].concat());
+        let by_key = sql_shape(&["FROM actions", " WHERE action_key = ?1"].concat());
+        let trusted = sql_shape(&["trust_domain", " = 'trusted'"].concat());
+        let count = |src: &str, needle: &str| shaped(src).iter().map(|s| s.matches(needle).count()).sum::<usize>();
+        // A span that reads an action's row by key and requires it trusted: the trusted
+        // condition before the key, or after it with no `OR` between, so it is conjoined.
+        let requires_trusted = |span: &str| {
+            span.match_indices(by_key.as_str()).any(|(k, _)| {
+                let after = &span[k + by_key.len()..];
+                span[..k].contains(trusted.as_str())
+                    || after.match_indices(trusted.as_str()).any(|(t, _)| !has_or(&after[..t]))
+            })
+        };
+        let reads_by_key = |src: &str| shaped(src).iter().filter(|s| requires_trusted(s)).count();
+
         let src = include_str!("db.rs");
-        let admits = ["actions.trust_domain != 'trusted'", " OR excluded.trust_domain = 'trusted'"].concat();
-        let holds = ["WHERE action_key = ?1", " AND trust_domain = 'trusted')"].concat();
-        assert_eq!(src.matches(admits.as_str()).count(), 1, "the upsert rule lives in its macro alone");
-        assert_eq!(src.matches(holds.as_str()).count(), 1, "the read of the rule lives in its macro alone");
-        let by_key = ["FROM actions", " WHERE action_key = ?1"].concat();
-        let trusted = ["trust_domain", " = 'trusted'"].concat();
-        let trusted_reads_by_key = src.lines().filter(|l| l.contains(by_key.as_str()) && l.contains(trusted.as_str())).count();
-        assert_eq!(trusted_reads_by_key, 1, "a trusted-row read by key, however qualified, lives in its macro alone");
+        assert_eq!(count(src, &admits), 1, "the upsert rule lives in its macro alone");
+        assert_eq!(count(src, &holds), 1, "the read of the rule lives in its macro alone");
+        assert_eq!(reads_by_key(src), 1, "a trusted-row read by key, however qualified, lives in its macro alone");
+
+        // Must-catch controls, assembled at run time so this text does not count: the upsert
+        // rule and the read across lines with no spaces, a status-qualified read across
+        // lines, and a read with a line continuation. Must-not-catch: a domain-choice read.
+        let planted = [
+            src,
+            "\nconst A: &str = \"ON CONFLICT DO UPDATE WHERE (actions.trust_",
+            "domain!='trusted'\n  OR excluded.trust_domain='trusted')\";",
+            "\nconst B: &str = \"SELECT 1 FROM act",
+            "ions\n    WHERE action_key=?1\n    AND trust_",
+            "domain='trusted')\";",
+            "\nconst C: &str = \"SELECT 1 FROM act",
+            "ions WHERE action_key = ?1 AND status = 'completed'\n    AND trust_",
+            "domain = 'trusted'\";",
+            "\nconst D: &str = \"SELECT 1 FROM act",
+            "ions WHERE action_key = ?1 \\\n    AND trust_",
+            "domain = 'trusted')\";",
+        ]
+        .concat();
+        assert_eq!(count(&planted, &admits), 2, "control: a multi-line upsert copy with no spaces is caught");
+        assert_eq!(count(&planted, &holds), 3, "control: multi-line and continued copies of the read are caught");
+        assert_eq!(reads_by_key(&planted), 4, "control: each planted trusted read by key is caught");
+        let domain_choice = [
+            src,
+            "\nconst E: &str = \"SELECT d FROM act",
+            "ions WHERE action_key = ?1\n    AND (trust_domain = ?2 OR (?2 = 'x' AND trust_",
+            "domain = 'trusted'))\";",
+        ]
+        .concat();
+        assert_eq!(reads_by_key(&domain_choice), 1, "control: a domain-choice read is a different rule");
     }
 
     /// An untrusted pack import leaves a trusted row's outputs alone whatever that row's
