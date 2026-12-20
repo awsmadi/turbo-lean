@@ -6176,6 +6176,9 @@ lean_lib Smoke where
         let clean = commit_staged_module_cas_entry(&mut store, "clean_unit_key", "tc", "untrusted:pr", 0, 1, items())?;
         assert!(clean.is_some_and(|e| e.len() == 1), "control: a clean module unit publishes its entry");
         assert!(store.blob_path(&hash).exists(), "control: the clean unit's blob is staged");
+        // The count reads 0 for a dir it cannot list, so the equalities above say something
+        // only if a publish moves it here.
+        assert!(entries(&locks) > before, "control: the clean unit's lock and `.done` land in the dir counted above");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -6221,6 +6224,10 @@ lean_lib Smoke where
         let clean = commit_staged_module_cas_entry(&mut store, "fresh_unit_key", "tc", "untrusted:pr", 1, 1, items())?;
         assert!(clean.is_some_and(|e| e.len() == 1), "control: a fresh key publishes its entry");
         assert_eq!(blob_rows(&store)?, 1, "control: the fresh key's blob is registered");
+        assert!(
+            store.root.join("locks/fresh_unit_key.done").exists(),
+            "control: a published unit leaves its `.done` where the absence check above looks"
+        );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
