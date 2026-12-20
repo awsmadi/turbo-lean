@@ -172,6 +172,54 @@ pub(super) enum ShardModuloClass {
     Policy,
 }
 
+/// Whether the compiled-module audit that stands in for a failed modulo import runs its
+/// certifying pass first. Only a certifiable shard of a clean file with no verdict yet does:
+/// a shard whose own text holds a sorry, or whose strict check refused on its own text, has
+/// its answer, and a shard certifiable only on its cone would be certified on a text the
+/// predicate never judged (the audit compiles the shard's own text and exempts its prefix
+/// stubs). Pinned by `allow_sorry_file_arm_decision_table`.
+pub(super) fn shard_audit_certifies(strict: ShardStrict, certifiable: bool, strict_on_cone: bool) -> bool {
+    certifiable && !strict_on_cone && !matches!(strict, ShardStrict::NotRun | ShardStrict::RefusedOnShard)
+}
+
+/// Where the file arm counts a shard the compiled-module audit verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShardAuditClass {
+    /// A certifying audit certified a certifiable shard with no sorry known: stored.
+    Clean,
+    /// No sorry is known, and no certifying verdict: never stored.
+    Uncertified,
+    /// No sorry is known, outside the predicate: never stored.
+    Policy,
+    /// A sorry is known (the shard's text, a strict refusal on the shard's own text, a
+    /// certifying refusal, or the audit's report): policy, with the sorry attributed.
+    PolicySorry,
+}
+
+/// The audit route's class, from the strict outcome, the predicate and the audit's report.
+/// A strict refusal reached before the failed import stays sorry in the closure whatever
+/// the audit reports. Pinned by `allow_sorry_file_arm_decision_table`.
+pub(super) fn shard_audit_class(
+    strict: ShardStrict,
+    certifiable: bool,
+    certification: crate::zygote::AuditCertification,
+    audit_sorry: bool,
+    audit_certifies: bool,
+) -> ShardAuditClass {
+    if audit_sorry
+        || certification == crate::zygote::AuditCertification::Refused
+        || matches!(strict, ShardStrict::NotRun | ShardStrict::RefusedOnShard)
+    {
+        ShardAuditClass::PolicySorry
+    } else if !certifiable {
+        ShardAuditClass::Policy
+    } else if audit_certifies {
+        ShardAuditClass::Clean
+    } else {
+        ShardAuditClass::Uncertified
+    }
+}
+
 /// The class of a shard whose modulo run passed, from the strict outcome, the predicate and
 /// whether the modulo reply named a sorry. Pinned by `allow_sorry_file_arm_decision_table`.
 pub(super) fn shard_modulo_pass_class(
@@ -805,10 +853,13 @@ pub(super) fn check_single_file(
                     // includes a shard certifiable only on its cone, because the audit compiles
                     // the shard's own text, whose prefix stubs it exempts too, so a certifying
                     // pass there would certify a text the predicate never judged.
-                    let audit_mode = if shard_has_sorry || !certifiable || strict_on_cone {
-                        crate::zygote::AuditSorryMode::Diagnostic
-                    } else {
+                    // A shard whose strict check refused on its own text has its verdict; a
+                    // certifying audit could not change the answer, so it takes the diagnostic
+                    // audit alone too (`shard_audit_certifies`).
+                    let audit_mode = if shard_audit_certifies(strict, certifiable, strict_on_cone) {
                         crate::zygote::AuditSorryMode::CertifyThenDiagnose
+                    } else {
+                        crate::zygote::AuditSorryMode::Diagnostic
                     };
                     let (out, audit_rep) = crate::zygote::run_audited_lean_shard_with_sorry_report(
                         store,
@@ -853,17 +904,20 @@ pub(super) fn check_single_file(
                     // A certifying refusal beside the diagnostic pass (a failing diagnostic
                     // bailed above) is sorry in the closure, so the shard is not clean even
                     // when the diagnostic report names no sorry; so is a strict refusal on the
-                    // shard's own text, which survives this modulo route's failed import.
-                    let audit_clean = !shard_has_sorry
-                        && strict != ShardStrict::RefusedOnShard
-                        && audit_rep.certification != crate::zygote::AuditCertification::Refused
-                        && !audit_rep.used_sorry
-                        && audit_rep.sorry_decls.is_empty();
-                    if audit_clean && !certifiable {
+                    // shard's own text, which survives this modulo route's failed import
+                    // (`shard_audit_class`).
+                    let audit_class = shard_audit_class(
+                        strict,
+                        certifiable,
+                        audit_rep.certification,
+                        audit_rep.used_sorry || !audit_rep.sorry_decls.is_empty(),
+                        audit_rep.certifies(),
+                    );
+                    if audit_class == ShardAuditClass::Policy {
                         // Verified with no sorry reported, outside the predicate: the
                         // diagnostic audit certifies nothing. Never stored, nothing to blame.
                         policy_verified += 1;
-                    } else if audit_clean && !audit_rep.certifies() {
+                    } else if audit_class == ShardAuditClass::Uncertified {
                         // Verified with no sorry, but no certifying verdict: never stored, and
                         // nothing to blame, so the uncertified class. A clean file's shard runs
                         // `CertifyThenDiagnose`, whose certifying outcome is `Certified`,
@@ -880,7 +934,7 @@ pub(super) fn check_single_file(
                             ),
                         }
                         uncertified_verified += 1;
-                    } else if audit_clean {
+                    } else if audit_class == ShardAuditClass::Clean {
                         clean_verified += 1;
                         if !degraded {
                             let shard_dur_ms = (shard_t0.elapsed().as_millis() as i64).max(1);

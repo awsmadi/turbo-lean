@@ -7370,6 +7370,37 @@ fn allow_sorry_file_arm_decision_table() {
     }
 }
 
+/// The file arm's audit route, the compiled-module audit that stands in when the modulo run
+/// cannot import: which shards take its certifying pass, and where each verify is counted.
+/// A strict refusal reached before the failed import stays sorry in the closure whatever
+/// the audit reports (the reached-verdict rule the decl arm's table pins), so a refused
+/// shard is never counted uncertified or clean.
+#[test]
+fn allow_sorry_file_arm_audit_route_keeps_a_reached_refusal() {
+    use super::single_file::{shard_audit_certifies, shard_audit_class, ShardAuditClass as A, ShardStrict as S};
+    use crate::zygote::AuditCertification as Cert;
+    assert!(shard_audit_certifies(S::NoVerdict, true, false), "control: a clean file's shard with no verdict certifies");
+    assert!(!shard_audit_certifies(S::NoVerdict, true, true), "a shard certifiable only on its cone never does");
+    assert!(!shard_audit_certifies(S::NoVerdict, false, false), "outside the predicate it never does");
+    assert!(!shard_audit_certifies(S::NotRun, true, false), "the shard's own sorry");
+    assert!(!shard_audit_certifies(S::RefusedOnShard, true, false), "a reached refusal has its answer");
+    // (strict, certifiable, certification, audit sorry, audit certifies) -> class
+    let rows: &[(S, bool, Cert, bool, bool, A, &str)] = &[
+        (S::NoVerdict, true, Cert::Certified, false, true, A::Clean, "control: a certifying pass is stored"),
+        (S::NoVerdict, true, Cert::Unfinished, false, false, A::Uncertified, "no certifying verdict"),
+        (S::NoVerdict, true, Cert::NotAttempted, false, false, A::Uncertified, "the cone shard's diagnostic audit"),
+        (S::NoVerdict, false, Cert::NotAttempted, false, false, A::Policy, "outside the predicate"),
+        (S::RefusedOnShard, true, Cert::Unfinished, false, false, A::PolicySorry, "a strict refusal survives an unfinished audit"),
+        (S::RefusedOnShard, true, Cert::NotAttempted, false, false, A::PolicySorry, "and a diagnostic-only audit"),
+        (S::NotRun, false, Cert::NotAttempted, false, false, A::PolicySorry, "the shard's own sorry"),
+        (S::NoVerdict, true, Cert::Refused, false, false, A::PolicySorry, "a certifying refusal is sorry"),
+        (S::NoVerdict, true, Cert::Certified, true, false, A::PolicySorry, "a reported sorry"),
+    ];
+    for (strict, certifiable, cert, sorry, certifies, want, why) in rows {
+        assert_eq!(shard_audit_class(*strict, *certifiable, *cert, *sorry, *certifies), *want, "{why}");
+    }
+}
+
 /// The file arm certifies only the text its strict check ran on. A shard of a file that is
 /// not clean for certification is certifiable on its cone; the shard's own text stubs every
 /// earlier theorem as `:= sorry`, and the worker exempts those stubs, so a strict pass there
