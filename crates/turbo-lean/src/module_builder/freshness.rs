@@ -831,7 +831,9 @@ pub(crate) fn resolved_lean_stack_size_kb() -> String {
                 static WARNED: WarnOnce = WarnOnce::new();
                 if WARNED.first_time(raw.clone(), "invalid-LEAN_STACK_SIZE_KB") {
                     eprintln!(
-                        "[turbo-lean] warning: ignoring invalid LEAN_STACK_SIZE_KB {raw:?}; using the default {DEFAULT_LEAN_STACK_SIZE_KB}"
+                        "[turbo-lean] warning: ignoring invalid LEAN_STACK_SIZE_KB {:?}{}; using the default {DEFAULT_LEAN_STACK_SIZE_KB}",
+                        warn_echo(&raw),
+                        warn_echo_note(&raw)
                     );
                 }
                 DEFAULT_LEAN_STACK_SIZE_KB.to_string()
@@ -1207,9 +1209,11 @@ pub(crate) fn checked_declared_ld_entry(s: String, dir: &Path, builder: &str) ->
 /// that daemon clients feed (an inherited library path, a carried stack size), so a
 /// client streaming ever-new bad values must not grow a process-lifetime set without
 /// limit: past the cap, one line says further keys of this family go unnamed, then the
-/// family is silent. Each family holds its OWN latch, so two warnings about one path in
-/// different families cannot suppress each other. A poisoned lock reads as the panicked
-/// holder's set (`into_inner`), never as warn-on-every-call.
+/// family is silent. The set holds a digest of each key, never the key, so a multi-MB
+/// value a client sends costs the set 64 bytes for the process's life. Each family holds
+/// its OWN latch, so two warnings about one path in different families cannot suppress
+/// each other. A poisoned lock reads as the panicked holder's set (`into_inner`), never as
+/// warn-on-every-call.
 pub(crate) struct WarnOnce {
     seen: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>>,
     // Its own flag, never a sentinel KEY in the set: families key on raw caller values
@@ -1232,6 +1236,7 @@ impl WarnOnce {
     /// fill — a repeat suppresses nothing new, so it must neither print the cap line nor
     /// spend its once-only latch on a non-event.
     pub(crate) fn first_time(&self, key: String, family: &str) -> bool {
+        let key = blake3::hash(key.as_bytes()).to_hex().to_string();
         let seen = self
             .seen
             .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
@@ -1253,6 +1258,71 @@ impl WarnOnce {
             }
             false
         }
+    }
+}
+
+/// How much of a caller-supplied value a warning line echoes.
+pub(crate) const WARN_ECHO_MAX_BYTES: usize = 256;
+
+/// The part of a caller-supplied value a warning echoes: the whole value up to
+/// `WARN_ECHO_MAX_BYTES`, else its first bytes cut on a char boundary, so one hostile or
+/// garbled value cannot flood the log. `warn_echo_note` names the cut.
+pub(crate) fn warn_echo(value: &str) -> &str {
+    if value.len() <= WARN_ECHO_MAX_BYTES {
+        return value;
+    }
+    let mut end = WARN_ECHO_MAX_BYTES;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// What a warning appends after `warn_echo`'s part: nothing for a whole value, else the
+/// value's full length.
+pub(crate) fn warn_echo_note(value: &str) -> String {
+    if value.len() <= WARN_ECHO_MAX_BYTES {
+        String::new()
+    } else {
+        format!(" (cut; {} bytes in all)", value.len())
+    }
+}
+
+#[cfg(test)]
+mod warn_once_tests {
+    use super::*;
+
+    /// The latch holds digests: a key far past the echo cut is still named exactly once,
+    /// and two long keys that differ only past any prefix stay two keys.
+    #[test]
+    fn warn_once_names_each_long_key_once() {
+        let latch = WarnOnce::new();
+        let long_a = format!("{}a", "x".repeat(1 << 20));
+        let long_b = format!("{}b", "x".repeat(1 << 20));
+        assert!(latch.first_time(long_a.clone(), "test-family"));
+        assert!(!latch.first_time(long_a, "test-family"), "a repeat must stay quiet");
+        assert!(
+            latch.first_time(long_b, "test-family"),
+            "a key that differs only at its end is its own key"
+        );
+    }
+
+    /// A value within the cut echoes whole with no note; a longer one echoes its first
+    /// `WARN_ECHO_MAX_BYTES` and names its length, cut on a char boundary.
+    #[test]
+    fn warn_echo_cuts_long_values_on_a_char_boundary() {
+        assert_eq!(warn_echo("short"), "short");
+        assert_eq!(warn_echo_note("short"), "");
+        let exact = "y".repeat(WARN_ECHO_MAX_BYTES);
+        assert_eq!(warn_echo(&exact), exact);
+        assert_eq!(warn_echo_note(&exact), "");
+        let long = "z".repeat(10 * WARN_ECHO_MAX_BYTES);
+        assert_eq!(warn_echo(&long).len(), WARN_ECHO_MAX_BYTES);
+        assert!(warn_echo_note(&long).contains(&long.len().to_string()));
+        // A multi-byte char straddling the cut is dropped whole, never split.
+        let straddle =
+            format!("{}\u{e9}{}", "w".repeat(WARN_ECHO_MAX_BYTES - 1), "v".repeat(8));
+        assert_eq!(warn_echo(&straddle), "w".repeat(WARN_ECHO_MAX_BYTES - 1));
     }
 }
 
@@ -1304,9 +1374,11 @@ pub(crate) fn split_inherited_utf8_env_entries(
             format!("{var}\u{0}{}", bytes.escape_ascii()),
             "dropped-inherited-entry",
         ) {
+            let shown = String::from_utf8_lossy(&bytes);
             eprintln!(
-                "[turbo-lean] warning: dropping a {reason} inherited {var} entry: {}",
-                String::from_utf8_lossy(&bytes)
+                "[turbo-lean] warning: dropping a {reason} inherited {var} entry: {}{}",
+                warn_echo(&shown),
+                warn_echo_note(&shown)
             );
         }
     }
