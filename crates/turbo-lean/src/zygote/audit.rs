@@ -2723,7 +2723,12 @@ pub(crate) fn read_cached_csimp_posture_blob(
     Ok(found)
 }
 
-/// Persist a validated compiled `csimp` observation into CAS keyed by `olean_digest`.
+/// Persist a validated compiled `csimp` observation into CAS keyed by `olean_digest`. The
+/// store is the one entrance every `csimp_obs:` write goes through
+/// ([`crate::module_builder::store_csimp_observation_bytes`]), so a publish the store would
+/// refuse (one that is not trusted, over a trusted row for the key) is seen before any
+/// staging and leaves no blob that no row points at. Whether this call wrote the row is not
+/// the caller's question here: the observation is returned either way.
 pub(crate) fn store_compiled_module_csimp_observation(
     store: &mut TurboStore,
     toolchain: &str,
@@ -2734,37 +2739,13 @@ pub(crate) fn store_compiled_module_csimp_observation(
 ) -> Result<crate::kernel::CompiledModuleCsimpObservation> {
     let bytes = crate::kernel::serialize_compiled_csimp_observation_json(imports, raw_csimp_entries)?;
     let obs = crate::kernel::parse_compiled_csimp_observation_json(&bytes)?;
-    let action_key = csimp_observation_cache_action_key(olean_digest);
-    let blob_hash = blake3::hash(&bytes).to_hex().to_string();
-    let sz = bytes.len() as u64;
-    let items = vec![(
-        blob_hash,
-        bytes,
-        "csimp_posture".to_string(),
-        "thm:csimp_posture".to_string(),
-        sz,
-    )];
-    let mut lease = match store.acquire_singleflight(&action_key, toolchain, "csimp_obs", trust_domain)? {
-        crate::db::SingleflightOutcome::Leader(lease) => lease,
-        // A peer published it meanwhile.
-        crate::db::SingleflightOutcome::CacheHit { .. } => return Ok(obs),
-        // Cannot occur for a `csimp_obs:` key (the hex mint above never carries the degrade
-        // marker); if it ever does, skipping the persist is the designed answer.
-        crate::db::SingleflightOutcome::VerifyOnly => return Ok(obs),
-    };
-    let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-    let ingest = (trust_domain == "trusted")
-        .then(|| store.native_ingest_guard())
-        .transpose()?;
-    // A `None` is the stager's own belt refusing a marked trusted lease
-    // (unreachable: acquire never mints one): publish nothing, no CAS bytes behind.
-    if let Some(entries) = store.stage_blob_batch(&items, trust_domain, 0, ingest.as_ref().map(|g| (g, &mut lease)))? {
-        if let Err(e) = store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
-            store.remove_singleflight_done(lease.action_key());
-            drop(lease);
-            return Err(e);
-        }
-    }
+    crate::module_builder::store_csimp_observation_bytes(
+        store,
+        toolchain,
+        olean_digest,
+        &bytes,
+        trust_domain,
+    )?;
     Ok(obs)
 }
 

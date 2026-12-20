@@ -13202,3 +13202,40 @@ exec '{real}' "$@"
         assert!(clean.ok, "control: {:?}", clean.errors);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
+
+    /// The compiled-module `csimp` observation store goes through the one `csimp_obs:` entrance,
+    /// so a publish the store would refuse (one that is not trusted, over a trusted row for the
+    /// key) stages nothing: no blob is left that no row points at. The observation still comes
+    /// back. The control, a key with no row, registers the same bytes' blob.
+    #[test]
+    fn compiled_csimp_observation_store_stages_nothing_a_refused_publish_would_orphan() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tl_compiled_csimp_obs_{}_{}",
+            std::process::id(),
+            next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let bytes = crate::kernel::serialize_compiled_csimp_observation_json(&[], &[])?;
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let staged = |store: &TurboStore| -> Result<i64> {
+            Ok(store.conn.query_row(
+                "SELECT count(*) FROM blobs WHERE blob_hash = ?1",
+                [&hash],
+                |r| r.get(0),
+            )?)
+        };
+        let trusted_key = csimp_observation_cache_action_key("digest_held");
+        store.conn.execute(
+            "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                                  output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
+             VALUES (?1, 'tc', 'csimp_obs', 'completed', 1, 'trusted-manifest', 1, 0, 0, 'trusted', 0, 0)",
+            [&trusted_key],
+        )?;
+        store_compiled_module_csimp_observation(&mut store, "tc", "digest_held", &[], &[], "untrusted:ci")?;
+        assert_eq!(staged(&store)?, 0, "a refusal seen before staging registers no blob");
+        store_compiled_module_csimp_observation(&mut store, "tc", "digest_free", &[], &[], "untrusted:ci")?;
+        assert_eq!(staged(&store)?, 1, "control: a key with no row stores the observation");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
