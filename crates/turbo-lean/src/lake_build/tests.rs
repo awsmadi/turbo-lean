@@ -1257,14 +1257,19 @@ mod check_ownership {
         let row = fx
             .read_checked()?
             .expect("the keyless heal must re-seed the cache from the fresh spawn");
-        // Every spawn product carries all three keys; only `LD_LIBRARY_PATH` may be empty
-        // (a host where every LD candidate drops), as the empty-LD cell below serves.
+        // Every spawn product carries all three keys. All three are non-empty HERE, a
+        // fixture-level pin: this fixture's spawn always yields a non-empty LD_LIBRARY_PATH,
+        // since the project's `.lake/build/lib` push has no existence gate and the
+        // toolchain's lib entries survive every drop (the `;`-project test pins that on the
+        // same seeding), so an empty LD here is a regression. The cache-form CONTRACT still
+        // admits an empty LD (`check_cache_form`, `may_be_empty_in_cache_form`: a host where
+        // every LD candidate drops), and the empty-LD cell below serves that row.
         for var in ["LEAN_PATH", "LEAN_SRC_PATH", "LD_LIBRARY_PATH"] {
             let value = row.cache_form_map().get(var).cloned();
             assert!(value.is_some(), "the re-seeded row must carry `{var}`");
             assert!(
-                var == "LD_LIBRARY_PATH" || value.is_some_and(|v| !v.is_empty()),
-                "the re-seeded row's `{var}` must be non-empty"
+                value.is_some_and(|v| !v.is_empty()),
+                "the re-seeded row's `{var}` must be non-empty in this fixture"
             );
         }
         // The fully EMPTY row, the exact shape a foreign writer's `{}` takes.
@@ -2553,9 +2558,7 @@ mod check_ownership {
                 .is_some()
         };
         let gate = "fail-closed static Lake config gate";
-        // One flank per row: (project dir under the root, config file, its text, whether the
-        // needles read the plain display, the needles, whether the refusal carries the
-        // marker).
+        // One flank per row, fields named so the two flags cannot swap unnoticed.
         // - An unknown TOML key is the model's can't-represent case; its PLAIN display names
         //   the specific refusal, so the guard's warning keeps the cause.
         // - `macro` on a lakefile.lean root package is the same fallback class.
@@ -2571,32 +2574,45 @@ mod check_ownership {
         //   `classify_lake_field`; the fallback would re-enact the value.
         // - `defaultFacets = ["extraDep"]` is the same class at a lib-scoped field, since TOML
         //   cannot declare custom facets (the lakefile.lean arm keeps CantModel on purpose).
-        let flanks: [(&str, &str, &str, bool, &[&str], bool); 7] = [
-            ("", "lakefile.toml", "name = \"app\"\nzzz_unknown_key = 1\n", true, &["zzz_unknown_key", gate], true),
-            ("leanproj", "lakefile.lean", "import Lake\nopen Lake DSL\npackage app\nmacro \"mk\" : command => cmd\n", false, &[], true),
-            ("btproj", "lakefile.lean", "import Lake\nopen Lake DSL\npackage app where\n  buildType := .debug\n", true, &["buildType", gate], false),
-            ("refusedproj", "lakefile.toml", "name = \"app\"\nmoreLeanArgs = [\"--plugin=evil.so\"]\n", false, &[gate], false),
-            ("needsproj", "lakefile.toml", "name = \"app\"\n[[lean_lib]]\nname = \"App\"\nneeds = [\"SomeTarget\"]\n", false, &[gate, "needs"], false),
-            ("valueproj", "lakefile.toml", "name = \"app\"\nprecompileImports = true\n", false, &[gate, "precompileImports"], false),
-            ("facetproj", "lakefile.toml", "name = \"app\"\n[[lean_lib]]\nname = \"App\"\ndefaultFacets = [\"extraDep\"]\n", false, &[gate, "defaultFacet"], false),
+        struct Flank<'a> {
+            // The project dir under the root; `""` is the root itself, labeled "root".
+            sub: &'a str,
+            file: &'a str,
+            config: &'a str,
+            // The needles read the plain display instead of the whole chain.
+            plain: bool,
+            needles: &'a [&'a str],
+            // The refusal carries the can't-model marker.
+            marked: bool,
+        }
+        let flanks = [
+            Flank { sub: "", file: "lakefile.toml", config: "name = \"app\"\nzzz_unknown_key = 1\n", plain: true, needles: &["zzz_unknown_key", gate], marked: true },
+            Flank { sub: "leanproj", file: "lakefile.lean", config: "import Lake\nopen Lake DSL\npackage app\nmacro \"mk\" : command => cmd\n", plain: false, needles: &[], marked: true },
+            Flank { sub: "btproj", file: "lakefile.lean", config: "import Lake\nopen Lake DSL\npackage app where\n  buildType := .debug\n", plain: true, needles: &["buildType", gate], marked: false },
+            Flank { sub: "refusedproj", file: "lakefile.toml", config: "name = \"app\"\nmoreLeanArgs = [\"--plugin=evil.so\"]\n", plain: false, needles: &[gate], marked: false },
+            Flank { sub: "needsproj", file: "lakefile.toml", config: "name = \"app\"\n[[lean_lib]]\nname = \"App\"\nneeds = [\"SomeTarget\"]\n", plain: false, needles: &[gate, "needs"], marked: false },
+            Flank { sub: "valueproj", file: "lakefile.toml", config: "name = \"app\"\nprecompileImports = true\n", plain: false, needles: &[gate, "precompileImports"], marked: false },
+            Flank { sub: "facetproj", file: "lakefile.toml", config: "name = \"app\"\n[[lean_lib]]\nname = \"App\"\ndefaultFacets = [\"extraDep\"]\n", plain: false, needles: &[gate, "defaultFacet"], marked: false },
         ];
-        for (sub, file, config, plain, needles, marked) in flanks {
-            let proj = root.join(sub);
+        for flank in &flanks {
+            let label = if flank.sub.is_empty() { "root" } else { flank.sub };
+            let file = flank.file;
+            let proj = root.join(flank.sub);
             fs::create_dir_all(&proj)?;
             fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
-            fs::write(proj.join(file), config)?;
+            fs::write(proj.join(file), flank.config)?;
             let Err(err) = crate::module_builder::resolve_project_config(&proj.canonicalize()?)
             else {
-                panic!("the `{sub}` {file} must refuse the resolve");
+                panic!("the `{label}` {file} must refuse the resolve");
             };
-            let text = if plain { err.to_string() } else { format!("{err:#}") };
-            for needle in needles {
-                assert!(text.contains(needle), "the `{sub}` refusal must name `{needle}`: {text}");
+            let text = if flank.plain { err.to_string() } else { format!("{err:#}") };
+            for needle in flank.needles {
+                assert!(text.contains(needle), "the `{label}` refusal must name `{needle}`: {text}");
             }
             assert_eq!(
                 marker_in(&err),
-                marked,
-                "the `{sub}` refusal must carry the marker exactly when it is a can't-model case: {err:#}"
+                flank.marked,
+                "the `{label}` refusal must carry the marker exactly when it is a can't-model case: {err:#}"
             );
         }
         // The I/O flank: the SAME project with an unreadable lakefile fails WITHOUT the
@@ -2669,6 +2685,14 @@ mod check_ownership {
         assert_eq!(
             staging, staging_override,
             "control: the store must stage under this test's own root, or the files read below are not this test's"
+        );
+        // The fk_ and st_ families are read from the splits dir, which derives from the same
+        // staging root (`shm_file_splits_dir` joins onto `fast_staging_dir`); pinned too, so
+        // the exact per-file compares below can never read another test's files.
+        assert!(
+            splits_dir.starts_with(&staging_override),
+            "control: the splits dir must sit under this test's staging root: {}",
+            splits_dir.display()
         );
         // Each watched family as (file name, length, inode, mtime), read after the control's
         // mtimes are backdated: a write in place moves the mtime and a replace by rename moves

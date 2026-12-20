@@ -17973,8 +17973,10 @@ root = "Spoof"
 
     /// The guard-level pair, read through `statement_lake_command` itself, the fallback
     /// direction: a root config the static model cannot represent (an unknown TOML key, which
-    /// carries the `UnmodeledLakeConfig` marker) warns and still builds the trusted stock-lake
-    /// command, since Lake loads that workspace itself. An unfetched manifest entry is not this
+    /// carries the `UnmodeledLakeConfig` marker) takes the warn-and-run fallback, so the
+    /// trusted stock-lake command is built, since Lake loads that workspace itself. The pin is
+    /// the built command; the fallback's once-per-cause warning goes to stderr, which this test
+    /// does not read. An unfetched manifest entry is not this
     /// case: the resolve skips it, and the command over it is pinned by
     /// `trusted_stock_lake_fails_closed_at_fetch_for_an_unfetched_required_dependency`.
     #[test]
@@ -18021,6 +18023,9 @@ root = "Spoof"
         let dir = fixture_root.join(format!("guard_unreadable_lakefile_{}", pack::next_tmp_id()));
         let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
         fs::create_dir_all(&dir)?;
+        // Canonical up front, so the chain the compare below reads names one spelling of the
+        // dir however the fixture root is reached (a temp dir behind a symlink, say).
+        let dir = dir.canonicalize()?;
         fs::write(dir.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
         fs::write(
             dir.join("lakefile.lean"),

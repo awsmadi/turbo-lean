@@ -550,9 +550,9 @@ fn eval_gate_lets_a_toolchain_only_file_fall_back_to_the_caller_path() {
         "the toolchain-only file must evaluate on the caller's path with the one-line \
          warning naming the unresolved env, and must not gate ({status}):\n{log}"
     );
-    // The control for the shadow tests: the same fallback under a caller LEAN_PATH holding
-    // only an EMPTY dir, for an explicit builtin import. The gate keys on the SHADOW, not on
-    // LEAN_PATH being set or on the import being explicit.
+    // The same fallback under a caller LEAN_PATH holding only an EMPTY dir, for an explicit
+    // builtin import: the gate keys on the SHADOW, not on LEAN_PATH being set or on the
+    // import being explicit. The shadow test runs this control beside its shadows too.
     let clean_dir = f.root.join("clean-lp");
     fs::create_dir_all(&clean_dir).unwrap();
     let (status, log) = eval_in(&f, "CoreImp.lean", ".", Some(clean_dir.as_path()), &[]);
@@ -614,6 +614,19 @@ fn eval_gate_refuses_a_caller_path_that_shadows_a_toolchain_import() {
     assert!(
         !status.success() && log.contains("fail-closed eval gate"),
         "a caller dir claiming a toolchain root package must gate the closure \
+         ({status}):\n{log}"
+    );
+    // The control, in this test so a red names the shadow route: the same explicit builtin
+    // import under a caller LEAN_PATH holding only an EMPTY dir takes the fallback, so the
+    // gates above keyed on the shadow, not on LEAN_PATH being set.
+    let clean_dir = f.root.join("clean-lp");
+    fs::create_dir_all(&clean_dir).unwrap();
+    let (status, log) = eval_in(&f, "CoreImp.lean", ".", Some(clean_dir.as_path()), &[]);
+    evidence(format!("unshadowed control eval: {status}"));
+    assert!(
+        status.success()
+            && log.contains("on the caller's path, since its imports need only the toolchain"),
+        "control: an explicit builtin import with no shadow must take the fallback \
          ({status}):\n{log}"
     );
 }
