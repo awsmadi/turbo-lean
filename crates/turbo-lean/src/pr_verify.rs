@@ -7015,6 +7015,34 @@ fn clear_untrusted_statement_build_products(project: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The trusted base snapshot holds no Lake compiled-config cache (`.lake/config`).
+///
+/// Lake keeps the compiled configuration of every package in its workspace under
+/// `.lake/config` and imports a cache whose trace matches the configuration text without
+/// elaborating that text again. The snapshot is created empty and filled only from the base
+/// tree, so a cache present here is one the base branch commits, and Lake would load it in
+/// place of the configuration the snapshot holds. The untrusted arm needs no such check: it
+/// removes `.lake` before Lake runs (see [`clear_untrusted_statement_build_products`]).
+fn ensure_base_snapshot_holds_no_compiled_config(
+    base_project: &Path,
+    proj_rel_in_repo: &Path,
+    base: &str,
+) -> Result<()> {
+    let tracked = proj_rel_in_repo.join(".lake").join("config");
+    match fs::symlink_metadata(base_project.join(".lake").join("config")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => anyhow::bail!(
+            "Cannot read `{}` in the snapshot of base revision {base}: {e}: fail-closed static Lake config gate",
+            tracked.display()
+        ),
+        Ok(_) => anyhow::bail!(
+            "Base revision {base} tracks `{}`, so Lake would load the compiled config that commit supplies instead of the configuration the base holds; remove `.lake/config` from the base branch (`git rm -r --cached {}`) so Lake makes its own: fail-closed static Lake config gate",
+            tracked.display(),
+            tracked.display()
+        ),
+    }
+}
+
 fn pin_and_index_materialized_git_tree(project: &Path, target: &Path, rev: &str) -> Result<()> {
     let head = crate::trusted_tools::git_with(project, &[target])?
         .arg("-C")
@@ -13795,6 +13823,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
             seed_base_statement_dependencies(&base_project, project, cfg, true)?;
             stock_statement_build_with_trust(&base_project, statement_scope, true, false)?;
         } else {
+            ensure_base_snapshot_holds_no_compiled_config(&base_project, &proj_rel_in_repo, base)?;
             if let Some(ref cfg) = trusted_cfg {
                 if let Some(dir) = prepared_base {
                     let root = trusted_base_checkout(&repo, base, Path::new(&dir))?;
@@ -28927,6 +28956,78 @@ end ParityNs
         assert!(
             format!("{err:#}").contains("forbiddenInBoth"),
             "expected error naming forbiddenInBoth, got: {err:#}"
+        );
+        Ok(())
+    }
+
+    /// A trusted base snapshot built from a commit whose tree carries Lake's compiled-config
+    /// cache is refused before Lake runs in it; a base without that cache goes through.
+    #[test]
+    fn trusted_base_snapshot_refuses_a_compiled_config_the_base_tree_tracks() -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "base_tracks_compiled_config",
+            &[("P/Main.lean", "theorem t : True := trivial\n")],
+        )?;
+        git_init_and_commit(&tree.project, "base")?;
+        let ordinary_base = git_rev_head(&tree.project)?;
+
+        let cache = tree.project.join(".lake").join("config").join("0");
+        fs::create_dir_all(&cache)?;
+        fs::write(cache.join("lakefile.olean"), b"not an olean\n")?;
+        fs::write(cache.join("lakefile.olean.trace"), b"{}\n")?;
+        // `.lake/` is ignored, so the cache goes into the tree only when forced.
+        assert!(Command::new("git")
+            .args(["add", "-f", "--", ".lake/config"])
+            .current_dir(&tree.project)
+            .status()?
+            .success());
+        git_commit_all(&tree.project, "commit the compiled config")?;
+        let cache_base = git_rev_head(&tree.project)?;
+
+        // HEAD drops the cache again and edits the lakefile, so neither workspace Git nor the
+        // fast path stands between the call and the base snapshot.
+        assert!(Command::new("git")
+            .args(["rm", "-r", "-q", "--", ".lake/config"])
+            .current_dir(&tree.project)
+            .status()?
+            .success());
+        let lakefile = fs::read_to_string(tree.project.join("lakefile.toml"))?;
+        fs::write(
+            tree.project.join("lakefile.toml"),
+            format!("{lakefile}# take the slow path\n"),
+        )?;
+        git_commit_all(&tree.project, "head")?;
+
+        let store = TurboStore::open(Some(&tree.root.join("cache-ordinary")))?;
+        kernel_statement_changes_and_csimp_with_trust_for_test(
+            &store,
+            &tree.project,
+            &ordinary_base,
+            None,
+            None,
+            &[],
+        )
+        .context("a base without a compiled-config cache goes through")?;
+
+        let store = TurboStore::open(Some(&tree.root.join("cache-tracked")))?;
+        let err = kernel_statement_changes_and_csimp_with_trust_for_test(
+            &store,
+            &tree.project,
+            &cache_base,
+            None,
+            None,
+            &[],
+        )
+        .expect_err("a base whose tree tracks .lake/config must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("tracks `.lake/config`")
+                && msg.contains("remove `.lake/config` from the base branch"),
+            "expected the base snapshot refusal, got: {msg}"
         );
         Ok(())
     }
