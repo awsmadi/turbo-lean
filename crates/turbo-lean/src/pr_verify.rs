@@ -9796,8 +9796,8 @@ fn source_declares_top_level_main(src: &str) -> bool {
 /// `main` (which always shared a batch), may each declare a same-named
 /// definition, and an environment loading both is refused, by Lean's import and
 /// by con-leche's merge alike. Each caller handles that refusal: the statement
-/// dump splits on it, and the con-leche path checks each root of such a batch on
-/// its own (`verify_con_leche_batch_or_each_root`).
+/// dump splits on it, and the con-leche path checks such a batch again one root
+/// at a time, over a cover of its roots (`verify_con_leche_batch_or_each_root`).
 fn partition_statement_dump_batches<V>(
     modules: &BTreeMap<String, V>,
     source_paths: &BTreeMap<String, PathBuf>,
@@ -9915,27 +9915,36 @@ enum ConLecheClosure<'a> {
     Bound(&'a crate::zygote::ClosureSnapshot),
 }
 
-/// Run `batch` through `run`, and when the run is refused only because two roots
-/// of the batch store different constants of one name
-/// ([`crate::kernel::is_con_leche_duplicate_constant_rejection`]), run each root
-/// of the batch on its own instead. That refusal is a fact about the grouping,
-/// not about any root: the roots are independent closures, and each per-root run
-/// still loads its root's whole closure, so a clash inside one closure, or any
-/// other rejection, still fails. Every root must then be accepted; the first
-/// downgrade a run reports is returned, as [`verify_root_partition`] does. A
-/// one-root batch, or any other error, passes through unchanged. The retry is
-/// per root, never a split of the batch into smaller groups.
+/// Run `batch` through `run`. When the run is refused only because two roots of
+/// the batch store different constants of one name
+/// ([`crate::kernel::is_con_leche_duplicate_constant_rejection`]), run alone each
+/// root of the batch that is in `cover` instead (a cover of the whole root set,
+/// [`con_leche_retry_cover`], computed only on that refusal). That refusal is a
+/// fact about the grouping, not about any root, so the roots are checked again
+/// apart. A con-leche run with no `--constant` checks every constant of its
+/// roots' closures, so a root left out lies inside the closure of a cover root
+/// and is checked by that root's run, here or in its own batch: every root is
+/// checked alone or inside a covering run. A clash inside one closure, or any
+/// other rejection, still fails, and a cover root refused on its own fails the
+/// roots it covers with it. Every run must be accepted; the first downgrade a
+/// run reports is returned, as [`verify_root_partition`] does. A one-root batch,
+/// or any other error, passes through unchanged.
 fn verify_con_leche_batch_or_each_root<T>(
     batch: &[String],
+    cover: impl FnOnce() -> Result<BTreeSet<String>>,
     mut run: impl FnMut(&[String]) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
     match run(batch) {
         Err(err) if batch.len() > 1 && crate::kernel::is_con_leche_duplicate_constant_rejection(&err) => {
+            let cover = cover()?;
+            let alone: Vec<&String> = batch.iter().filter(|root| cover.contains(*root)).collect();
             eprintln!(
-                "[turbo-lean] con-leche refused batch {batch:?} only for a name two of its roots both declare; checking each root on its own"
+                "[turbo-lean] con-leche refused a batch of {} roots only for a name two of them both declare; checking on its own each of the {} whose closures cover the rest: {alone:?}",
+                batch.len(),
+                alone.len()
             );
             let mut downgrade = None;
-            for root in batch {
+            for root in alone {
                 let outcome = run(std::slice::from_ref(root))?;
                 if downgrade.is_none() {
                     downgrade = outcome;
@@ -9947,14 +9956,91 @@ fn verify_con_leche_batch_or_each_root<T>(
     }
 }
 
+/// The roots whose closure no other root's closure contains, with the closures
+/// read through `imports_of` (a module's direct imports). Each other root is
+/// reached from one of them, so their closures together hold every root's
+/// closure, and none of them lies in another's. Lean imports are acyclic; if the
+/// graph read here is not, so that some root is reached from no root of the
+/// cover, every root is returned.
+fn con_leche_retry_cover(
+    roots: &[String],
+    mut imports_of: impl FnMut(&str) -> Result<Vec<String>>,
+) -> Result<BTreeSet<String>> {
+    fn reach(
+        start: Vec<String>,
+        edges: &mut BTreeMap<String, Vec<String>>,
+        imports_of: &mut dyn FnMut(&str) -> Result<Vec<String>>,
+    ) -> Result<BTreeSet<String>> {
+        let mut seen = BTreeSet::new();
+        let mut stack = start;
+        while let Some(module) = stack.pop() {
+            if !seen.insert(module.clone()) {
+                continue;
+            }
+            if !edges.contains_key(&module) {
+                let imports = imports_of(&module)?;
+                edges.insert(module.clone(), imports);
+            }
+            stack.extend(edges[&module].iter().cloned());
+        }
+        Ok(seen)
+    }
+    let mut edges = BTreeMap::new();
+    let mut first_hops = Vec::new();
+    for root in roots {
+        if !edges.contains_key(root) {
+            let imports = imports_of(root)?;
+            edges.insert(root.clone(), imports);
+        }
+        first_hops.extend(edges[root].iter().cloned());
+    }
+    // Every module some root reaches through at least one import.
+    let below = reach(first_hops, &mut edges, &mut imports_of)?;
+    let cover: BTreeSet<String> = roots.iter().filter(|r| !below.contains(*r)).cloned().collect();
+    let spanned = reach(cover.iter().cloned().collect(), &mut edges, &mut imports_of)?;
+    if roots.iter().all(|r| spanned.contains(r)) {
+        Ok(cover)
+    } else {
+        Ok(roots.iter().cloned().collect())
+    }
+}
+
+/// The modules `module`'s `.olean` imports, read along `dirs`, the search path a
+/// con-leche run reads. A toolchain module imports only toolchain modules, and a
+/// module not on the path fails the runs themselves, so neither adds an edge here.
+fn closure_module_imports(
+    cfg: &crate::module_builder::ProjectConfig,
+    dirs: &[PathBuf],
+    module: &str,
+) -> Result<Vec<String>> {
+    let Some(path) = crate::module_builder::resolve_olean_along_search_dirs(dirs, module) else {
+        return Ok(Vec::new());
+    };
+    if crate::module_builder::is_verified_toolchain_olean_file(
+        &cfg.toolchain_lib_lean,
+        Some(&cfg.lean_githash),
+        &path,
+    ) {
+        return Ok(Vec::new());
+    }
+    let (imports, _) = crate::module_builder::read_olean_binary_imports_cached(&path)?;
+    Ok(imports.into_iter().map(|i| i.module).collect())
+}
+
 /// Separate independent executables, never the imports within a root. Source
 /// analysis only chooses the grouping. Each run checks complete .olean closures
 /// against identical search paths, binary digest and original kernel policy.
-/// Never retry a rejected batch by splitting it: a rejection is a verdict about
-/// the closures it checked. The one rejection that is not is a name two roots of
-/// a batch both declare, which only the grouping put together; that batch is
-/// checked again root by root (`verify_con_leche_batch_or_each_root`), and every
-/// root must be accepted on its own.
+/// A rejection is a verdict about the closures it checked, so a rejected batch is
+/// not run again, with one exception: a name two roots of a batch both declare,
+/// which only the grouping put together. That batch is checked again one root at
+/// a time over a cover of the root set, the roots whose closure no other root's
+/// closure contains (`con_leche_retry_cover`), read from the `.olean` imports on
+/// the search path those runs read. The cover's closures together are all the
+/// roots' closures, so any such cover is sound, as an exact partition of the
+/// roots is (`verify_root_partition`); one root per run is the finest split. A
+/// root inside another root's closure is never run again alone: the roots of
+/// one head statement build are its sources plus every dependency module of
+/// their closure, and the cover there is the heads, not the dependencies.
 fn verify_con_leche_roots(
     cfg: &crate::module_builder::ProjectConfig,
     prov: &crate::kernel::KernelProvenance,
@@ -9975,27 +10061,44 @@ fn verify_con_leche_roots(
         }
         other => other,
     };
-    // A single batch over the live path that has to be checked root by root runs
-    // several invocations too, so the retries seal the root set first; the
-    // refused live run they replace counts for nothing.
-    let mut retry_seal: Option<crate::zygote::ClosureSnapshot> = None;
-    let mut runs = 0usize;
-    let mut run_batch = |batch: &[String]| -> Result<Option<crate::kernel::KernelProvenance>> {
-        runs += 1;
+    // A single batch over the live path that has to be checked again runs several
+    // invocations too, so the retry seals the root set first; the refused live run
+    // it replaces counts for nothing.
+    let retry_seal = std::cell::RefCell::new(None::<crate::zygote::ClosureSnapshot>);
+    let retry_path = |phase: &'static str| -> Result<String> {
+        match closure {
+            ConLecheClosure::Bound(snap) => Ok(crate::zygote::ensure_bound_audit_closure(snap, phase)?.0),
+            ConLecheClosure::Live(live_path) => {
+                let mut seal = retry_seal.borrow_mut();
+                if seal.is_none() {
+                    *seal = Some(crate::zygote::materialize_bound_audit_closure(cfg, roots, live_path)?);
+                }
+                let snap = seal.as_ref().expect("sealed above");
+                Ok(crate::zygote::ensure_bound_audit_closure(snap, phase)?.0)
+            }
+        }
+    };
+    // The cover is read once, on the first refusal, from the search path the retries read.
+    let cover = std::cell::RefCell::new(None::<BTreeSet<String>>);
+    let retry_cover = || -> Result<BTreeSet<String>> {
+        if cover.borrow().is_none() {
+            let path = retry_path("con_leche_retry_cover")?;
+            let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+            let found = con_leche_retry_cover(roots, |m| closure_module_imports(cfg, &dirs, m))?;
+            *cover.borrow_mut() = Some(found);
+        }
+        Ok(cover.borrow().clone().expect("read above"))
+    };
+    let runs = std::cell::Cell::new(0usize);
+    let run_batch = |batch: &[String]| -> Result<Option<crate::kernel::KernelProvenance>> {
+        runs.set(runs.get() + 1);
         // Each run reads the search path its own seal check just returned.
         let path = match closure {
             ConLecheClosure::Bound(snap) => {
                 crate::zygote::ensure_bound_audit_closure(snap, "con_leche_before_batch")?.0
             }
-            ConLecheClosure::Live(live_path) if runs == 1 => live_path.to_owned(),
-            ConLecheClosure::Live(live_path) => {
-                if retry_seal.is_none() {
-                    retry_seal =
-                        Some(crate::zygote::materialize_bound_audit_closure(cfg, roots, live_path)?);
-                }
-                let snap = retry_seal.as_ref().expect("sealed above");
-                crate::zygote::ensure_bound_audit_closure(snap, "con_leche_before_root")?.0
-            }
+            ConLecheClosure::Live(live_path) if runs.get() == 1 => live_path.to_owned(),
+            ConLecheClosure::Live(_) => retry_path("con_leche_before_root")?,
         };
         let paths: Vec<PathBuf> = std::env::split_paths(&path).collect();
         let label = format!("{context} {batch:?}");
@@ -10009,12 +10112,12 @@ fn verify_con_leche_roots(
         }
     };
     let result = verify_root_partition(roots, &batches, |batch| {
-        verify_con_leche_batch_or_each_root(batch, &mut run_batch)
+        verify_con_leche_batch_or_each_root(batch, &retry_cover, &run_batch)
     })?;
     if let ConLecheClosure::Bound(snap) = closure {
         crate::zygote::ensure_live_closure_matches_snapshot(snap, "con_leche_after_batches")?;
     }
-    if let Some(snap) = &retry_seal {
+    if let Some(snap) = retry_seal.borrow().as_ref() {
         crate::zygote::ensure_live_closure_matches_snapshot(snap, "con_leche_after_roots")?;
     }
     Ok(result)
@@ -27215,8 +27318,11 @@ end ParityNs
             let refused = verify_root_partition(&roots, &batches, con_leche).unwrap_err();
             assert!(is_con_leche_duplicate_constant_rejection(&refused), "{refused:#}");
             calls.borrow_mut().clear();
+            // A cover of every root runs each root on its own; the cover the verifier reads
+            // leaves out `Main`, which both test modules import (the next test).
+            let every_root = || -> Result<BTreeSet<String>> { Ok(roots.iter().cloned().collect()) };
             let outcome = verify_root_partition(&roots, &batches, |batch| {
-                verify_con_leche_batch_or_each_root(batch, con_leche)
+                verify_con_leche_batch_or_each_root(batch, every_root, con_leche)
             })?;
             assert_eq!(outcome, Some("declined"), "every root accepted; a root's downgrade stands");
             let singles: Vec<Vec<String>> = roots.iter().map(|r| vec![r.clone()]).collect();
@@ -27235,7 +27341,7 @@ end ParityNs
                 Ok(None)
             };
             let err = verify_root_partition(&roots, &batches, |batch| {
-                verify_con_leche_batch_or_each_root(batch, strict)
+                verify_con_leche_batch_or_each_root(batch, every_root, strict)
             })
             .unwrap_err();
             assert!(format!("{err:#}").contains("does not type-check"), "{err:#}");
@@ -27247,13 +27353,152 @@ end ParityNs
                 (vec!["TestA".to_string()], "`con-leche --verified` rejected ci-verify (exit 1): two modules store different constants named helper"),
             ] {
                 calls.borrow_mut().clear();
-                let err = verify_con_leche_batch_or_each_root(&batch, |b| -> Result<Option<()>> {
+                let no_cover = || -> Result<BTreeSet<String>> { panic!("no retry reads a cover") };
+                let err = verify_con_leche_batch_or_each_root(&batch, no_cover, |b| -> Result<Option<()>> {
                     calls.borrow_mut().push(b.to_vec());
                     Err(anyhow::anyhow!("{err_text}"))
                 })
                 .unwrap_err();
                 assert_eq!(calls.borrow().len(), 1, "not retried: {err:#}");
             }
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// A head statement build checks its head sources together with every dependency module of
+    /// their closure, in one batch when no head reaches a `main`. A name two of those modules
+    /// both declare refuses the batch, and running every root alone ran each dependency module
+    /// over its whole closure. The retry now runs only the cover, the roots no other root's
+    /// closure contains: here the two heads no head imports. The third head and every dependency
+    /// lie inside a cover root's closure, and so does a root of another batch, which its own
+    /// batch's retry then leaves out. A cover root refused on its own still fails loud, the
+    /// cover falls back to every root when the graph it reads has a cycle, and a ci-verify set
+    /// whose modules import one another is not its own cover. The runner stands in for
+    /// con-leche and counts its runs.
+    #[test]
+    fn con_leche_refused_batch_retries_only_the_roots_no_other_root_covers() -> Result<()> {
+        use crate::kernel::CON_LECHE_DUPLICATE_CONSTANT_TEXT;
+        let dir = make_temp_test_dir("con_leche_retry_cover");
+        let run = || -> Result<()> {
+            fs::create_dir_all(&dir)?;
+            let names = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let set = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+            // The `.olean` import graph. `Head.A` imports `Head.C`; `Init` is a toolchain module.
+            let graph: BTreeMap<&str, Vec<&str>> = BTreeMap::from([
+                ("Head.A", vec!["Head.C", "Dep.P1", "Init"]),
+                ("Head.B", vec!["Dep.Q1", "Dep.Shared"]),
+                ("Head.C", vec!["Dep.P2"]),
+                ("Dep.P1", vec!["Dep.P2", "Dep.Shared"]),
+                ("Dep.P2", vec!["Init"]),
+                ("Dep.Q1", vec!["Dep.Q2"]),
+                ("Dep.Q2", vec![]),
+                ("Dep.Shared", vec!["Init"]),
+            ]);
+            let imports_read = std::cell::RefCell::new(Vec::<String>::new());
+            let imports_of = |m: &str| -> Result<Vec<String>> {
+                imports_read.borrow_mut().push(m.to_string());
+                Ok(graph.get(m).map(|v| names(v)).unwrap_or_default())
+            };
+            // The caller's shape: the roots are the heads plus every dependency module of their
+            // closure, and only the heads have sources, so the dependencies ride the clean batch.
+            let mut roots = names(&["Dep.P1", "Dep.P2", "Dep.Q1", "Dep.Q2", "Dep.Shared"]);
+            roots.extend(names(&["Head.A", "Head.B", "Head.C"]));
+            roots.sort();
+            let modules: BTreeMap<String, ()> = roots.iter().map(|m| (m.clone(), ())).collect();
+            let mut sources = BTreeMap::new();
+            for (m, src) in [
+                ("Head.A", "import Head.C\ntheorem a : True := trivial\n"),
+                ("Head.B", "theorem b : True := trivial\n"),
+                ("Head.C", "theorem c : True := trivial\n"),
+            ] {
+                let p = dir.join(format!("{m}.lean"));
+                fs::write(&p, src)?;
+                sources.insert(m.to_string(), p);
+            }
+            let batches = partition_statement_dump_batches(&modules, &sources);
+            assert_eq!(batches, vec![roots.clone()], "fixture: heads and dependencies share one batch");
+
+            assert_eq!(con_leche_retry_cover(&roots, imports_of)?, set(&["Head.A", "Head.B"]));
+            let mut once = imports_read.borrow().clone();
+            once.sort();
+            once.dedup();
+            assert_eq!(once.len(), imports_read.borrow().len(), "each module's imports are read once");
+
+            let duplicate = format!(
+                "`con-leche --verified` rejected head statement `.olean` closure (exit 1): con-leche: invalid: olean:0: {CON_LECHE_DUPLICATE_CONSTANT_TEXT} helper (olean)"
+            );
+            let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+            // Con-leche's merge refuses any run of more than one root here.
+            let con_leche = |batch: &[String]| -> Result<Option<()>> {
+                calls.borrow_mut().push(batch.to_vec());
+                if batch.len() > 1 {
+                    return Err(anyhow::anyhow!("{duplicate}"));
+                }
+                Ok(None)
+            };
+            let retry_cover = || con_leche_retry_cover(&roots, imports_of);
+            verify_root_partition(&roots, &batches, |batch| {
+                verify_con_leche_batch_or_each_root(batch, retry_cover, con_leche)
+            })?;
+            assert_eq!(
+                *calls.borrow(),
+                vec![roots.clone(), names(&["Head.A"]), names(&["Head.B"])],
+                "the batch once, then the two uncovered heads: 3 con-leche runs, where every root alone made 9"
+            );
+
+            // A cover root refused on its own, by the same name, fails the verify: it is never
+            // retried, and the roots it covers fail with it.
+            calls.borrow_mut().clear();
+            let err = verify_root_partition(&roots, &batches, |batch| {
+                verify_con_leche_batch_or_each_root(batch, retry_cover, |b: &[String]| -> Result<Option<()>> {
+                    calls.borrow_mut().push(b.to_vec());
+                    Err(anyhow::anyhow!("{duplicate}"))
+                })
+            })
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(CON_LECHE_DUPLICATE_CONSTANT_TEXT), "{err:#}");
+            assert_eq!(*calls.borrow(), vec![roots.clone(), names(&["Head.A"])]);
+
+            // A dependency batch refused for the name runs nothing more: its roots lie inside the
+            // heads' closures, and the heads' own batch checks them.
+            let split_roots = names(&["Dep.P1", "Dep.Q1", "Head.A", "Head.B"]);
+            let split = vec![names(&["Dep.P1", "Dep.Q1"]), names(&["Head.A", "Head.B"])];
+            calls.borrow_mut().clear();
+            verify_root_partition(&split_roots, &split, |batch| {
+                verify_con_leche_batch_or_each_root(
+                    batch,
+                    || con_leche_retry_cover(&split_roots, imports_of),
+                    |b: &[String]| -> Result<Option<()>> {
+                        calls.borrow_mut().push(b.to_vec());
+                        if b.iter().any(|m| m.starts_with("Dep.")) {
+                            return Err(anyhow::anyhow!("{duplicate}"));
+                        }
+                        Ok(None)
+                    },
+                )
+            })?;
+            assert_eq!(*calls.borrow(), split, "each batch ran once and no root ran alone");
+
+            // A cycle in the graph read: no root reaches every other, so every root is retried.
+            let cyclic = |m: &str| -> Result<Vec<String>> {
+                Ok(match m {
+                    "Cyc.A" => names(&["Cyc.B"]),
+                    "Cyc.B" => names(&["Cyc.A"]),
+                    _ => Vec::new(),
+                })
+            };
+            let cyc_roots = names(&["Cyc.A", "Cyc.B", "Lone"]);
+            assert_eq!(con_leche_retry_cover(&cyc_roots, cyclic)?, set(&["Cyc.A", "Cyc.B", "Lone"]));
+
+            // ci-verify passes every root-package module, and those import one another.
+            let ci_imports = |m: &str| -> Result<Vec<String>> {
+                Ok(if m.starts_with("Test") { names(&["Main"]) } else { Vec::new() })
+            };
+            let ci_roots = names(&["Main", "TestA", "TestB"]);
+            assert_eq!(con_leche_retry_cover(&ci_roots, ci_imports)?, set(&["TestA", "TestB"]));
             Ok(())
         };
         let res = run();
