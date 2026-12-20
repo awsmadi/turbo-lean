@@ -9726,6 +9726,44 @@ pub(crate) const LAKE_PACKAGE_OVERRIDES_FILE: &str = ".lake/package-overrides.js
 /// the workspace root (Lake 4.37, `LoadConfig.configDir`).
 const LAKE_COMPILED_CONFIG_DIR: &str = ".lake/config";
 
+/// Lake output that a tree or an index tracks, which Lake would take as its own
+/// ([`tracked_lake_output`]).
+pub(crate) enum TrackedLakeOutput {
+    /// A link or a submodule at or under a `.lake` directory, outside the package directories in
+    /// `.lake/packages/`: it points Lake's own files at ones the commit chose.
+    Link,
+    /// An entry at or under a `.lake/config` directory, Lake's compiled-config cache, with that
+    /// directory as the entry spells it.
+    CompiledConfig(PathBuf),
+    /// A compiled module or config (`.olean`, `.olean.trace`) under a `.lake` directory.
+    CompiledOutput,
+}
+
+/// What the tracked entry `rel`, with Git mode `mode` (`120000` a link, `160000` a submodule),
+/// is when it is Lake output a commit must not supply. Lake writes these itself, untracked, and
+/// takes them as made from the text and sources it has: a compiled config under `.lake/config`
+/// whose trace matches the config text, or a module whose `.olean` and trace are present. A
+/// link there points them anywhere. Ordinary tracked files under `.lake` (a vendored package's
+/// sources) are none of these, and neither is a link inside a package directory under
+/// `.lake/packages/<name>/` or a submodule that is (or sits in) such a package directory. Names
+/// match without regard to ASCII case, as a case-insensitive checkout writes them.
+pub(crate) fn tracked_lake_output(rel: &Path, mode: &str) -> Option<TrackedLakeOutput> {
+    let parts: Vec<&std::ffi::OsStr> = rel.iter().collect();
+    let is = |part: &std::ffi::OsStr, name: &str| part.eq_ignore_ascii_case(name);
+    let last_lake = parts.iter().rposition(|p| is(p, ".lake"))?;
+    let under_packages = parts.get(last_lake + 1).is_some_and(|p| is(p, "packages"));
+    if let Some(i) = parts.windows(2).position(|w| is(w[0], ".lake") && is(w[1], "config")) {
+        return Some(TrackedLakeOutput::CompiledConfig(parts[..i + 2].iter().collect()));
+    }
+    match mode {
+        "120000" => return (!(under_packages && parts.len() > last_lake + 3)).then_some(TrackedLakeOutput::Link),
+        "160000" => return (!(under_packages && parts.len() > last_lake + 2)).then_some(TrackedLakeOutput::Link),
+        _ => {}
+    }
+    let name = parts.last()?.to_string_lossy().to_ascii_lowercase();
+    (name.ends_with(".olean") || name.ends_with(".olean.trace")).then_some(TrackedLakeOutput::CompiledOutput)
+}
+
 /// The workspace's Git tracks nothing under [`LAKE_COMPILED_CONFIG_DIR`]. Lake writes that cache
 /// itself, untracked, and imports a compiled config from it in place of the config text the
 /// gate read whenever the cache's trace matches that text (Lake 4.37, `importConfigFile`). A
@@ -18313,6 +18351,41 @@ mod tests {
         };
         assert!(err.contains("tracks `.lake`,"), "{err}");
         Ok(())
+    }
+
+    /// Tracked Lake output in each form, in any ASCII case, and the tracked files under `.lake`
+    /// that are not Lake output (a vendored package's sources, links and submodule).
+    #[test]
+    fn tracked_lake_output_classifies_each_form() {
+        let class = |rel: &str, mode: &str| match tracked_lake_output(Path::new(rel), mode) {
+            None => "none".to_string(),
+            Some(TrackedLakeOutput::Link) => "link".to_string(),
+            Some(TrackedLakeOutput::CompiledConfig(dir)) => format!("config {}", dir.display()),
+            Some(TrackedLakeOutput::CompiledOutput) => "output".to_string(),
+        };
+        let cases = [
+            (".lake/config/0/lakefile.olean", "100644", "config .lake/config"),
+            ("sub/.Lake/Config/1/x.trace", "100644", "config sub/.Lake/Config"),
+            (".lake/config", "100644", "config .lake/config"),
+            (".lake/config", "160000", "config .lake/config"),
+            (".lake/build/lib/lean/P/A.olean", "100644", "output"),
+            (".lake/lakefile.OLEAN.trace", "100755", "output"),
+            (".lake/packages/dep/.lake/build/lib/lean/D.olean", "100644", "output"),
+            (".lake", "120000", "link"),
+            (".lake", "160000", "link"),
+            (".lake/build", "120000", "link"),
+            (".lake/build", "160000", "link"),
+            (".lake/packages/dep", "120000", "link"),
+            (".lake/packages/dep/.lake/build", "120000", "link"),
+            (".lake/packages/dep", "160000", "none"),
+            (".lake/packages/dep/alias", "120000", "none"),
+            (".lake/packages/dep/Dep.lean", "100644", "none"),
+            ("P/A.olean", "100644", "none"),
+            ("docs/.lakeish/config/x", "100644", "none"),
+        ];
+        for (rel, mode, expected) in cases {
+            assert_eq!(class(rel, mode), expected, "{rel} ({mode})");
+        }
     }
 
     /// A flank pinning a known limit, not a fix: with no `lake-manifest.json`, Lake resolves the

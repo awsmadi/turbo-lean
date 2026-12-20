@@ -6200,6 +6200,13 @@ fn materialize_statement_tree(
             "Unsupported Git tree entry: {}",
             rel.display()
         );
+        // A root snapshot (a statement snapshot's own tree; dependency trees are stripped by
+        // their seeders) never takes Lake output from the commit, in either trust mode.
+        if dep_spec.is_none() {
+            if let Some(output) = crate::module_builder::tracked_lake_output(rel, fields[0]) {
+                return Err(tracked_lake_output_refusal(rev, rel, output));
+            }
+        }
         entries.push((
             fields[0].to_owned(),
             fields[2].to_owned(),
@@ -7015,30 +7022,37 @@ fn clear_untrusted_statement_build_products(project: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The trusted base snapshot holds no Lake compiled-config cache (`.lake/config`).
+/// The refusal of a root statement snapshot whose tree at `rev` tracks the Lake output `rel`.
 ///
-/// Lake keeps the compiled configuration of every package in its workspace under
-/// `.lake/config` and imports a cache whose trace matches the configuration text without
-/// elaborating that text again. The snapshot is created empty and filled only from the base
-/// tree, so a cache present here is one the base branch commits, and Lake would load it in
-/// place of the configuration the snapshot holds. The untrusted arm needs no such check: it
-/// removes `.lake` before Lake runs (see [`clear_untrusted_statement_build_products`]).
-fn ensure_base_snapshot_holds_no_compiled_config(
-    base_project: &Path,
-    proj_rel_in_repo: &Path,
-    base: &str,
-) -> Result<()> {
-    let tracked = proj_rel_in_repo.join(".lake").join("config");
-    match fs::symlink_metadata(base_project.join(".lake").join("config")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => anyhow::bail!(
-            "Cannot read `{}` in the snapshot of base revision {base}: {e}: fail-closed static Lake config gate",
-            tracked.display()
+/// Lake imports a compiled config under the workspace's `.lake/config` whose trace matches the
+/// configuration text without elaborating the text again, and takes a module whose `.olean` and
+/// trace are present as built. A snapshot is created empty and filled only from the tree, so
+/// such a file there is one the commit supplies, and Lake would load it in place of what it
+/// would make from the sources the snapshot holds; a tracked link under `.lake` would point it
+/// at files the tree chose. `HEAD` is the PR's side; any other revision is the base.
+fn tracked_lake_output_refusal(
+    rev: &str,
+    rel: &Path,
+    output: crate::module_builder::TrackedLakeOutput,
+) -> anyhow::Error {
+    use crate::module_builder::TrackedLakeOutput;
+    let (label, branch) = if rev == "HEAD" {
+        ("HEAD".to_string(), "PR branch")
+    } else {
+        (format!("Base revision {rev}"), "base branch")
+    };
+    match output {
+        TrackedLakeOutput::CompiledConfig(dir) => anyhow::anyhow!(
+            "{label} tracks `{}`, Lake's compiled-config cache, so Lake would load the compiled config that commit supplies instead of the configuration the snapshot holds; remove `.lake/config` from the {branch} (run `git rm -r --cached -- .lake/config` in the directory that holds it) so Lake makes its own: fail-closed static Lake config gate",
+            dir.display()
         ),
-        Ok(_) => anyhow::bail!(
-            "Base revision {base} tracks `{}`, so Lake would load the compiled config that commit supplies instead of the configuration the base holds; remove `.lake/config` from the base branch (`git rm -r --cached {}`) so Lake makes its own: fail-closed static Lake config gate",
-            tracked.display(),
-            tracked.display()
+        TrackedLakeOutput::CompiledOutput => anyhow::anyhow!(
+            "{label} tracks `{}`, a compiled Lean file under a `.lake` directory, so Lake would take it as built instead of building it from the sources the snapshot holds; remove the tracked `.olean` and `.olean.trace` files under `.lake` from the {branch} so Lake builds its own: fail-closed static Lake config gate",
+            rel.display()
+        ),
+        TrackedLakeOutput::Link => anyhow::anyhow!(
+            "{label} tracks `{}` as a link at or under a `.lake` directory, which would point Lake's own files at ones the tree chose; remove the link from the {branch}: fail-closed static Lake config gate",
+            rel.display()
         ),
     }
 }
@@ -13827,7 +13841,6 @@ fn kernel_statement_changes_and_csimp_with_trust(
             seed_base_statement_dependencies(&base_project, project, cfg, true)?;
             stock_statement_build_with_trust(&base_project, statement_scope, true, false)?;
         } else {
-            ensure_base_snapshot_holds_no_compiled_config(&base_project, &proj_rel_in_repo, base)?;
             if let Some(ref cfg) = trusted_cfg {
                 if let Some(dir) = prepared_base {
                     let root = trusted_base_checkout(&repo, base, Path::new(&dir))?;
@@ -29153,6 +29166,82 @@ end ParityNs
             msg.contains("tracks `.lake/config`")
                 && msg.contains("remove `.lake/config` from the base branch"),
             "expected the base snapshot refusal, got: {msg}"
+        );
+        Ok(())
+    }
+
+    /// When the trusted head overlay fails (here: the scoped statement modules belong to no
+    /// library, `no_owned_targets`), pr-verify builds a head snapshot from HEAD's tree. A HEAD
+    /// that tracks Lake's compiled-config cache is refused there, before Lake runs in the
+    /// snapshot; an ordinary HEAD goes through the same fallback.
+    #[test]
+    fn trusted_head_fallback_snapshot_refuses_a_compiled_config_head_tracks() -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "head_tracks_compiled_config",
+            &[
+                ("P/Main.lean", "theorem t : True := trivial\n"),
+                ("Extra/Q.lean", "theorem q : True := trivial\n"),
+            ],
+        )?;
+        git_init_and_commit(&tree.project, "base")?;
+        let base = git_rev_head(&tree.project)?;
+        let scope = Path::new("Extra");
+
+        // An ordinary HEAD: a statement edit outside every library takes the fallback.
+        fs::write(tree.project.join("Extra/Q.lean"), "theorem q : 1 = 1 := rfl\n")?;
+        git_commit_all(&tree.project, "head edits a standalone module")?;
+        let hits0 = HEAD_OVERLAY_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        let store = TurboStore::open(Some(&tree.root.join("cache-ordinary")))?;
+        kernel_statement_changes_and_csimp_with_trust_for_test(
+            &store,
+            &tree.project,
+            &base,
+            Some(scope),
+            None,
+            &[],
+        )
+        .context("an ordinary HEAD goes through the head snapshot fallback")?;
+        assert_eq!(
+            HEAD_OVERLAY_HITS.load(std::sync::atomic::Ordering::SeqCst),
+            hits0,
+            "the control must take the head snapshot fallback, not the overlay"
+        );
+
+        // HEAD commits a compiled-config cache.
+        let cache = tree.project.join(".lake").join("config").join("0");
+        fs::create_dir_all(&cache)?;
+        fs::write(cache.join("lakefile.olean"), b"not an olean\n")?;
+        fs::write(cache.join("lakefile.olean.trace"), b"{}\n")?;
+        assert!(Command::new("git")
+            .args(["add", "-f", "--", ".lake/config"])
+            .current_dir(&tree.project)
+            .status()?
+            .success());
+        git_commit_all(&tree.project, "head commits the compiled config")?;
+        let store = TurboStore::open(Some(&tree.root.join("cache-tracked")))?;
+        let err = kernel_statement_changes_and_csimp_with_trust_for_test(
+            &store,
+            &tree.project,
+            &base,
+            Some(scope),
+            None,
+            &[],
+        )
+        .expect_err("a HEAD whose tree tracks .lake/config must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("HEAD tracks `.lake/config`")
+                && msg.contains("remove `.lake/config` from the PR branch"),
+            "expected the head snapshot refusal, got: {msg}"
+        );
+        assert_eq!(
+            HEAD_OVERLAY_HITS.load(std::sync::atomic::Ordering::SeqCst),
+            hits0,
+            "the refused run must have taken the head snapshot fallback"
         );
         Ok(())
     }
