@@ -2615,9 +2615,15 @@ mod check_ownership {
                 "the `{label}` refusal must carry the marker exactly when it is a can't-model case: {err:#}"
             );
         }
-        // The I/O flank: the SAME project with an unreadable lakefile fails WITHOUT the
-        // marker and WITH an io cause — the fatal class the guard must not fall back on.
-        let lf = root.join("lakefile.toml");
+        // The I/O flank: the root row's can't-model config, in a project of its own so no
+        // table row's file is reused, made unreadable. It fails WITHOUT the marker and WITH an
+        // io cause: the fatal class the guard must not fall back on.
+        let io_proj = root.join("ioproj");
+        fs::create_dir_all(&io_proj)?;
+        fs::write(io_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let lf = io_proj.join("lakefile.toml");
+        fs::write(&lf, "name = \"app\"\nzzz_unknown_key = 1\n")?;
+        let io_proj = io_proj.canonicalize()?;
         fs::set_permissions(&lf, fs::Permissions::from_mode(0o000))?;
         // Root reads straight through `0o000`, so under a root-run container this flank
         // cannot plant an I/O failure: probe and skip.
@@ -2627,7 +2633,7 @@ mod check_ownership {
             );
             return Ok(());
         }
-        let io_err = crate::module_builder::resolve_project_config(&root)
+        let io_err = crate::module_builder::resolve_project_config(&io_proj)
             .expect_err("an unreadable lakefile must refuse");
         fs::set_permissions(&lf, fs::Permissions::from_mode(0o644))?;
         assert!(
@@ -2698,15 +2704,32 @@ mod check_ownership {
         // mtimes are backdated: a write in place moves the mtime and a replace by rename moves
         // the inode, so a degraded write that keeps a family's file count still shows.
         type Artifact = (std::ffi::OsString, u64, u64, std::time::SystemTime);
+        // The entries of `dir` whose names start with `prefix`. A dir that does not exist
+        // holds none, so the descriptive asserts below fire instead of a bare not-found; any
+        // other read failure names the dir and the family.
+        let family_entries = |dir: &Path, prefix: &str| -> Result<Vec<fs::DirEntry>> {
+            let read = || format!("reading `{}` for the `{prefix}` family", dir.display());
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(e).with_context(read),
+            };
+            let mut found = Vec::new();
+            for e in entries {
+                let e = e.with_context(read)?;
+                if e.file_name().to_string_lossy().starts_with(prefix) {
+                    found.push(e);
+                }
+            }
+            Ok(found)
+        };
         let artifacts = |dir: &Path, prefix: &str| -> Result<Vec<Artifact>> {
             use std::os::unix::fs::MetadataExt;
             let mut found = Vec::new();
-            for e in fs::read_dir(dir)? {
-                let e = e?;
-                if e.file_name().to_string_lossy().starts_with(prefix) {
-                    let m = fs::symlink_metadata(e.path())?;
-                    found.push((e.file_name(), m.len(), m.ino(), m.modified()?));
-                }
+            for e in family_entries(dir, prefix)? {
+                let m = fs::symlink_metadata(e.path())
+                    .with_context(|| format!("stat `{}`", e.path().display()))?;
+                found.push((e.file_name(), m.len(), m.ino(), m.modified()?));
             }
             found.sort();
             Ok(found)
@@ -2737,11 +2760,11 @@ mod check_ownership {
         );
         let backdated = std::time::UNIX_EPOCH + std::time::Duration::from_secs(3600);
         for (dir, prefix, _) in &families {
-            for e in fs::read_dir(dir.as_path())? {
-                let e = e?;
-                if e.file_name().to_string_lossy().starts_with(prefix) {
-                    fs::File::options().write(true).open(e.path())?.set_modified(backdated)?;
-                }
+            for e in family_entries(dir.as_path(), *prefix)? {
+                // Read-only is enough: the owner may set a file's times through any handle.
+                fs::File::open(e.path())
+                    .and_then(|f| f.set_modified(backdated))
+                    .with_context(|| format!("backdating `{}`", e.path().display()))?;
             }
         }
         let before = families
@@ -3217,7 +3240,8 @@ mod check_ownership {
     /// The split mints the marker into the shard identity, and every key derivation carries
     /// it outward: the theorem-shard key re-applies it on its hash output, the fission key
     /// concatenates the marked hash verbatim, and the client-attested key keeps the marked
-    /// shard key whole.
+    /// shard key whole. The fixture's fresh store goes unused here: one constructor keeps
+    /// every route test on the very identities this test derives.
     #[test]
     fn degraded_key_derivations_carry_the_marker() -> Result<()> {
         let fx = DegradedKeys::new("derive")?;
@@ -3350,8 +3374,7 @@ mod check_ownership {
     #[test]
     fn an_all_degraded_begin_and_commit_stages_nothing() -> Result<()> {
         let mut fx = DegradedKeys::new("inflight")?;
-        let marked_key = fx.marked_key.clone();
-        let src = DegradedKeys::SRC;
+        let (marked_key, inflight_key) = (fx.marked_key.clone(), fx.clean_key.clone());
         let store = &mut fx.store;
         let begin = store.begin_inflight_publish_theorem_shards(
             "tc",
@@ -3373,13 +3396,8 @@ mod check_ownership {
             !store.has_theorem_shard(&marked_key),
             "an explicit begin+commit of a marked key must leave no row"
         );
-        // Control through the same pair, on a clean key the store does not hold yet.
-        let inflight_split =
-            crate::splitter::split_lean_source(src, &["inflight-ctl".to_string()]);
-        let inflight_key = compute_shard_key(
-            "tc",
-            inflight_split.shards.first().expect("the inflight control shards too"),
-        );
+        // Control through the same pair, on the clean key: this test's store is fresh, so it
+        // does not hold that key yet.
         assert!(
             !inflight_key.contains(INVALID_SEARCH_DIRS_PREFIX)
                 && !store.has_theorem_shard(&inflight_key),
@@ -3518,7 +3536,9 @@ mod check_ownership {
     /// it, so malformed outputs fail alike on both runs). Handing the marked call a blob that
     /// is PROVEN absent pins the ordering: past the gate, that very blob makes the publisher
     /// bail "missing or torn", which is exactly what the clean control shows. `Degraded` is
-    /// the publisher's "nothing persisted" answer.
+    /// the publisher's "nothing persisted" answer. A clean publish over a staged blob then
+    /// lands, and the same action-row reader finds it, so the marked absence is read on a
+    /// surface this publisher really writes.
     #[test]
     fn a_degraded_worktree_publish_persists_nothing() -> Result<()> {
         let mut fx = DegradedKeys::new("worktree")?;
@@ -3609,6 +3629,40 @@ mod check_ownership {
         assert!(
             format!("{wt_clean_err:#}").contains("missing or torn"),
             "control: the clean worktree publish must die at the blob probe, not the gate: {wt_clean_err:#}"
+        );
+        // Positive control for THIS publisher's row: a clean worktree publish over a staged
+        // blob of the same entry shape lands, and the reader the marked assert above uses
+        // finds its row. A red here means this publisher stores where that reader does not
+        // look, which would leave the marked assert vacuous.
+        let staged_bytes = b"clean-worktree-bytes";
+        let staged = crate::db::BlobEntry {
+            blob_hash: store.store_immutable_blob(staged_bytes, "file", "trusted", 0)?,
+            kind: "file".to_string(),
+            size_bytes: staged_bytes.len() as u64,
+            rel_path: "out/wt.olean".to_string(),
+        };
+        let wt_stored_key = format!("wt-stored-{clean_key}");
+        let stored = store.publish_ingested_worktree_action(
+            None,
+            &wt_stored_key,
+            "tc",
+            "worktree",
+            &dir,
+            "proj",
+            &[],
+            std::slice::from_ref(&staged),
+            1,
+            "trusted",
+            0,
+            None,
+        )?;
+        assert!(
+            stored.published().is_some(),
+            "control: a clean worktree publish over a staged blob must publish its row"
+        );
+        assert!(
+            store.has_cached_action_readonly(&wt_stored_key, "trusted")?,
+            "control: the action-row read finds the clean worktree publish's row"
         );
         Ok(())
     }
