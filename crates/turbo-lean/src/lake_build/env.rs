@@ -2228,3 +2228,20 @@ mod cache_form_mint_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod discard_warning_needle_tests {
+    use super::*;
+
+    /// `tests/daemon_lifecycle.rs` builds against the binary alone, so it matches the discard
+    /// warnings by a literal copy of `LAKE_ENV_DISCARD_WARNING`; this pins that copy, so a
+    /// reworded prefix fails here, by name, instead of leaving the CLI test's no-discard check
+    /// matching a prefix the binary no longer prints.
+    #[test]
+    fn lake_env_discard_warning_is_the_cli_test_needle() {
+        assert_eq!(
+            LAKE_ENV_DISCARD_WARNING, "[turbo-lean] warning: discarding an",
+            "the discard prefix moved; move LAKE_ENV_DISCARD_NEEDLE in tests/daemon_lifecycle.rs with it"
+        );
+    }
+}

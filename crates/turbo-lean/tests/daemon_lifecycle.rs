@@ -30,6 +30,12 @@ const ENTRY_RULE_NEEDLE: &str = "cannot be a LEAN_PATH entry";
 const ENTRY_SEPARATOR_NEEDLE: &str = "one of its list separators";
 /// The project-dir rule's refusal (`absolute_project_dir`).
 const PROJECT_DIR_SEPARATOR_NEEDLE: &str = "a path-list separator";
+/// The text every Lake-env discard warning starts with (`LAKE_ENV_DISCARD_WARNING`), a
+/// literal here for the same reason; the crate's
+/// `lake_env_discard_warning_is_the_cli_test_needle` pins it. The heal test's positive and
+/// negative checks both read it, so a moved prefix fails the positive instead of passing the
+/// negative.
+const LAKE_ENV_DISCARD_NEEDLE: &str = "[turbo-lean] warning: discarding an";
 
 /// A log with the warning lines removed — BOTH prefixes the binary emits
 /// (`[turbo-lean] warning:` from the library's sinks, `turbo-lean: warning:` from the
@@ -461,7 +467,7 @@ fn eval_fails_closed_when_the_project_lake_env_does_not_resolve() {
         "eval with caller LEAN_PATH after the env became unresolvable: {status}, planted olean named in output: {planted_named}"
     ));
     assert!(
-        log.contains("discarding an invalid cached Lake env"),
+        log.contains(&format!("{LAKE_ENV_DISCARD_NEEDLE} invalid cached Lake env")),
         "the bad HIT must heal the SEEDED SQLite row (did the seed eval really seed?):\n{log}"
     );
     // Warning lines removed, and the cause read only past the gate's own context line
@@ -489,10 +495,11 @@ fn eval_fails_closed_when_the_project_lake_env_does_not_resolve() {
     // Phase 3's heal must have STUCK: a discard warning in THIS phase means the delete left
     // the row behind (or re-materialized it) and the "heal" re-fires on every resolve — the
     // permanent-churn shape the compare-and-delete exists to prevent. Matched on the text
-    // every Lake-env discard warning starts with (`LAKE_ENV_DISCARD_WARNING`), so an
-    // unreadable-row heal fails this phase as an invalid-row or shared-memory one does.
+    // every Lake-env discard warning starts with (`LAKE_ENV_DISCARD_NEEDLE`, the prefix phase
+    // 3's positive reads), so an unreadable-row heal fails this phase as an invalid-row or
+    // shared-memory one does.
     assert!(
-        !log.contains("[turbo-lean] warning: discarding an"),
+        !log.contains(LAKE_ENV_DISCARD_NEEDLE),
         "phase 3's discard did not stick — a row is still being healed in phase 4:\n{log}"
     );
 }
