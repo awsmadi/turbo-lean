@@ -21,6 +21,16 @@ fn evidence(message: String) {
 /// tests included: a skip-on-missing arm would report `ok` from libtest with nothing run.
 const FIXTURE_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 
+/// The separator wordings the colon-path pins read. This file builds against the binary
+/// alone, so they are literals here; the crate's `separator_rules_emit_the_cli_test_needles`
+/// pins each to what its rule emits. The lake-entry rule's context line, then its separator
+/// cause (`LakeEnvEntryError::describe`); a non-UTF-8 entry carries the first and not the
+/// second.
+const ENTRY_RULE_NEEDLE: &str = "cannot be a LEAN_PATH entry";
+const ENTRY_SEPARATOR_NEEDLE: &str = "one of its list separators";
+/// The project-dir rule's refusal (`absolute_project_dir`).
+const PROJECT_DIR_SEPARATOR_NEEDLE: &str = "a path-list separator";
+
 /// A log with the warning lines removed — BOTH prefixes the binary emits
 /// (`[turbo-lean] warning:` from the library's sinks, `turbo-lean: warning:` from the
 /// CLI's own at `main.rs`) — for asserts that must read the GATE'S OWN lines: the heal
@@ -86,6 +96,66 @@ fn colon_fixture(dir_name: &str) -> (Fixture, PathBuf) {
     // and the toolchain read finds the fixture's pin without walking up.
     fs::copy(f.root.join("lean-toolchain"), proj.join("lean-toolchain")).unwrap();
     (f, proj)
+}
+
+/// One `eval` of `file` under `--project-dir <project_dir>`, with no daemon and a non-zero
+/// timeout (so the stateless eval cache cannot answer before the env resolves), the
+/// caller's `LEAN_PATH` set to `lean_path_env` or removed, and `extra` appended (the
+/// `--lean-path` flag arm). Answers the exit status and the run's combined log.
+fn eval_in(
+    f: &Fixture,
+    file: &str,
+    project_dir: &str,
+    lean_path_env: Option<&Path>,
+    extra: &[&std::ffi::OsStr],
+) -> (std::process::ExitStatus, String) {
+    let mut cmd = f.command();
+    cmd.args([
+        "eval",
+        file,
+        "--project-dir",
+        project_dir,
+        "--no-daemon",
+        "--timeout-ms",
+        "60000",
+    ]);
+    match lean_path_env {
+        Some(lp) => {
+            cmd.env("LEAN_PATH", lp);
+        }
+        None => {
+            cmd.env_remove("LEAN_PATH");
+        }
+    }
+    cmd.args(extra);
+    let out = f.run(cmd);
+    (out.status, String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The `--lean-path <dir>` flag, as `eval_in`'s extra arguments.
+fn lean_path_flag(dir: &Path) -> [&std::ffi::OsStr; 2] {
+    [std::ffi::OsStr::new("--lean-path"), dir.as_os_str()]
+}
+
+/// The broken project the eval-gate tests share: a configured root (`import App` in `F.lean`,
+/// two toolchain-only files) whose project lib dir is a symlink to a non-UTF-8 dir, which the
+/// UTF-8 gate rejects on a fresh spawn too, so no eval against it resolves the project env.
+fn eval_gate_fixture() -> Fixture {
+    let f = Fixture::new();
+    fs::write(
+        f.root.join("lakefile.toml"),
+        "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n",
+    )
+    .unwrap();
+    fs::write(f.root.join("App.lean"), "def appValue : Nat := 1\n").unwrap();
+    fs::write(f.root.join("F.lean"), "import App\n#eval appValue\n").unwrap();
+    fs::write(f.root.join("Core.lean"), "#eval 1 + 1\n").unwrap();
+    fs::write(f.root.join("CoreImp.lean"), "import Init\n#eval 1 + 1\n").unwrap();
+    let lib = f.root.join(".lake/build/lib/lean");
+    fs::create_dir_all(f.root.join(".lake/build/lib")).unwrap();
+    fs::create_dir_all(f.root.join(".lake/packages")).unwrap();
+    poison_lib_with_non_utf8_symlink(&f.root, &lib);
+    f
 }
 
 fn wait_until(
@@ -360,28 +430,7 @@ fn eval_fails_closed_when_the_project_lake_env_does_not_resolve() {
     fs::create_dir_all(&ext).unwrap();
     let planted = ext.join("App.olean");
     fs::write(&planted, b"planted-caller-olean").unwrap();
-    let eval = |lean_path: Option<&Path>| {
-        let mut cmd = f.command();
-        cmd.args([
-            "eval",
-            "F.lean",
-            "--project-dir",
-            ".",
-            "--no-daemon",
-            "--timeout-ms",
-            "60000",
-        ]);
-        match lean_path {
-            Some(lp) => {
-                cmd.env("LEAN_PATH", lp);
-            }
-            None => {
-                cmd.env_remove("LEAN_PATH");
-            }
-        }
-        let out = f.run(cmd);
-        (out.status, String::from_utf8_lossy(&out.stdout).into_owned())
-    };
+    let eval = |lean_path: Option<&Path>| eval_in(&f, "F.lean", ".", lean_path, &[]);
     // 1. Seed the Lake env cache (SQLite under TURBO_LEAN_HOME) with LEAN_PATH unset; the
     //    Lean outcome of this run does not matter, but the RESOLVE must succeed, or every
     //    later phase silently exercises only the fresh tier instead of a cache hit.
@@ -448,58 +497,15 @@ fn eval_fails_closed_when_the_project_lake_env_does_not_resolve() {
     );
 }
 
-/// The fail-closed eval gate, its cost complement, and its named escape, on one broken
-/// project. Phase 1: a file with a PROJECT import (`import App`) gates when the resolve
-/// fails, and the error names `--lean-path`. Phase 2: a TOOLCHAIN-ONLY file (no explicit
-/// import; a module-less source still imports Init implicitly) evaluates on the caller's
-/// path instead of gating, with ONE warning line that says the env did not resolve and
-/// carries the resolver's cause — its imports cannot resolve against the wrong search
-/// path, so refusing it would buy no safety. Phase 3: `--lean-path` (the arm above the
-/// gate) evaluates the same file with NO
-/// resolve and NO warning — the warning's absence is what tells the flag arm from phase
-/// 2's fallback arm, since both exit 0 on this file.
+/// The fail-closed eval gate fires for a file with a PROJECT import (`import App`) when the
+/// project's Lake env does not resolve, and its error names the `--lean-path` escape.
 #[test]
 fn eval_gate_error_names_the_lean_path_escape() {
     let _serial = LIFECYCLE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let f = Fixture::new();
-    fs::write(
-        f.root.join("lakefile.toml"),
-        "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n",
-    )
-    .unwrap();
-    fs::write(f.root.join("App.lean"), "def appValue : Nat := 1\n").unwrap();
-    fs::write(f.root.join("F.lean"), "import App\n#eval appValue\n").unwrap();
-    fs::write(f.root.join("Core.lean"), "#eval 1 + 1\n").unwrap();
-    fs::write(f.root.join("CoreImp.lean"), "import Init\n#eval 1 + 1\n").unwrap();
-    // The resolve fails the way the gate test above breaks it: the project lib dir is a
-    // symlink to a non-UTF-8 dir, which the UTF-8 gate rejects on a fresh spawn too.
-    let lib = f.root.join(".lake/build/lib/lean");
-    fs::create_dir_all(f.root.join(".lake/build/lib")).unwrap();
-    fs::create_dir_all(f.root.join(".lake/packages")).unwrap();
-    poison_lib_with_non_utf8_symlink(&f.root, &lib);
-    let eval = |file: &str, lean_path: Option<&Path>| {
-        let mut cmd = f.command();
-        cmd.args([
-            "eval",
-            file,
-            "--project-dir",
-            ".",
-            "--no-daemon",
-            "--timeout-ms",
-            "60000",
-        ]);
-        cmd.env_remove("LEAN_PATH");
-        if let Some(lp) = lean_path {
-            cmd.arg("--lean-path");
-            cmd.arg(lp);
-        }
-        let out = f.run(cmd);
-        (out.status, String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    // 1. The gate fires for the non-input-declaring project and its error names the escape.
-    let (status, log) = eval("F.lean", None);
+    let f = eval_gate_fixture();
+    let (status, log) = eval_in(&f, "F.lean", ".", None, &[]);
     evidence(format!("gate eval: {status}"));
     assert!(
         !status.success()
@@ -507,14 +513,24 @@ fn eval_gate_error_names_the_lean_path_escape() {
             && log.contains("pass --lean-path to evaluate against an explicit search path"),
         "the gate error must fire and name the --lean-path escape ({status}):\n{log}"
     );
-    // 2. The cost complement: the toolchain-only file EVALUATES on the caller's path
-    //    (empty here, LEAN_PATH removed) instead of gating, and the fallback is said out
-    //    loud — one warning line naming the unresolved env and carrying the resolver's
-    //    cause. The discriminating pair: the RAW log holds the UTF-8 cause (inside the
-    //    warning), while the warning-stripped log holds neither it nor any gate block, so
-    //    the cause was spoken by the warning and nowhere else. This phase RUNS Lean, so it
-    //    needs the fixture toolchain installed, like every other test in this file.
-    let (status, log) = eval("Core.lean", None);
+}
+
+/// The gate's cost complement: a TOOLCHAIN-ONLY file (no explicit import; a module-less source
+/// still imports Init implicitly) evaluates on the caller's path instead of gating, with ONE
+/// warning line that says the env did not resolve and carries the resolver's cause. Its
+/// imports cannot resolve against the wrong search path, so refusing it would buy no safety.
+/// This test RUNS Lean, so it needs the fixture toolchain installed, like every other test in
+/// this file.
+#[test]
+fn eval_gate_lets_a_toolchain_only_file_fall_back_to_the_caller_path() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
+    // The caller's path is empty here (LEAN_PATH removed). The discriminating pair: the RAW
+    // log holds the UTF-8 cause (inside the warning), while the warning-stripped log holds
+    // neither it nor any gate block, so the cause was spoken by the warning and nowhere else.
+    let (status, log) = eval_in(&f, "Core.lean", ".", None, &[]);
     evidence(format!("toolchain-only fallback eval: {status}"));
     let gated = non_warning_lines(&log);
     assert!(
@@ -527,31 +543,37 @@ fn eval_gate_error_names_the_lean_path_escape() {
         "the toolchain-only file must evaluate on the caller's path with the one-line \
          warning naming the unresolved env, and must not gate ({status}):\n{log}"
     );
-    // 2b. The SHADOW flank of the cost complement: toolchain-only is a property of what
-    //     Lean would LOAD, not of an import's name. The fallback runs on the caller's
-    //     LEAN_PATH verbatim, and Lean's search takes the first dir holding the module's
-    //     root package — so a caller dir carrying a planted `Init.olean` must GATE, never
-    //     evaluate over the shadow. The planted bytes are garbage on purpose: the gate
-    //     refuses before any eval, so nothing ever loads them.
+    // The control for the shadow tests: the same fallback under a caller LEAN_PATH holding
+    // only an EMPTY dir, for an explicit builtin import. The gate keys on the SHADOW, not on
+    // LEAN_PATH being set or on the import being explicit.
+    let clean_dir = f.root.join("clean-lp");
+    fs::create_dir_all(&clean_dir).unwrap();
+    let (status, log) = eval_in(&f, "CoreImp.lean", ".", Some(clean_dir.as_path()), &[]);
+    evidence(format!("unshadowed toolchain-only eval: {status}"));
+    assert!(
+        status.success()
+            && log.contains("on the caller's path, since its imports need only the toolchain"),
+        "an explicit builtin import with no shadow must still take the fallback \
+         ({status}):\n{log}"
+    );
+}
+
+/// The SHADOW flank of the cost complement: toolchain-only is a property of what Lean would
+/// LOAD, not of an import's name. The fallback runs on the caller's LEAN_PATH verbatim, and
+/// Lean's search takes the first dir holding the module's root package, so a caller dir that
+/// shadows a toolchain import must GATE, never evaluate over the shadow.
+#[test]
+fn eval_gate_refuses_a_caller_path_that_shadows_a_toolchain_import() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
+    // A planted `Init.olean`. The bytes are garbage on purpose: the gate refuses before any
+    // eval, so nothing ever loads them.
     let shadow_dir = f.root.join("shadow-lp");
     fs::create_dir_all(&shadow_dir).unwrap();
     fs::write(shadow_dir.join("Init.olean"), b"not an olean").unwrap();
-    let eval_with_env_lp = |file: &str, lp_dir: &Path| {
-        let mut cmd = f.command();
-        cmd.args([
-            "eval",
-            file,
-            "--project-dir",
-            ".",
-            "--no-daemon",
-            "--timeout-ms",
-            "60000",
-        ]);
-        cmd.env("LEAN_PATH", lp_dir);
-        let out = f.run(cmd);
-        (out.status, String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    let (status, log) = eval_with_env_lp("CoreImp.lean", shadow_dir.as_path());
+    let (status, log) = eval_in(&f, "CoreImp.lean", ".", Some(shadow_dir.as_path()), &[]);
     evidence(format!("shadowed toolchain-only eval: {status}"));
     assert!(
         !status.success()
@@ -564,7 +586,7 @@ fn eval_gate_error_names_the_lean_path_escape() {
     // (the header parser pushes the implicit spec whenever `prelude` is absent), so
     // the SAME shadow must gate it too — a vacuous written-imports check would have
     // evaluated it over the planted olean.
-    let (status, log) = eval_with_env_lp("Core.lean", shadow_dir.as_path());
+    let (status, log) = eval_in(&f, "Core.lean", ".", Some(shadow_dir.as_path()), &[]);
     evidence(format!("shadowed implicit-Init eval: {status}"));
     assert!(
         !status.success()
@@ -573,25 +595,34 @@ fn eval_gate_error_names_the_lean_path_escape() {
         "a caller dir shadowing the implicit Init must gate an import-less file \
          ({status}):\n{log}"
     );
-    // 2c. The TRANSITIVE flank: Lean resolves the whole import CLOSURE through the
-    //     served path, so a caller dir that merely CLAIMS a toolchain root package
-    //     (an empty `Std/` subdir — no olean any written import names) must gate
-    //     `import Lean`: the toolchain's own Lean.olean imports Std.* internally,
-    //     and the claiming tree would win that search.
+    // The TRANSITIVE flank: Lean resolves the whole import CLOSURE through the served path,
+    // so a caller dir that merely CLAIMS a toolchain root package (an empty `Std/` subdir,
+    // no olean any written import names) must gate `import Lean`: the toolchain's own
+    // Lean.olean imports Std.* internally, and the claiming tree would win that search.
     let shadow_tree = f.root.join("shadow-tree");
     fs::create_dir_all(shadow_tree.join("Std")).unwrap();
     fs::write(f.root.join("CoreLean.lean"), "import Lean\n#eval 1 + 1\n").unwrap();
-    let (status, log) = eval_with_env_lp("CoreLean.lean", shadow_tree.as_path());
+    let (status, log) = eval_in(&f, "CoreLean.lean", ".", Some(shadow_tree.as_path()), &[]);
     evidence(format!("transitive-shadow eval: {status}"));
     assert!(
         !status.success() && log.contains("fail-closed eval gate"),
         "a caller dir claiming a toolchain root package must gate the closure \
          ({status}):\n{log}"
     );
-    // 2d. A workspace that DECLARES Lake file inputs gates even a toolchain-only
-    //     file: declared inputs wire files into elaboration, the fallback would
-    //     evaluate without them, and the remote arm already excludes such
-    //     workspaces: the two arms must agree.
+}
+
+/// A workspace that DECLARES Lake file inputs gates even a toolchain-only file: declared
+/// inputs wire files into elaboration, the fallback would evaluate without them, and the
+/// remote arm already excludes such workspaces, so the two arms must agree. The flag arm
+/// agrees with the gate's silence about `--lean-path`: on the declaring workspace the flag
+/// is refused by the arm itself (declared inputs are wired by the resolved Lake env, not a
+/// search path), so no hint teaches a bypass.
+#[test]
+fn eval_gate_and_flag_refuse_a_workspace_that_declares_inputs() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
     let declproj = f.root.join("declproj");
     fs::create_dir_all(declproj.join(".lake/build/lib")).unwrap();
     fs::create_dir_all(declproj.join(".lake/packages")).unwrap();
@@ -610,19 +641,7 @@ fn eval_gate_error_names_the_lean_path_escape() {
     fs::write(declproj.join("seed.txt"), "x\n").unwrap();
     fs::write(declproj.join("Core3.lean"), "#eval 1 + 1\n").unwrap();
     poison_lib_with_non_utf8_symlink(&declproj, &declproj.join(".lake/build/lib/lean"));
-    let mut cmd = f.command();
-    cmd.args([
-        "eval",
-        "declproj/Core3.lean",
-        "--project-dir",
-        "declproj",
-        "--no-daemon",
-        "--timeout-ms",
-        "60000",
-    ]);
-    cmd.env_remove("LEAN_PATH");
-    let out = f.run(cmd);
-    let (status, log) = (out.status, String::from_utf8_lossy(&out.stdout).into_owned());
+    let (status, log) = eval_in(&f, "declproj/Core3.lean", "declproj", None, &[]);
     evidence(format!("declared-inputs toolchain-only eval: {status}"));
     assert!(
         !status.success()
@@ -632,27 +651,17 @@ fn eval_gate_error_names_the_lean_path_escape() {
         "a declaring workspace must gate even a toolchain-only file, and its refusal \
          must NOT offer the --lean-path escape the flag arm refuses it ({status}):\n{log}"
     );
-    // 2e. The flag arm AGREES with the hint's silence: --lean-path on the declaring
-    //     workspace is refused by the arm itself (declared inputs are wired by the
-    //     resolved Lake env, not a search path), so no hint teaches a bypass; phase 3
-    //     below proves the same flag still escapes for the NON-declaring population.
+    // The flag arm: `lean_path_flag_evaluates_past_the_gate_with_no_resolve` proves the same
+    // flag still escapes for the NON-declaring population.
     let decl_lp = f.root.join("decl-lp");
     fs::create_dir_all(&decl_lp).unwrap();
-    let mut cmd = f.command();
-    cmd.args([
-        "eval",
+    let (status, log) = eval_in(
+        &f,
         "declproj/Core3.lean",
-        "--project-dir",
         "declproj",
-        "--no-daemon",
-        "--timeout-ms",
-        "60000",
-    ]);
-    cmd.env_remove("LEAN_PATH");
-    cmd.arg("--lean-path");
-    cmd.arg(&decl_lp);
-    let out = f.run(cmd);
-    let (status, log) = (out.status, String::from_utf8_lossy(&out.stdout).into_owned());
+        None,
+        &lean_path_flag(&decl_lp),
+    );
     evidence(format!("declared-inputs --lean-path eval: {status}"));
     assert!(
         !status.success()
@@ -662,12 +671,19 @@ fn eval_gate_error_names_the_lean_path_escape() {
         "--lean-path on a declaring workspace must be refused by the flag arm, and the \
          refusal must say why ({status}):\n{log}"
     );
-    // 2f. The refusal keys on the PRECISE parse-level signal, so a SCAN false
-    //     positive (the may-declare text scan matches comments and strings) neither
-    //     refuses the flag nor mislabels the gate error: a workspace whose lakefile
-    //     only MENTIONS `input_file` in a comment gates with the hint and WITHOUT the
-    //     declaring claim, and `--lean-path` still escapes (a broken env plus a refused
-    //     flag would leave no route).
+}
+
+/// The declaring refusal keys on the PRECISE parse-level signal, so a SCAN false positive (the
+/// may-declare text scan matches comments and strings) neither refuses the flag nor mislabels
+/// the gate error: a workspace whose lakefile only MENTIONS `input_file` in a comment gates
+/// with the hint and WITHOUT the declaring claim, and `--lean-path` still escapes (a broken
+/// env plus a refused flag would leave no route).
+#[test]
+fn eval_gate_keys_the_declaring_claim_on_the_parse_not_the_scan() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
     let scanfp = f.root.join("scanfp");
     fs::create_dir_all(scanfp.join(".lake/build/lib")).unwrap();
     fs::create_dir_all(scanfp.join(".lake/packages")).unwrap();
@@ -679,19 +695,7 @@ fn eval_gate_error_names_the_lean_path_escape() {
     .unwrap();
     fs::write(scanfp.join("Core4.lean"), "#eval 1 + 1\n").unwrap();
     poison_lib_with_non_utf8_symlink(&scanfp, &scanfp.join(".lake/build/lib/lean"));
-    let mut cmd = f.command();
-    cmd.args([
-        "eval",
-        "scanfp/Core4.lean",
-        "--project-dir",
-        "scanfp",
-        "--no-daemon",
-        "--timeout-ms",
-        "60000",
-    ]);
-    cmd.env_remove("LEAN_PATH");
-    let out = f.run(cmd);
-    let (status, log) = (out.status, String::from_utf8_lossy(&out.stdout).into_owned());
+    let (status, log) = eval_in(&f, "scanfp/Core4.lean", "scanfp", None, &[]);
     evidence(format!("scan-false-positive gate eval: {status}"));
     assert!(
         !status.success()
@@ -703,31 +707,31 @@ fn eval_gate_error_names_the_lean_path_escape() {
     );
     let scanfp_lp = f.root.join("scanfp-lp");
     fs::create_dir_all(&scanfp_lp).unwrap();
-    let mut cmd = f.command();
-    cmd.args([
-        "eval",
+    let (status, log) = eval_in(
+        &f,
         "scanfp/Core4.lean",
-        "--project-dir",
         "scanfp",
-        "--no-daemon",
-        "--timeout-ms",
-        "60000",
-    ]);
-    cmd.env_remove("LEAN_PATH");
-    cmd.arg("--lean-path");
-    cmd.arg(&scanfp_lp);
-    let out = f.run(cmd);
-    let (status, log) = (out.status, String::from_utf8_lossy(&out.stdout).into_owned());
+        None,
+        &lean_path_flag(&scanfp_lp),
+    );
     evidence(format!("scan-false-positive --lean-path eval: {status}"));
     assert!(
         status.success() && !log.contains("--lean-path cannot evaluate"),
         "--lean-path must still escape a workspace the scan merely suspects \
          ({status}):\n{log}"
     );
-    // 2g. A workspace that declares NO file inputs but whose dependency declares a custom
-    //     `target` sets the inputs tag too (a native recipe binds into the module keys), so
-    //     it gates without the hint and the flag is refused, and both refusals say what the
-    //     workspace really declares, never "declares Lake file inputs".
+}
+
+/// A workspace that declares NO file inputs but whose dependency declares a custom `target`
+/// sets the inputs tag too (a native recipe binds into the module keys), so it gates without
+/// the hint and the flag is refused, and both refusals say what the workspace really
+/// declares, never "declares Lake file inputs".
+#[test]
+fn eval_gate_names_a_native_recipe_workspace_in_both_refusals() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
     let natproj = f.root.join("natproj");
     let natdep = natproj.join(".lake/packages/natdep");
     fs::create_dir_all(&natdep).unwrap();
@@ -747,19 +751,7 @@ fn eval_gate_error_names_the_lean_path_escape() {
     fs::write(natproj.join("Core5.lean"), "#eval 1 + 1\n").unwrap();
     poison_lib_with_non_utf8_symlink(&natproj, &natproj.join(".lake/build/lib/lean"));
     let native_claim = "whose workspace declares a native Lake recipe";
-    let mut cmd = f.command();
-    cmd.args([
-        "eval",
-        "natproj/Core5.lean",
-        "--project-dir",
-        "natproj",
-        "--no-daemon",
-        "--timeout-ms",
-        "60000",
-    ]);
-    cmd.env_remove("LEAN_PATH");
-    let out = f.run(cmd);
-    let (status, log) = (out.status, String::from_utf8_lossy(&out.stdout).into_owned());
+    let (status, log) = eval_in(&f, "natproj/Core5.lean", "natproj", None, &[]);
     evidence(format!("native-recipe gate eval: {status}"));
     assert!(
         !status.success()
@@ -772,21 +764,13 @@ fn eval_gate_error_names_the_lean_path_escape() {
     );
     let natproj_lp = f.root.join("natproj-lp");
     fs::create_dir_all(&natproj_lp).unwrap();
-    let mut cmd = f.command();
-    cmd.args([
-        "eval",
+    let (status, log) = eval_in(
+        &f,
         "natproj/Core5.lean",
-        "--project-dir",
         "natproj",
-        "--no-daemon",
-        "--timeout-ms",
-        "60000",
-    ]);
-    cmd.env_remove("LEAN_PATH");
-    cmd.arg("--lean-path");
-    cmd.arg(&natproj_lp);
-    let out = f.run(cmd);
-    let (status, log) = (out.status, String::from_utf8_lossy(&out.stdout).into_owned());
+        None,
+        &lean_path_flag(&natproj_lp),
+    );
     evidence(format!("native-recipe --lean-path eval: {status}"));
     assert!(
         !status.success()
@@ -796,29 +780,23 @@ fn eval_gate_error_names_the_lean_path_escape() {
         "--lean-path on a native-recipe workspace must be refused with its own reason \
          ({status}):\n{log}"
     );
-    // The control pair: the same file under a caller LEAN_PATH holding only an EMPTY
-    // dir still takes the fallback — the gate keys on the SHADOW, not on LEAN_PATH
-    // being set or on the import being explicit.
-    let clean_dir = f.root.join("clean-lp");
-    fs::create_dir_all(&clean_dir).unwrap();
-    let (status, log) = eval_with_env_lp("CoreImp.lean", clean_dir.as_path());
-    evidence(format!("unshadowed toolchain-only eval: {status}"));
-    assert!(
-        status.success()
-            && log.contains("on the caller's path, since its imports need only the toolchain"),
-        "an explicit builtin import with no shadow must still take the fallback \
-         ({status}):\n{log}"
-    );
-    // 3. The named escape works: the same file evaluates past the same broken project
-    //    when --lean-path supplies an explicit search path — a DEDICATED EMPTY dir, not
-    //    the poisoned fixture root, so the pass proves the flag's bypass rather than
-    //    whatever the root happens to hold. The flag arm sits ABOVE the gate and resolves
-    //    nothing, so beside phase 3's pass there is NO fallback warning and no swallowed
-    //    resolver cause anywhere in the log: that absence is what tells this arm from
-    //    phase 2's, whose pass carries the warning.
+}
+
+/// The named escape works: a toolchain-only file evaluates past the broken project when
+/// `--lean-path` supplies an explicit search path, a DEDICATED EMPTY dir rather than the
+/// poisoned fixture root, so the pass proves the flag's bypass rather than whatever the root
+/// holds. The flag arm sits ABOVE the gate and resolves nothing, so the pass carries NO
+/// fallback warning and no swallowed resolver cause anywhere in the log: that absence is what
+/// tells this arm from the caller-path fallback, whose pass carries the warning.
+#[test]
+fn lean_path_flag_evaluates_past_the_gate_with_no_resolve() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
     let escape_lp = f.root.join("escape-lp");
     fs::create_dir_all(&escape_lp).unwrap();
-    let (status, log) = eval("Core.lean", Some(escape_lp.as_path()));
+    let (status, log) = eval_in(&f, "Core.lean", ".", None, &lean_path_flag(&escape_lp));
     evidence(format!("escape eval: {status}"));
     let gated = non_warning_lines(&log);
     assert!(
@@ -834,10 +812,12 @@ fn eval_gate_error_names_the_lean_path_escape() {
 /// A `:`-carrying project path with an explicit target fails a configured build with a
 /// NAMED separator refusal. WHICH layer refuses may move (the module search-path builder
 /// today; an up-front derivation is a legitimate future), so the pin accepts either
-/// layer's text: the per-entry rule ("cannot be a LEAN_PATH entry") or the project-dir
-/// check ("a path-list separator"), the two the native-build test accepts. The
-/// entry-never-refuses property is pinned by the no-config test below, red when
-/// `run_build` derives its own dir fatally at the entry.
+/// layer's whole refusal. One is the per-entry rule (`checked_lean_path_entry` on the root
+/// lib dir), whose one error composes its context ("cannot be a LEAN_PATH entry") over the
+/// rule's separator cause ("one of its list separators"), so the pin reads both. The other
+/// is the project-dir check ("a path-list separator"). The layers alternate: whichever
+/// refuses first ends the build. The entry-never-refuses property is pinned by the
+/// no-config test below, red when `run_build` derives its own dir fatally at the entry.
 #[test]
 fn colon_path_build_fails_on_the_module_entry_rule() {
     let _serial = LIFECYCLE_TEST_LOCK
@@ -865,11 +845,12 @@ fn colon_path_build_fails_on_the_module_entry_rule() {
     // declared lib dir is absent under a `:` path), so an unscoped contains() would pass
     // on the warning with the build's refusal never read.
     let gated = non_warning_lines(&log);
+    let entry_rule_refused =
+        gated.contains(ENTRY_RULE_NEEDLE) && gated.contains(ENTRY_SEPARATOR_NEEDLE);
+    let project_dir_refused = gated.contains(PROJECT_DIR_SEPARATOR_NEEDLE);
     assert!(
-        !out.status.success()
-            && (gated.contains("cannot be a LEAN_PATH entry")
-                || gated.contains("a path-list separator")),
-        "a ':'-path module build must fail with either layer's named separator refusal ({}):\n{log}",
+        !out.status.success() && (entry_rule_refused || project_dir_refused),
+        "a ':'-path module build must fail with either layer's whole named separator refusal ({}):\n{log}",
         out.status
     );
 }
@@ -921,7 +902,7 @@ fn colon_path_no_config_build_reaches_its_own_refusal() {
     assert!(
         !out.status.success()
             && gated.contains("missing Lake configuration")
-            && !gated.contains("a path-list separator"),
+            && !gated.contains(PROJECT_DIR_SEPARATOR_NEEDLE),
         "a no-config build must reach its own missing-config refusal, past the entry ({}):\n{log}",
         out.status
     );
