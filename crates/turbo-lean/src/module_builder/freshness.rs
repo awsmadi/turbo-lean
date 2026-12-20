@@ -12588,7 +12588,11 @@ lean_lib Smoke where
 
     /// The Lake fact the `subDir` pin check rests on: building a dependency whose config is a
     /// `lakefile.lean` writes no file into the dependency's directory outside its build dir. Lake
-    /// caches the compiled config under the workspace's `.lake/config/`.
+    /// caches the compiled config under the workspace's `.lake/config/`. And the check itself
+    /// agrees after a real build: a Git checkout around the dependency (the dependency as its
+    /// `subDir`), committed before the build, still reads clean at its pin under the package's
+    /// config, and reads dirty with no package config, which shows the build left untracked
+    /// outputs that only the build-dir exemption covers.
     ///
     /// It runs the `lake` of the project's pinned toolchain by path, found under `ELAN_HOME` or
     /// `$HOME/.elan`, never the `lake` on `PATH`: that one may be Elan's proxy, which can
@@ -12665,6 +12669,25 @@ lean_lib Smoke where
             Ok(out)
         };
         let sources = files_under(&dep)?;
+        // The checkout around the dependency, committed before the build. Git runs under the
+        // env lock, since `subdir_pin_git` and the pin check below read the environment.
+        let vendor = ws.join("vendor");
+        let rev = {
+            let _guard = crate::pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // `add -f`: a user's global excludes file must not leave a fixture file untracked.
+            for args in [
+                &["init", "-q"][..],
+                &["config", "user.email", "test@example.com"],
+                &["config", "user.name", "Test"],
+                &["add", "-f", "."],
+                &["commit", "-q", "--no-gpg-sign", "-m", "base"],
+            ] {
+                subdir_pin_git(&vendor, args)?;
+            }
+            subdir_pin_git(&vendor, &["rev-parse", "HEAD"])?
+        };
         let out = match std::process::Command::new(tc_bin.join("lake"))
             .arg("build")
             .current_dir(&ws)
@@ -12706,6 +12729,24 @@ lean_lib Smoke where
         assert!(
             cached.iter().any(|p| p.file_name().is_some_and(|n| n == "lakefile.olean")),
             "control: the compiled `lakefile.lean` is cached in the workspace: {cached:?}"
+        );
+        // The pin check over the built checkout. A verdict is memoized per checkout, subDir and
+        // config for the memo window, so neither form is asked before the build.
+        let pkg = make_test_pkg(dep.clone(), Vec::new(), Vec::new());
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pinned = |pkg: Option<&PackageConfig>| {
+            let scope = PinScope::SubDir { dir: Path::new("dep"), pkg };
+            clean_pinned_git_checkout_in_scope(&vendor, &rev, scope)
+        };
+        assert!(
+            pinned(Some(&pkg)),
+            "the built `subDir` dependency must still read clean at its pin"
+        );
+        assert!(
+            !pinned(None),
+            "control: with no package config the build's untracked outputs make the pin dirty"
         );
         Ok(())
     }
