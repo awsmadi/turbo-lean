@@ -18263,7 +18263,7 @@ root = "Spoof"
     /// no production route reaches it with such a config. This cell pins the two stages that stop
     /// one first, on a workspace whose imported dependency carries the marker: trusted
     /// `pr-verify` resolves the head workspace in full and fails, and the base snapshot's seed
-    /// resolve (`snapshot_import_config`) fails on the same workspace.
+    /// resolve (`snapshot_import_config`) fails on the same workspace with the same marker.
     #[test]
     fn trusted_pr_verify_stops_a_marked_workspace_before_the_stock_lake_fallback() -> Result<()> {
         let fixture_root = crate::pack::tests::session_fixture_root();
@@ -18302,9 +18302,11 @@ root = "Spoof"
             err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_some(),
             "control: the refusal carries the marker the fallback keys on: {err:#}"
         );
+        let seed_err = crate::module_builder::snapshot_import_config(&root)
+            .expect_err("the base snapshot's seed resolve must refuse the same workspace");
         assert!(
-            crate::module_builder::snapshot_import_config(&root).is_err(),
-            "the base snapshot's seed resolve refuses the same workspace"
+            seed_err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_some(),
+            "the seed resolve refuses it with the same marker: {seed_err:#}"
         );
         let mut store = TurboStore::open(Some(&dir.join("store")))?;
         let pr_err = run_pr_verify_command(

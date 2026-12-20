@@ -12737,9 +12737,12 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
     // refused was left out), a dependency the root cannot import contributes none of its recipes
     // instead of failing the whole resolution. A workspace Lake may load materializes every
     // recipe exactly as before (links, input digests and `pr-verify` consume them). The deferral
-    // keys on the narrow refusal alone: a workspace only the query's own check refuses (a present
-    // package directory with no config, below) fails at the query instead of deferring, since a
-    // deferral enters `workspace_lake_inputs_digest` and so the module keys.
+    // keys on the narrow refusal alone: a workspace only the query's own check refuses fails at
+    // the query instead of deferring, since a deferral enters `workspace_lake_inputs_digest` and
+    // so the module keys. That check (`ensure_offline_lake_may_load_workspace`, below) adds three
+    // refusals, and none of them defers: a present package directory with no config, a Git
+    // entry's repository off its manifest revision, and a package override the gate cannot vouch
+    // for.
     let lake_refused = !is_untrusted && ensure_lake_may_load_workspace(cfg).is_err();
     let mut needed: Option<Option<HashSet<PathBuf>>> = None;
     for pkg in std::iter::once(&mut resolved.root_pkg).chain(&mut resolved.dep_pkgs) {
@@ -16722,6 +16725,8 @@ mod tests {
         let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&fx.proj)? else {
             return Ok(());
         };
+        // Restored on exit, so the Git this cell picks does not reach later tests.
+        let _git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
         if std::env::var_os("TURBO_LEAN_GIT").is_none() {
             std::env::set_var("TURBO_LEAN_GIT", &git_bin);
         }
