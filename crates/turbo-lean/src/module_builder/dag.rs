@@ -12400,7 +12400,8 @@ fn hash_optional_file_bytes(h: &mut blake3::Hasher, label: &str, path: &Path) ->
 /// Returns:
 /// - `Some(None)` if `pkg_root` has no `.git` entry;
 /// - `Some(Some(sha))` if `.git` exists and HEAD cleanly resolves to a hex commit SHA;
-/// - `None` if `.git` exists but cannot be resolved cleanly (fail-closed cache miss).
+/// - `None` if `.git` exists but HEAD does not resolve cleanly by the rules of Git's files
+///   backend, which this reads (fail-closed cache miss).
 pub(crate) fn read_git_head_sha_no_exec(pkg_root: &Path) -> Option<Option<String>> {
     let dot_git = pkg_root.join(".git");
     let meta = match fs::symlink_metadata(&dot_git) {
@@ -12441,17 +12442,30 @@ pub(crate) fn read_git_head_sha_no_exec(pkg_root: &Path) -> Option<Option<String
     };
     if let Some(ref_name) = head_trimmed.strip_prefix("ref:") {
         let ref_name = ref_name.trim();
-        if ref_name.is_empty() || ref_name.contains("..") || ref_name.starts_with('/') {
+        // Git takes a repository's HEAD only as a `refs/` name or a commit id.
+        if !ref_name.starts_with("refs/") || ref_name.contains("..") {
             return None;
         }
-        for base in [&gitdir, &commondir] {
-            let ref_path = base.join(ref_name);
-            if let Ok(s) = fs::read_to_string(&ref_path) {
+        // The ref is read where Git's files backend keeps it: a per-worktree ref in the
+        // gitdir, every other ref in the common dir. A loose ref there that is a file is the
+        // ref, so one that holds no commit id leaves HEAD unresolved, as it does for Git,
+        // instead of falling through to `packed-refs`; a directory there falls through, as in
+        // Git; anything else (a symlink, which Git reads by its own rules, or an unreadable
+        // entry) is not resolved here.
+        let per_worktree = ["refs/bisect/", "refs/worktree/", "refs/rewritten/"]
+            .iter()
+            .any(|p| ref_name.starts_with(p));
+        let base = if per_worktree { &gitdir } else { &commondir };
+        let ref_path = base.join(ref_name);
+        match fs::symlink_metadata(&ref_path) {
+            Ok(m) if m.file_type().is_file() => {
+                let s = fs::read_to_string(&ref_path).ok()?;
                 let sha = s.trim();
-                if is_hex_sha(sha) {
-                    return Some(Some(sha.to_ascii_lowercase()));
-                }
+                return is_hex_sha(sha).then(|| Some(sha.to_ascii_lowercase()));
             }
+            Ok(m) if m.file_type().is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
         }
         // Fallback: packed-refs in commondir
         let packed = fs::read_to_string(commondir.join("packed-refs")).ok()?;
@@ -16824,8 +16838,9 @@ mod tests {
     /// Lake compares a present Git checkout's HEAD with its manifest revision and, when they
     /// differ and the checkout holds the pinned commit, checks that commit out with no transport,
     /// over the tree the resolve read. The trusted stock-lake guard refuses such a checkout and
-    /// names both commits and what to do; it refuses a HEAD it cannot read, a manifest revision
-    /// that is not a commit id, and an entry that names no revision, since none can be compared.
+    /// names both commits and what to do; it refuses a HEAD it cannot read (a branch whose loose
+    /// ref holds no commit id included, whatever `packed-refs` names), a manifest revision that
+    /// is not a commit id, and an entry that names no revision, since none can be compared.
     /// A `subDir` entry is checked on its repository, though the subdirectory is missing at HEAD.
     /// The `.git` here holds only HEAD, a repository Git cannot read, so whether it holds the
     /// pinned commit is unknown and the guard fails closed; the next cell covers real
@@ -16890,6 +16905,16 @@ mod tests {
         }
         let err = refusal(&unnamed, "a Git entry that names no revision");
         assert!(err.contains("`otherdep`") && err.contains("does not name"), "{err}");
+        // A branch ref Git reads from `packed-refs` resolves to the pinned commit, but a loose
+        // ref file beside it that holds no commit id leaves HEAD unresolved for Git, whatever
+        // `packed-refs` says, so the gate does not take the packed commit for HEAD.
+        fs::create_dir_all(fx.otherdep_dir.join(".git/refs/heads"))?;
+        fs::write(&head, "ref: refs/heads/main\n")?;
+        fs::write(fx.otherdep_dir.join(".git/packed-refs"), format!("{pinned} refs/heads/main\n"))?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        fs::write(fx.otherdep_dir.join(".git/refs/heads/main"), "not a commit id\n")?;
+        let err = refusal(&cfg, "a checkout whose loose branch ref holds no commit id");
+        assert!(err.contains("`otherdep`") && err.contains("cannot read which commit"), "{err}");
         // A `subDir` entry: Lake keeps its repository at the entry's directory and checks the
         // pinned commit out there, so a subdirectory missing at the drifted HEAD hides nothing.
         let sub = fx.otherdep_dir.join("sub");
@@ -17009,6 +17034,56 @@ mod tests {
             "{err}"
         );
         ensure_trusted_stock_lake_may_load_workspace(&in_sub(&c1))?;
+        Ok(())
+    }
+
+    /// The no-exec HEAD reader resolves a symbolic HEAD where Git's files backend does. A loose
+    /// ref file that holds no commit id leaves HEAD unresolved though `packed-refs` names the
+    /// ref, and a linked worktree's branch is read from the common dir, not from a file of the
+    /// same name in the worktree's own gitdir, which Git ignores for a branch. Controls: a ref
+    /// only in `packed-refs`, a loose ref holding a commit id, and a directory where the loose
+    /// ref would be (Git falls through to `packed-refs` for it) all resolve.
+    #[test]
+    fn read_git_head_sha_no_exec_reads_a_loose_ref_as_git_does() -> Result<()> {
+        let dir = crate::pack::tests::session_fixture_root()
+            .join(format!("git-head-reader-{}", crate::pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let (pin, other) = ("1".repeat(40), "2".repeat(40));
+        let repo = dir.join("repo");
+        let git = repo.join(".git");
+        fs::create_dir_all(git.join("refs/heads"))?;
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n")?;
+        fs::write(
+            git.join("packed-refs"),
+            format!("# pack-refs with: peeled fully-peeled sorted\n{pin} refs/heads/main\n"),
+        )?;
+        assert_eq!(read_git_head_sha_no_exec(&repo), Some(Some(pin.clone())), "control: a ref only in packed-refs resolves");
+        fs::write(git.join("refs/heads/main"), "not a commit id\n")?;
+        assert_eq!(read_git_head_sha_no_exec(&repo), None, "a loose ref that holds no commit id leaves HEAD unresolved");
+        fs::write(git.join("refs/heads/main"), format!("{other}\n"))?;
+        assert_eq!(read_git_head_sha_no_exec(&repo), Some(Some(other.clone())), "control: a loose ref holding a commit id is the ref");
+        fs::remove_file(git.join("refs/heads/main"))?;
+        fs::create_dir_all(git.join("refs/heads/main"))?;
+        assert_eq!(
+            read_git_head_sha_no_exec(&repo),
+            Some(Some(pin.clone())),
+            "control: a directory where the loose ref would be falls through to packed-refs"
+        );
+        // A linked worktree: HEAD in its own gitdir, its branch in the common dir.
+        let admin = git.join("worktrees/linked");
+        fs::create_dir_all(admin.join("refs/heads"))?;
+        fs::write(admin.join("commondir"), "../..\n")?;
+        fs::write(admin.join("HEAD"), "ref: refs/heads/topic\n")?;
+        fs::write(git.join("refs/heads/topic"), format!("{pin}\n"))?;
+        fs::write(admin.join("refs/heads/topic"), format!("{other}\n"))?;
+        let linked = dir.join("linked");
+        fs::create_dir_all(&linked)?;
+        fs::write(linked.join(".git"), format!("gitdir: {}\n", admin.display()))?;
+        assert_eq!(
+            read_git_head_sha_no_exec(&linked),
+            Some(Some(pin)),
+            "a linked worktree's branch is read from the common dir, as Git reads it"
+        );
         Ok(())
     }
 
