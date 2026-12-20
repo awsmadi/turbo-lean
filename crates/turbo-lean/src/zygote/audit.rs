@@ -3677,6 +3677,8 @@ pub(crate) enum AuditCertification {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AuditedShardReport {
     pub decl_types: std::collections::BTreeMap<String, String>,
+    /// The module used sorry: an audit reported it, or a certifying audit refused the module
+    /// (see [`AuditCertification::Refused`]), whose sorry `sorry_decls` may not name.
     pub used_sorry: bool,
     pub sorry_decls: Vec<String>,
     /// Set only by a certifying audit (see [`AuditSorryMode`]).
@@ -4283,7 +4285,7 @@ fn run_audited_lean_shard_impl(
         );
     }
     let sorry_decls = parsed_reply.sorry_decls;
-    let used_sorry = parsed_reply.used_sorry || !sorry_decls.is_empty();
+    let used_sorry = report_used_sorry(certification, parsed_reply.used_sorry, &sorry_decls);
     if let (Some(orig), Some(pre_sig)) = (source_path, live_source_pre_sig.as_ref()) {
         let (post_audit_sig, _) = read_verified_live_source(orig)?;
         if &post_audit_sig != pre_sig {
@@ -4306,6 +4308,14 @@ fn run_audited_lean_shard_impl(
             certification,
         },
     ))
+}
+
+/// The report's `used_sorry`: the reply's own sorry report, or a refused certification. A
+/// refusal sits beside a diagnostic run of the same module that passed, and the two runs
+/// differ only in `--allow-sorry`, so it is sorry use the diagnostic reply may not name; a
+/// report that said otherwise would read clean for a module the strict audit refused.
+fn report_used_sorry(certification: AuditCertification, reply_used_sorry: bool, sorry_decls: &[String]) -> bool {
+    certification == AuditCertification::Refused || reply_used_sorry || !sorry_decls.is_empty()
 }
 
 /// The reply of a single `Certifying` run: a pass it stands behind that reports no sorry. A
@@ -4540,6 +4550,21 @@ mod audited_shard_certify_gate_tests {
         }
         let refused = r#"{"ok":false,"audited":["M"],"violations":["sorryAx"]}"#;
         assert!(certifying_reply(&out(1, refused), &mods).is_err(), "a rejection stays an error");
+    }
+
+    /// A refused certification reads as sorry use in the report whatever the diagnostic
+    /// reply said: the diagnostic run of the same module passed, and the two runs differ only
+    /// in `--allow-sorry`, so the refusal is sorry that report may not name. Controls: every
+    /// other outcome takes the reply's own sorry report, clean or not.
+    #[test]
+    fn a_refused_certification_reports_sorry_use() {
+        let none: &[String] = &[];
+        let named = ["M.t".to_string()];
+        assert!(report_used_sorry(AuditCertification::Refused, false, none), "a refusal beside a clean diagnostic reply");
+        for c in [AuditCertification::Certified, AuditCertification::NotAttempted, AuditCertification::Unfinished] {
+            assert!(!report_used_sorry(c, false, none), "control: {c:?} with a clean reply");
+            assert!(report_used_sorry(c, true, none) && report_used_sorry(c, false, &named), "control: {c:?} with reported sorry");
+        }
     }
 }
 
