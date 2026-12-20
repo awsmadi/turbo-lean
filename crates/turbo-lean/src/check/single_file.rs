@@ -2144,8 +2144,15 @@ pub(super) fn check_single_file(
                     let lease =
                         match store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")? {
                             SingleflightOutcome::Leader(lease) => lease,
-                            // A hit already holds the receipt.
-                            SingleflightOutcome::CacheHit { .. } => continue,
+                            // A completed row already holds a receipt (a concurrent run's,
+                            // or one a cold run's lookup never invalidated). This run's
+                            // lookup did not serve it, so it is read back by the lookup's
+                            // own test below, like a row this loop writes.
+                            SingleflightOutcome::CacheHit { .. } => {
+                                let lookup_kth = attested_kths.get(&shard_key).map(String::as_str);
+                                landed.push((shard_key, shard.decl_name(), lookup_kth));
+                                continue;
+                            }
                             // Only a degrade-marked key answers `VerifyOnly`, and a degraded
                             // split never reaches this loop, so no shard here should; one
                             // that does persists nothing and the summary says so.

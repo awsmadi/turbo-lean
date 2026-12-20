@@ -6599,6 +6599,27 @@ fn whole_file_arm_reports_partial_for_a_row_its_lookup_cannot_serve() -> Result<
             "the next run's lookup cannot serve the row the first run wrote: {second}"
         );
         assert_receipts_fields(&second, false, "partial");
+        // A cold run (`db_warm_on_open` false) skips the warm lookup's invalidation, so the
+        // publish loop's lease finds the row the second run wrote and answers `CacheHit`.
+        // That row is read back by the lookup's own test like a fresh write, so the run
+        // still reads `partial`, never `stored`. (The concurrent shape, a waiter reading
+        // the leader's `.done`, reaches the same arm; it is not built here.)
+        let cold = run_check_command_inner(
+            &mut store,
+            false,
+            true,
+            false,
+            false,
+            evals_file.clone(),
+            None,
+            proj.clone(),
+            None,
+            false,
+            None,
+            false,
+        )?;
+        assert_eq!(cold["status"], "file_verified", "{cold}");
+        assert_receipts_fields(&cold, false, "partial");
         Ok(())
     }));
     let _ = fs::remove_dir_all(&tmp_dir);
