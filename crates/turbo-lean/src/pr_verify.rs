@@ -7064,13 +7064,14 @@ fn clear_untrusted_statement_build_products(project: &Path) -> Result<()> {
 /// refuses when its tree tracks it ([`crate::module_builder::LakeOutputRoot`]), relative to the
 /// top of `repo`. A trusted build runs Lake over the tree as materialized, so the project counts
 /// (with `root_pkg`'s build directory when its config is known), and so does each package of
-/// `cfg` kept in the repository outside the project's `.lake` (a `path` dependency), with its
-/// own. An untrusted build first clears the project's `.lake` and build directory
+/// `cfg` kept in the repository, with its own: a `path` dependency beside the project, and one
+/// the tree vendors under the project's `.lake`, whose build directory can lie outside its own
+/// `.lake` (a link there is read through its own root, not the project's). An untrusted build
+/// first clears the project's `.lake` and build directory
 /// ([`clear_untrusted_statement_build_products`]) and runs Lake on what is left, so it counts
-/// only those dependencies, outside both. A package under the project's `.lake` is read with the
-/// project's `.lake` in a trusted build and cleared with it in an untrusted one. Every other part
-/// of the tree is the project's sources: a `.lake` there (a test fixture's, say) is not one Lake
-/// reads for a package it builds.
+/// only the dependencies outside both; one under the project's `.lake` is cleared with it. Every
+/// other part of the tree is the project's sources: a `.lake` there (a test fixture's, say) is
+/// not one Lake reads for a package it builds.
 fn statement_lake_output_roots(
     repo: &Path,
     proj_rel_in_repo: &Path,
@@ -7101,7 +7102,7 @@ fn statement_lake_output_roots(
                 && root_pkg.is_some_and(|pkg| {
                     !pkg.build_dir.as_os_str().is_empty() && in_project.starts_with(&pkg.build_dir)
                 });
-            if in_project.as_os_str().is_empty() || under_lake || cleared_build {
+            if in_project.as_os_str().is_empty() || (untrusted && under_lake) || cleared_build {
                 continue;
             }
         }
@@ -29532,6 +29533,63 @@ end ParityNs
             git_rm_commit(".lake/config")?;
             assert_eq!(verdict(false), None, "trusted: a test fixture's `.lake` is not the project's");
             assert_eq!(verdict(true), None, "untrusted: likewise");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// A package the tree vendors under the project's `.lake` with its build directory outside its
+    /// own `.lake`: a trusted snapshot refuses a tracked link at that build directory, which would
+    /// point Lake at outputs the commit put elsewhere, through the package's own root. An
+    /// untrusted build clears the project's `.lake`, the package with it, and reads no root for it.
+    #[test]
+    fn statement_snapshot_reads_a_vendored_package_build_directory() -> Result<()> {
+        let dir = Path::new("/tmp").join(format!(
+            "turbo-lake-vendored-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let ws = dir.join("ws");
+        let vend = ws.join(".lake/packages/vend");
+        fs::create_dir_all(&vend)?;
+        let run = || -> Result<()> {
+            fs::write(ws.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(
+                ws.join("lakefile.toml"),
+                "name = \"ws\"\ndefaultTargets = [\"Root\"]\n[[lean_lib]]\nname = \"Root\"\n",
+            )?;
+            fs::write(ws.join("Root.lean"), "theorem ok : True := trivial\n")?;
+            fs::write(
+                ws.join("lake-manifest.json"),
+                r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "vend", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/vend", "configFile": "lakefile.toml"}]}"#,
+            )?;
+            fs::write(vend.join("lakefile.toml"), "name = \"vend\"\nbuildDir = \"build\"\n[[lean_lib]]\nname = \"Vend\"\n")?;
+            fs::write(vend.join("Vend.lean"), "def vend : Nat := 1\n")?;
+            fs::create_dir_all(ws.join("prebuilt/lib/lean"))?;
+            fs::write(ws.join("prebuilt/lib/lean/Vend.olean"), b"compiled\n")?;
+            std::os::unix::fs::symlink("../../../prebuilt", vend.join("build"))?;
+            git_init_and_commit(&ws, "vendored package with a linked build directory")?;
+
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg = crate::module_builder::resolve_project_config(&ws)?;
+            let repo = ws.canonicalize()?;
+            let roots = |untrusted: bool| {
+                statement_lake_output_roots(&repo, Path::new(""), Some(&cfg.root_pkg), Some(&cfg), untrusted)
+            };
+            let vendored = PathBuf::from(".lake/packages/vend");
+            assert!(roots(false).iter().any(|r| r.dir == vendored), "trusted: the vendored package has its own root");
+            assert!(roots(true).is_empty(), "untrusted: it is cleared with the project's `.lake`, and nothing else counts");
+            let err = StatementSnapshot::at_scoped_refusing_lake_output(&repo, "HEAD", Path::new(""), Some(&cfg.root_pkg), &roots(false))
+                .err()
+                .context("trusted: a tracked link at the vendored package's build directory must be refused")?;
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("HEAD tracks `.lake/packages/vend/build` as a link or a submodule")
+                    && msg.contains("package at `.lake/packages/vend`"),
+                "{msg}"
+            );
             Ok(())
         };
         let res = run();
