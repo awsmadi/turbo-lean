@@ -4125,10 +4125,22 @@ mod check_ownership {
         let dep_hashes_v1_resolved = resolved(&dep_hashes_v1);
         assert!(dep_hashes_v1_resolved.len() == 1 && dep_hashes_v1_resolved[0].starts_with("Foo.Bar:"));
 
-        let split_v1 = split_lean_source(src, &dep_hashes_v1);
+        // The shards are split over the resolved lists, so what moves a key below is the
+        // `.olean`'s content and never the per-call belt entry, which differs on every call.
+        // Control: a second call over the same content gives the same key.
+        let split_v1 = split_lean_source(src, &dep_hashes_v1_resolved);
         assert_eq!(split_v1.shards.len(), 1);
         let shard_v1 = &split_v1.shards[0];
         let key_v1 = compute_shard_key("leanprover/lean4:v4.36.0", shard_v1);
+        let dep_hashes_v1_again =
+            resolved(&compute_imported_olean_interface_hashes(src, &tmp_dir, Some(&lp_str)));
+        assert_eq!(dep_hashes_v1_again, dep_hashes_v1_resolved, "control: the same content resolves the same");
+        let split_v1_again = split_lean_source(src, &dep_hashes_v1_again);
+        assert_eq!(
+            compute_shard_key("leanprover/lean4:v4.36.0", &split_v1_again.shards[0]),
+            key_v1,
+            "control: the same content gives the same key"
+        );
 
         // Modify 1 byte inside the .olean file in place (preserving length)
         olean_bytes[128] ^= 0xFF;
@@ -4137,7 +4149,7 @@ mod check_ownership {
         let dep_hashes_v2 = compute_imported_olean_interface_hashes(src, &tmp_dir, Some(&lp_str));
         assert!(resolved(&dep_hashes_v2).len() == 1 && dep_hashes_v1_resolved != resolved(&dep_hashes_v2));
 
-        let split_v2 = split_lean_source(src, &dep_hashes_v2);
+        let split_v2 = split_lean_source(src, &resolved(&dep_hashes_v2));
         let shard_v2 = &split_v2.shards[0];
         let key_v2 = compute_shard_key("leanprover/lean4:v4.36.0", shard_v2);
 
@@ -4166,13 +4178,13 @@ mod check_ownership {
         fs::write(&user_olean, [0x33u8; 128]).unwrap();
         let mixed_h2 =
             compute_imported_olean_interface_hashes(mixed_src, Path::new(""), Some(&mixed_lp));
-        assert_ne!(mixed_h1, mixed_h2);
+        assert_ne!(resolved(&mixed_h1), resolved(&mixed_h2));
 
         let local_lean_lib = tmp_dir.join(".lake/build/lib/lean");
         fs::create_dir_all(local_lean_lib.join("UserPkg")).unwrap();
         fs::write(local_lean_lib.join("UserPkg/Mod.olean"), [0x77u8; 128]).unwrap();
         let project_first = compute_imported_olean_interface_hashes(mixed_src, &tmp_dir, None);
-        assert_ne!(project_first, mixed_h2);
+        assert_ne!(resolved(&project_first), resolved(&mixed_h2));
         let project_user_mod = project_first
             .iter()
             .find(|x| x.starts_with("UserPkg.Mod:"))
@@ -4229,7 +4241,7 @@ mod check_ownership {
         fs::write(&extra_tc_olean, [0x92u8; 128]).unwrap();
         let extra_h2 =
             compute_imported_olean_interface_hashes(extra_src, &tmp_dir, Some(&extra_lp));
-        assert_ne!(extra_h1, extra_h2);
+        assert_ne!(resolved(&extra_h1), resolved(&extra_h2));
 
         let pkg_root_first = tmp_dir.join("pkg_root_first");
         let pkg_root_second = tmp_dir.join("pkg_root_second");
@@ -4250,7 +4262,7 @@ mod check_ownership {
         fs::write(&first_olean, [0xB1u8; 128]).unwrap();
         let shadow_h3 =
             compute_imported_olean_interface_hashes(shadow_src, &tmp_dir, Some(&shadow_lp));
-        assert_ne!(shadow_h3, shadow_h1);
+        assert_ne!(resolved(&shadow_h3), resolved(&shadow_h1));
         assert!(shadow_h3[0].starts_with("ShadowPkg.Sub:"));
         assert!(!shadow_h3[0].ends_with(":missing"));
         // Cleanup rides the RemoveOnDrop guard declared at the top, so a panic in any
