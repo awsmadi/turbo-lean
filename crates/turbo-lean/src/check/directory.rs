@@ -1382,7 +1382,19 @@ pub(super) fn check_directory(
         (items, "directory_coalesced_shards")
     };
 
-    store.batch_publish_theorem_shards(toolchain, "trusted", &all_batch_items)?;
+    // The store's own answer to the batch, the flow `batch_publish_theorem_shards` runs:
+    // `Staged` when its batch entrance kept any item and the commit then wrote it,
+    // `NothingStaged` when it kept none (no item, or every key marked). The summary's stored
+    // fact reads this answer, never the batch's size, since that publish answers `Ok` either
+    // way.
+    let batch_staged = !all_batch_items.is_empty()
+        && match store.begin_inflight_publish_theorem_shards(toolchain, "trusted", &all_batch_items)? {
+            db::InflightBegin::Staged => {
+                store.commit_inflight_publish()?;
+                true
+            }
+            db::InflightBegin::NothingStaged => false,
+        };
 
     let elapsed_ms = t0.elapsed().as_millis();
     let combined_hits = total_hits + whole_hits;
@@ -1407,8 +1419,8 @@ pub(super) fn check_directory(
     // shards this lookup would not serve reads `partial`; a policy-gated file reads the
     // per-file (false, not_due) signature. Every other shard miss on this path was verified
     // into the batch the publish above took, or verified remotely and found served by the
-    // read-back (the zero-miss case returned earlier), so the batch stored whenever it held
-    // any shard or the read-back served any. The human line below says "NOT all persisted"
+    // read-back (the zero-miss case returned earlier), so the batch stored whenever the store
+    // staged it or the read-back served any. The human line below says "NOT all persisted"
     // rather than "cached" on the note's shortfall; a policy-gated file alone keeps
     // "cached" (the shard batch stored all it owed) and is named on the re-verify line.
     let receipts = note_directory_receipts(
@@ -1419,7 +1431,7 @@ pub(super) fn check_directory(
             degraded: any_degraded_key,
             reason: dir_degrade_reason,
             unmirrored: remote_unmirrored,
-            stored: !all_batch_items.is_empty() || remote_served > 0,
+            stored: batch_staged || remote_served > 0,
         },
         file,
     );
