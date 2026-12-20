@@ -7575,3 +7575,51 @@ fn whole_file_arm_reports_partial_for_a_row_its_lookup_cannot_serve() -> Result<
         Err(p) => std::panic::resume_unwind(p),
     }
 }
+
+/// The remote fall-back warning stays one line whatever its cause holds: it quotes only the
+/// first non-empty line, cut on a char boundary, an empty reply error gives way to the first
+/// line of stderr, and no cause is named when there is none.
+#[test]
+fn remote_fall_back_line_quotes_one_bounded_line() {
+    let subject = Path::new("Demo.lean");
+    let head = "[turbo-lean] warning: remote check for `Demo.lean` left no verdict to use";
+    let quoted = |line: &str| -> String {
+        line.strip_prefix(head)
+            .and_then(|rest| rest.strip_prefix(" ("))
+            .and_then(|rest| rest.strip_suffix("), so it verifies locally"))
+            .unwrap_or_else(|| panic!("not a fall-back line with a cause: {line}"))
+            .to_string()
+    };
+
+    let dump = "\n  Demo.lean:3:2: error: unsolved goals\n⊢ 1 = 2\nDemo.lean:9:0: error: more\n";
+    let line = remote_verify_fell_back_line(subject, dump);
+    assert_eq!(quoted(&line), "Demo.lean:3:2: error: unsolved goals", "{line}");
+
+    let long = format!("a{}", "é".repeat(FELL_BACK_CAUSE_MAX_BYTES));
+    let line = remote_verify_fell_back_line(subject, &long);
+    let cut = quoted(&line);
+    assert_eq!(
+        cut,
+        format!("a{}", "é".repeat((FELL_BACK_CAUSE_MAX_BYTES - 1) / 2)),
+        "the cause is cut to the cap on a char boundary"
+    );
+    assert!(cut.len() <= FELL_BACK_CAUSE_MAX_BYTES);
+
+    assert_eq!(
+        remote_verify_fell_back_line(subject, " \n\t\n"),
+        format!("{head}, so it verifies locally"),
+        "an empty cause names none"
+    );
+
+    assert_eq!(
+        not_ok_reply_cause(Some(""), "remote: out of memory\nmore output"),
+        "the reply was not ok: remote: out of memory",
+        "an empty reply error gives way to the first line of stderr"
+    );
+    assert_eq!(
+        not_ok_reply_cause(Some("shard timed out\nsecond line"), "ignored"),
+        "the reply was not ok: shard timed out"
+    );
+    assert_eq!(not_ok_reply_cause(Some("  \n"), ""), "the reply was not ok");
+    assert_eq!(not_ok_reply_cause(None, ""), "the reply was not ok");
+}

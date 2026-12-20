@@ -1041,10 +1041,7 @@ pub(super) fn check_directory(
                 Err(e) => super::note_remote_verify_fell_back(file, &format!("{e:#}")),
                 Ok(resp) if !resp.ok => super::note_remote_verify_fell_back(
                     file,
-                    &format!(
-                        "the reply was not ok: {}",
-                        resp.error.as_deref().unwrap_or(resp.stderr.trim())
-                    ),
+                    &super::not_ok_reply_cause(resp.error.as_deref(), &resp.stderr),
                 ),
                 Ok(_) => {
                     // On `ok` the offload helper publishes LOCAL

@@ -1759,10 +1759,45 @@ fn note_remote_declined_for_search_path(subject: &Path) {
 /// no verdict to use (the request failed, or the reply was not `ok`), so the arm verifies
 /// locally instead. Without it the fallback would show only in the summary's `mode`.
 fn note_remote_verify_fell_back(subject: &Path, cause: &str) {
-    eprintln!(
-        "[turbo-lean] warning: remote check for `{}` left no verdict to use ({cause}), so it verifies locally",
-        subject.display()
-    );
+    eprintln!("{}", remote_verify_fell_back_line(subject, cause));
+}
+
+/// The most a fall-back line quotes of its cause, in bytes: enough to name the cause.
+const FELL_BACK_CAUSE_MAX_BYTES: usize = 240;
+
+/// The fall-back line itself. It quotes only the first non-empty line of `cause`, cut to
+/// `FELL_BACK_CAUSE_MAX_BYTES` on a char boundary, and names no cause when there is none, so
+/// it stays one line whatever the cause holds. A failed remote batch's stderr is Lean's whole
+/// output for the coalesced source, and the local verify that follows prints its own errors.
+fn remote_verify_fell_back_line(subject: &Path, cause: &str) -> String {
+    match first_cause_line(cause) {
+        Some(cause) => format!(
+            "[turbo-lean] warning: remote check for `{}` left no verdict to use ({}), so it verifies locally",
+            subject.display(),
+            diagnostics::truncate_at_char_boundary(cause, FELL_BACK_CAUSE_MAX_BYTES)
+        ),
+        None => format!(
+            "[turbo-lean] warning: remote check for `{}` left no verdict to use, so it verifies locally",
+            subject.display()
+        ),
+    }
+}
+
+/// The first non-empty line of `text`, trimmed.
+fn first_cause_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
+/// The cause a fall-back line gives for a reply that was not `ok`: the reply's error when it
+/// says anything, else the first line of its stderr, else no detail.
+fn not_ok_reply_cause(error: Option<&str>, stderr: &str) -> String {
+    let why = error
+        .and_then(first_cause_line)
+        .or_else(|| first_cause_line(stderr));
+    match why {
+        Some(why) => format!("the reply was not ok: {why}"),
+        None => "the reply was not ok".to_string(),
+    }
 }
 
 /// True when any wire item's key carries the degrade marker: the one read both the
