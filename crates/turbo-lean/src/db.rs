@@ -6179,15 +6179,10 @@ pub(crate) fn batch_import_pack_metadata_with_domain(
                 td,
                 now
             ])?;
-            if td == "trusted"
-                || conn
-                    .query_row(
-                        "SELECT 1 FROM actions WHERE action_key = ?1 AND status = 'completed' AND trust_domain = 'trusted'",
-                        params![act.action_key],
-                        |_| Ok(()),
-                    )
-                    .is_err()
-            {
+            // The outputs are rewritten only for the row the upsert above admitted, by the
+            // rule it applies (`trusted_row_holds`): an untrusted import leaves a trusted row's
+            // outputs alone whatever that row's status.
+            if td == "trusted" || !trusted_row_holds(conn, &act.action_key)? {
                 del_out.execute(params![act.action_key])?;
                 for out in &act.outputs {
                     if td == "trusted" {
@@ -10035,6 +10030,9 @@ mod tests {
     /// its own, so the publishers, the pack import, the early refusal read, the stale-claim
     /// drop and the attestation gate cannot drift apart. The needles are assembled at run
     /// time so this test's own text does not count; the macro bodies are the one hit each.
+    /// The read is also caught with other qualifiers between the key and the domain (a
+    /// status-qualified copy disagreed with the rule on a non-completed trusted row): one
+    /// line in the file reads an action's trusted row by key, the macro's.
     #[test]
     fn the_trusted_row_rule_is_written_once() {
         let src = include_str!("db.rs");
@@ -10042,6 +10040,75 @@ mod tests {
         let holds = ["WHERE action_key = ?1", " AND trust_domain = 'trusted')"].concat();
         assert_eq!(src.matches(admits.as_str()).count(), 1, "the upsert rule lives in its macro alone");
         assert_eq!(src.matches(holds.as_str()).count(), 1, "the read of the rule lives in its macro alone");
+        let by_key = ["FROM actions", " WHERE action_key = ?1"].concat();
+        let trusted = ["trust_domain", " = 'trusted'"].concat();
+        let trusted_reads_by_key = src.lines().filter(|l| l.contains(by_key.as_str()) && l.contains(trusted.as_str())).count();
+        assert_eq!(trusted_reads_by_key, 1, "a trusted-row read by key, however qualified, lives in its macro alone");
+    }
+
+    /// An untrusted pack import leaves a trusted row's outputs alone whatever that row's
+    /// status, by the rule its own upsert applies (`trusted_row_holds`): a read that asked
+    /// only for a completed trusted row let the import replace the outputs of a trusted row
+    /// in any other status, under a row the upsert had refused to replace. Control: with no
+    /// trusted row, the untrusted import writes its outputs.
+    #[test]
+    fn an_untrusted_import_keeps_a_non_completed_trusted_rows_outputs() -> Result<()> {
+        let (dir, mut store) = tmp_store("import_noncompleted_trusted")?;
+        let entry = |st: &TurboStore, bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: st.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trusted_out = entry(&store, b"import-trusted-out", "trusted")?;
+        let untrusted_out = entry(&store, b"import-untrusted-out", "untrusted")?;
+        store.conn.execute(
+            "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                                  output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
+             VALUES ('held_key', 'tc', 'module_full', 'running', 1, 'trusted-manifest', 1, 0, 0, 'trusted', 0, 0)",
+            [],
+        )?;
+        store.conn.execute(
+            "INSERT INTO action_outputs (action_key, rel_path, blob_hash) VALUES ('held_key', ?1, ?2)",
+            params![trusted_out.rel_path, trusted_out.blob_hash],
+        )?;
+        let record = |key: &str| ActionRecord {
+            action_key: key.into(),
+            toolchain_githash: "tc".into(),
+            kind: "module_full".into(),
+            status: "completed".into(),
+            fencing_token: 0,
+            output_manifest_hash: "untrusted-manifest".into(),
+            duration_ms: 1,
+            peak_pss_bytes: 0,
+            heartbeats: 0,
+            trust_domain: "untrusted".into(),
+            outputs: vec![untrusted_out.clone()],
+        };
+        let outputs_of = |st: &TurboStore, key: &str| -> Result<Vec<String>> {
+            let mut stmt = st.conn.prepare("SELECT blob_hash FROM action_outputs WHERE action_key = ?1")?;
+            let hashes = stmt.query_map([key], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(hashes)
+        };
+        store.batch_import_pack_metadata_with_domain(&[], &[record("held_key")], "untrusted")?;
+        let held_domain: String =
+            store.conn.query_row("SELECT trust_domain FROM actions WHERE action_key = 'held_key'", [], |r| r.get(0))?;
+        assert_eq!(held_domain, "trusted", "precondition: the upsert refused to replace the trusted row");
+        assert_eq!(
+            outputs_of(&store, "held_key")?,
+            vec![trusted_out.blob_hash.clone()],
+            "the trusted row's outputs stand under it"
+        );
+        store.batch_import_pack_metadata_with_domain(&[], &[record("free_key")], "untrusted")?;
+        assert_eq!(
+            outputs_of(&store, "free_key")?,
+            vec![untrusted_out.blob_hash.clone()],
+            "control: with no trusted row the import writes its outputs"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// A trusted publish keeps only the claims that describe the row it writes, so a claim
