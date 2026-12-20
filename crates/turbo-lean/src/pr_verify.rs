@@ -8885,6 +8885,10 @@ fn seed_trusted_statement_from_cone(
                 #[cfg(unix)]
                 {
                     std::os::unix::fs::symlink(&source, &target)?;
+                    // The stock-lake guard refuses a Git entry whose repository lies outside
+                    // its own directory; this link's is the worktree package's, which the
+                    // guard's revision check still reads.
+                    crate::module_builder::mark_trusted_snapshot_seeded_link(&target);
                 }
             }
         }
@@ -26847,6 +26851,127 @@ end ParityNs
         assert!(!root.join(overrides_file).exists());
         assert!(!dep.join(".lake/build").exists());
         Ok(())
+    }
+
+    /// A clean Git dependency is seeded into a trusted statement snapshot as a link to the
+    /// worktree's checkout of it, and the trusted stock-lake guard lets Lake load that snapshot.
+    /// A link the seeder did not make there, or a seeded link pointed somewhere else afterwards,
+    /// is refused as a repository outside its entry.
+    #[test]
+    fn trusted_stock_lake_accepts_a_clean_git_dependency_the_seeder_linked() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_seeded_link_guard_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let run = || -> Result<()> {
+            let dir = dir.canonicalize()?;
+            let dep_origin = dir.join("dep_origin");
+            let app_proj = dir.join("app");
+            let dep_in_pkgs = app_proj.join(".lake/packages/dep");
+            fs::create_dir_all(&dep_origin)?;
+            fs::create_dir_all(&app_proj)?;
+            fs::write(dep_origin.join("lean-toolchain"), "leanprover/lean4:v4.31.0\n")?;
+            fs::write(
+                dep_origin.join("lakefile.toml"),
+                "name = \"dep\"\ndefaultTargets = [\"Dep\"]\n[[lean_lib]]\nname = \"Dep\"\nroots = [\"Dep\"]\n",
+            )?;
+            fs::write(dep_origin.join("Dep.lean"), "def depVal : Nat := 1\n")?;
+            git_init_and_commit(&dep_origin, "rev1")?;
+            let rev1 = String::from_utf8(
+                crate::trusted_tools::git(&dep_origin)?
+                    .arg("-C")
+                    .arg(&dep_origin)
+                    .args(["rev-parse", "HEAD"])
+                    .output()?
+                    .stdout,
+            )?
+            .trim()
+            .to_string();
+            fs::create_dir_all(dep_in_pkgs.parent().unwrap())?;
+            let clone_st = crate::trusted_tools::git(&app_proj)?
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .args(["clone", "--quiet", "--"])
+                .arg(&dep_origin)
+                .arg(&dep_in_pkgs)
+                .status()?;
+            anyhow::ensure!(clone_st.success(), "clone dep_origin failed");
+            let lakefile = format!(
+                "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep\"\ngit = \"{}\"\nrev = \"{rev1}\"\n[[lean_lib]]\nname = \"App\"\nroots = [\"App\"]\n",
+                dep_origin.to_string_lossy().replace('\\', "\\\\")
+            );
+            let manifest = serde_json::json!({
+                "version": "1.1.0",
+                "packagesDir": ".lake/packages",
+                "lakeDir": ".lake",
+                "packages": [{
+                    "type": "git",
+                    "scope": "",
+                    "name": "dep",
+                    "manifestFile": "lake-manifest.json",
+                    "inherited": false,
+                    "url": dep_origin.to_string_lossy(),
+                    "rev": rev1,
+                    "inputRev": rev1,
+                    "subDir": null,
+                    "configFile": "lakefile.toml"
+                }]
+            })
+            .to_string();
+            let write_project = |root: &Path| -> Result<()> {
+                fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.31.0\n")?;
+                fs::write(root.join("lakefile.toml"), &lakefile)?;
+                fs::write(root.join("lake-manifest.json"), &manifest)?;
+                fs::write(root.join("App.lean"), "import Dep\n")?;
+                Ok(())
+            };
+            write_project(&app_proj)?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg = crate::module_builder::resolve_project_config_with_trust(&app_proj, false)?;
+
+            let guard = |root: &Path| -> Result<()> {
+                crate::module_builder::reset_lake_inputs_tag_memo();
+                let snap_cfg = crate::module_builder::resolve_project_config_with_trust(root, false)?;
+                crate::module_builder::ensure_trusted_stock_lake_may_load_workspace(&snap_cfg)
+            };
+            let refused_as_outside = |result: Result<()>, what: &str| {
+                let err = result.expect_err(what);
+                assert!(
+                    format!("{err:#}").contains("whose `.git` names"),
+                    "{what}: expected the outside-repository refusal, got: {err:#}"
+                );
+            };
+
+            // The seeder links the clean dependency; the guard accepts that link.
+            let seeded = dir.join("snap_seeded");
+            fs::create_dir_all(&seeded)?;
+            write_project(&seeded)?;
+            seed_trusted_statement_dependencies(&seeded, &cfg)?;
+            let link = seeded.join(".lake/packages/dep");
+            assert!(
+                fs::symlink_metadata(&link)?.file_type().is_symlink(),
+                "a clean dependency is seeded as a link"
+            );
+            guard(&seeded).context("the guard must accept the dependency the seeder linked")?;
+
+            // A link with the same target that the seeder did not make is refused.
+            let foreign = dir.join("snap_foreign");
+            fs::create_dir_all(foreign.join(".lake/packages"))?;
+            write_project(&foreign)?;
+            std::os::unix::fs::symlink(dep_in_pkgs.canonicalize()?, foreign.join(".lake/packages/dep"))?;
+            refused_as_outside(guard(&foreign), "a link the seeder did not make must be refused");
+
+            // The seeded link, pointed at another checkout of the same commit, is refused as well.
+            fs::remove_file(&link)?;
+            std::os::unix::fs::symlink(&dep_origin, &link)?;
+            refused_as_outside(guard(&seeded), "a repointed seeded link must be refused");
+            crate::module_builder::unmark_trusted_snapshot_root(&seeded);
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 
     #[test]

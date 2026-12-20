@@ -3085,6 +3085,46 @@ pub(crate) fn mark_trusted_snapshot_git_pinned_dir(pkg_root: &Path, expected_rev
     }
 }
 
+/// Package directories of a trusted statement snapshot that the snapshot's seeder made as links
+/// to a worktree package, keyed by the link (its directory canonical, its own name as written)
+/// and the canonical directory it names. A link anyone else put there has no entry, and one
+/// repointed after the seeder recorded it fails to match its key.
+pub(super) static TRUSTED_SNAPSHOT_SEEDED_LINKS: OnceLock<Mutex<HashSet<(PathBuf, PathBuf)>>> =
+    OnceLock::new();
+
+fn trusted_snapshot_seeded_link_key(link: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !std::fs::symlink_metadata(link).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let parent = link.parent()?.canonicalize().ok()?;
+    Some((parent.join(link.file_name()?), link.canonicalize().ok()?))
+}
+
+/// Records `link`, a package directory the trusted snapshot seeder just made as a link to a
+/// worktree package, so the trusted stock-lake guard can tell it from a link a tree supplied.
+pub(crate) fn mark_trusted_snapshot_seeded_link(link: &Path) {
+    if let Some(key) = trusted_snapshot_seeded_link_key(link) {
+        let set = TRUSTED_SNAPSHOT_SEEDED_LINKS.get_or_init(|| Mutex::new(HashSet::new()));
+        if let Ok(mut g) = set.lock() {
+            if g.len() >= 1024 {
+                g.clear();
+            }
+            g.insert(key);
+        }
+    }
+}
+
+/// Whether `link` is a link the trusted snapshot seeder recorded, still naming the directory it
+/// named then.
+pub(crate) fn is_trusted_snapshot_seeded_link(link: &Path) -> bool {
+    trusted_snapshot_seeded_link_key(link).is_some_and(|key| {
+        TRUSTED_SNAPSHOT_SEEDED_LINKS
+            .get()
+            .and_then(|s| s.lock().ok())
+            .is_some_and(|g| g.contains(&key))
+    })
+}
+
 pub(crate) fn clear_clean_git_pin_memo() {
     if let Some(memo) = CLEAN_GIT_PIN_MEMO.get() {
         if let Ok(mut g) = memo.lock() {
@@ -3100,6 +3140,11 @@ pub(crate) fn unmark_trusted_snapshot_root(snapshot_root: &Path) {
     if let Some(set) = TRUSTED_SNAPSHOT_GIT_PIN_DIRS.get() {
         if let Ok(mut g) = set.lock() {
             g.retain(|(p, _)| !p.starts_with(&canon));
+        }
+    }
+    if let Some(set) = TRUSTED_SNAPSHOT_SEEDED_LINKS.get() {
+        if let Ok(mut g) = set.lock() {
+            g.retain(|(link, _)| !link.starts_with(&canon));
         }
     }
 }
