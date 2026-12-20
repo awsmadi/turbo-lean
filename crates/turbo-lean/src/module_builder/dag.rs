@@ -9595,7 +9595,7 @@ fn git_search_stops_at(dir: &Path) -> bool {
 /// treats one it cannot stat as absent; this as no repository), and a bare repository at an
 /// ancestor (Git's search tests each directory itself as well as its `.git`; this reads only the
 /// `.git`). Each makes the guard refuse a workspace Git would bound. A check that must not
-/// refuse on such a reading asks Git itself, as [`ensure_no_tracked_compiled_configs`] does.
+/// refuse on such a reading asks Git itself, as [`ensure_no_tracked_lake_output`] does.
 fn git_directory_is_repository(gitdir: &Path) -> bool {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
@@ -9711,7 +9711,7 @@ pub(crate) fn offline_lake_packages_dirs(root: &Path, config_packages_dir: &Path
 /// cache's trace matches that text and the toolchain (Lake 4.37, `importConfigFile`): the gate
 /// reads the text, never the compiled form, so a compiled config Lake did not make from that
 /// text is one the gate never read. A cache the workspace's Git tracks, the form a commit
-/// delivers, is refused ([`ensure_no_tracked_compiled_configs`]); one placed in the workspace
+/// delivers, is refused ([`ensure_no_tracked_lake_output`]); one placed in the workspace
 /// some other way is what remains. And the trusted stock-lake arm's warn-and-run fallback for a config
 /// the static model cannot represent, which runs none of these checks. Its one production caller
 /// is `pr-verify`'s statement build (`ci-verify` builds no statement with stock Lake), and no
@@ -9788,7 +9788,7 @@ pub(crate) fn tracked_lake_output(rel: &Path, mode: &str) -> Option<TrackedLakeO
 /// otherwise (one that doubts the repository's ownership, a corrupt repository) is refused, since
 /// what it tracks is unknown. The list is read with an `icase` pathspec, as a case-insensitive
 /// checkout writes `.LAKE/Config/...` into the directory Lake reads.
-fn ensure_no_tracked_compiled_configs(cfg: &ProjectConfig) -> Result<()> {
+fn ensure_no_tracked_lake_output(cfg: &ProjectConfig) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let root = cfg.root_pkg.pkg_root.as_path();
     let lake = root.join(".lake");
@@ -9899,7 +9899,7 @@ fn ensure_offline_lake_may_load_workspace(cfg: &ProjectConfig, remedy: &str) -> 
     ensure_manifest_checkouts_at_their_revisions(cfg, &manifest.packages_dir)?;
     ensure_copied_path_entries_load_read_trees(cfg, &manifest)?;
     ensure_package_overrides_name_read_packages(cfg, &roots, &manifest)?;
-    ensure_no_tracked_compiled_configs(cfg)?;
+    ensure_no_tracked_lake_output(cfg)?;
     ensure_unnamed_ceilings_bound_no_package(cfg)
 }
 
@@ -18525,12 +18525,12 @@ mod tests {
         // A gitfile naming nothing: no repository Git uses holds the workspace.
         fs::write(fx.proj.join(".git"), format!("gitdir: {}\n", fx.root.join("gone").display()))?;
         for run in ["first", "second"] {
-            ensure_no_tracked_compiled_configs(&cfg)
+            ensure_no_tracked_lake_output(&cfg)
                 .with_context(|| format!("a workspace behind a gitfile naming nothing must pass ({run} run)"))?;
         }
         fs::remove_file(fx.proj.join(".git"))?;
 
-        let refusal = || match ensure_no_tracked_compiled_configs(&cfg) {
+        let refusal = || match ensure_no_tracked_lake_output(&cfg) {
             Ok(()) => None,
             Err(e) => Some(format!("{e:#}")),
         };
