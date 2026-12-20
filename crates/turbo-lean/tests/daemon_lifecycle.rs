@@ -35,7 +35,7 @@ const PROJECT_DIR_SEPARATOR_NEEDLE: &str = "a path-list separator";
 /// `lake_env_discard_warning_is_the_cli_test_needle` pins it. The heal test's positive and
 /// negative checks both read it, so a moved prefix fails the positive instead of passing the
 /// negative.
-const LAKE_ENV_DISCARD_NEEDLE: &str = "[turbo-lean] warning: discarding an";
+const LAKE_ENV_DISCARD_NEEDLE: &str = "[turbo-lean] warning: discarding";
 
 /// A log with the warning lines removed — BOTH prefixes the binary emits
 /// (`[turbo-lean] warning:` from the library's sinks, `turbo-lean: warning:` from the
@@ -467,7 +467,7 @@ fn eval_fails_closed_when_the_project_lake_env_does_not_resolve() {
         "eval with caller LEAN_PATH after the env became unresolvable: {status}, planted olean named in output: {planted_named}"
     ));
     assert!(
-        log.contains(&format!("{LAKE_ENV_DISCARD_NEEDLE} invalid cached Lake env")),
+        log.contains(&format!("{LAKE_ENV_DISCARD_NEEDLE} an invalid cached Lake env")),
         "the bad HIT must heal the SEEDED SQLite row (did the seed eval really seed?):\n{log}"
     );
     // Warning lines removed, and the cause read only past the gate's own context line

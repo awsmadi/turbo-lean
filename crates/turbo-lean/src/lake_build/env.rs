@@ -1034,7 +1034,7 @@ pub(crate) fn read_lake_env_row(
         LakeEnvRowRead::Miss => None,
         LakeEnvRowRead::Hit(row) => Some(row),
         LakeEnvRowRead::Unreadable { raw, cause } => {
-            heal_lake_env_row(store, key, dir, "unreadable", raw.as_deref(), &cause);
+            heal_lake_env_row(store, key, dir, "an unreadable", raw.as_deref(), &cause);
             None
         }
     })
@@ -1042,12 +1042,13 @@ pub(crate) fn read_lake_env_row(
 
 /// The text every Lake-env discard warning starts with, whichever tier discards (an
 /// unreadable or invalid SQLite row, an invalid shared-memory copy), so one match finds a
-/// heal of any kind.
-const LAKE_ENV_DISCARD_WARNING: &str = "[turbo-lean] warning: discarding an";
+/// heal of any kind. It ends before the article: each site's adjective carries its own
+/// (`an invalid`), so a tier whose adjective takes `a` prints it right.
+const LAKE_ENV_DISCARD_WARNING: &str = "[turbo-lean] warning: discarding";
 
 /// The resolvers' ONE warn-and-delete for a row they will not serve: an unreadable one
 /// (`read_lake_env_row`) or a readable one that fails validation (the SQLite tier), with
-/// `adjective` naming which. It compares and deletes exactly the BYTES that were read, so a
+/// `adjective` naming which, article included (`an unreadable`). It compares and deletes exactly the BYTES that were read, so a
 /// concurrent writer's fresh row is never taken, and names the cause (`dir` names the
 /// project, where the hashed key would tell a reader nothing). A row with no bytes to
 /// compare (`raw: None`, the schema-impossible NULL) is warned and served as a miss but
@@ -1215,7 +1216,7 @@ fn resolve_env_tiers(
                     store,
                     key,
                     canon_dir,
-                    "invalid",
+                    "an invalid",
                     Some(raw_json.as_bytes()),
                     &format!("{e:#}"),
                 );
@@ -1242,7 +1243,7 @@ fn resolve_env_tiers(
                     }
                     Err(e) => {
                         eprintln!(
-                            "{LAKE_ENV_DISCARD_WARNING} invalid shared-memory Lake env for `{}`: {e:#}",
+                            "{LAKE_ENV_DISCARD_WARNING} an invalid shared-memory Lake env for `{}`: {e:#}",
                             canon_dir.display()
                         );
                         // Accepts the lost-fresh-copy race on purpose: a file has no atomic
@@ -2235,12 +2236,12 @@ mod discard_warning_needle_tests {
 
     /// `tests/daemon_lifecycle.rs` builds against the binary alone, so it matches the discard
     /// warnings by a literal copy of `LAKE_ENV_DISCARD_WARNING`; this pins that copy, so a
-    /// reworded prefix fails here, by name, instead of leaving the CLI test's no-discard check
-    /// matching a prefix the binary no longer prints.
+    /// reworded prefix fails here, by name, before the CLI test's no-discard check matches a
+    /// prefix outside the binary's output.
     #[test]
     fn lake_env_discard_warning_is_the_cli_test_needle() {
         assert_eq!(
-            LAKE_ENV_DISCARD_WARNING, "[turbo-lean] warning: discarding an",
+            LAKE_ENV_DISCARD_WARNING, "[turbo-lean] warning: discarding",
             "the discard prefix moved; move LAKE_ENV_DISCARD_NEEDLE in tests/daemon_lifecycle.rs with it"
         );
     }
