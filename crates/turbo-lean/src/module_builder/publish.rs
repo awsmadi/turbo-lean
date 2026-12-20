@@ -677,30 +677,36 @@ fn compile_overlay_module(
 /// lookups, and emit an empty entry (the cwd to the loader) for an unset toolchain dir.
 /// The LEAN_PATH dispositions split by WHOSE dir it is: `lib` is this overlay's OWN
 /// product, so it takes the bare hard arm (`checked_lean_path_entry`: a failing name
-/// fails even while the dir is absent, never skipped as a not-yet-built dependency),
-/// while `toolchain_lib_lean` takes the named absent-skip wrapper the main builder uses
-/// for the SAME dir, so an absent failing toolchain dir skips in both and fails hard
-/// the moment it exists. The LD side keeps the builders' best-effort
-/// disposition (`checked_declared_ld_entry` / `checked_ld_dir_entry`, the once-per-path
-/// drop warning): a dropped library dir degrades the search path, never the build.
+/// fails even while the dir is absent, never skipped as a not-yet-built dependency) and
+/// its entry is mandatory (an empty conversion fails, as the overlay dir does in
+/// `compile_overlay_modules`), while `toolchain_lib_lean` takes the named absent-skip
+/// wrapper the main builder uses for the SAME dir, so an absent failing toolchain dir
+/// skips in both and fails hard the moment it exists. The LD side keeps the builders'
+/// best-effort disposition (`checked_declared_ld_entry` / `checked_ld_dir_entry`, the
+/// once-per-path drop warning): a dropped library dir degrades the search path, never
+/// the build.
 pub(crate) fn posture_overlay_env(
     lib: &Path,
     toolchain_lib_lean: &Path,
     toolchain_lib: &Path,
 ) -> Result<(String, String)> {
-    let mut lp_parts: Vec<String> = Vec::new();
+    let lib_entry = crate::module_builder::checked_lean_path_entry(lib)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "posture overlay lib dir `{}` resolved to an empty LEAN_PATH entry",
+            lib.display()
+        )
+    })?;
+    let mut lp_parts: Vec<String> = vec![lib_entry.clone()];
     let mut ld_parts: Vec<String> = Vec::new();
-    for (dir, entry) in [
-        (lib, crate::module_builder::checked_lean_path_entry(lib)?),
-        (
-            toolchain_lib_lean,
-            crate::module_builder::checked_lean_path_entry_or_absent_skip(toolchain_lib_lean)?,
-        ),
-    ] {
-        let Some(s) = entry else {
-            continue;
-        };
-        if let Some(ld) = checked_declared_ld_entry(s.clone(), dir, "the posture overlay") {
+    if let Some(ld) = checked_declared_ld_entry(lib_entry, lib, "the posture overlay") {
+        ld_parts.push(ld);
+    }
+    if let Some(s) =
+        crate::module_builder::checked_lean_path_entry_or_absent_skip(toolchain_lib_lean)?
+    {
+        if let Some(ld) =
+            checked_declared_ld_entry(s.clone(), toolchain_lib_lean, "the posture overlay")
+        {
             ld_parts.push(ld);
         }
         lp_parts.push(s);

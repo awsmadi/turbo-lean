@@ -1861,12 +1861,15 @@ fn warn_absent_lean_path_skip_once(dir: &Path, e: &anyhow::Error) {
 
 /// `checked_lean_path_entry` with the builders' ONE absent disposition, named so no site
 /// hand-rolls its own copy of the match: an ABSENT dir whose entry fails the rule is
-/// skipped (warned once above) instead of failing the build, an EXISTING dir's failure
-/// stays the caller's hard error, and a dir the helper filters reads `None`.
+/// skipped (warned once above) instead of failing the build, every other failure stays
+/// the caller's hard error, and a dir the helper filters reads `None`. ABSENT means the
+/// lookup answers not-found: a lookup that fails another way (a permission error, a file
+/// where a parent dir should be) or finds a non-directory at the path proves nothing
+/// about a later build, so it fails closed.
 pub(crate) fn checked_lean_path_entry_or_absent_skip(dir: &Path) -> Result<Option<String>> {
     match crate::module_builder::checked_lean_path_entry(dir) {
         Ok(v) => Ok(v),
-        Err(e) if !dir.is_dir() => {
+        Err(e) if matches!(dir.try_exists(), Ok(false)) => {
             warn_absent_lean_path_skip_once(dir, &e);
             Ok(None)
         }

@@ -23418,6 +23418,47 @@ end Fixture
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// The overlay's own lib dir is a mandatory entry: an empty conversion refuses with
+    /// the same rule `compile_overlay_modules` applies to its overlay dir, instead of
+    /// joining a LEAN_PATH that silently lacks the overlay's products.
+    #[test]
+    fn posture_overlay_env_refuses_an_empty_lib_entry() {
+        let dir = make_temp_test_dir("posture_env_empty_lib");
+        let tc_lean = dir.join("tc/lib/lean");
+        let tc = dir.join("tc/lib");
+        fs::create_dir_all(&tc_lean).unwrap();
+        let err = posture_overlay_env(Path::new(""), &tc_lean, &tc)
+            .expect_err("an empty overlay lib entry must refuse, never drop");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("resolved to an empty LEAN_PATH entry"), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The absent skip takes only a path the lookup reports missing: a failing name over
+    /// an existing non-directory is the caller's hard error, while the same failing name
+    /// with nothing at the path still skips.
+    #[test]
+    fn absent_skip_takes_only_a_missing_path() {
+        let dir = make_temp_test_dir("absent_skip_missing_only");
+        let missing = dir.join("missing:lib");
+        let err = checked_lean_path_entry(&missing).expect_err("the `:` name fails the rule");
+        assert!(format!("{err:#}").contains("cannot be a LEAN_PATH entry"));
+        assert_eq!(
+            checked_lean_path_entry_or_absent_skip(&missing).expect("a missing path skips"),
+            None
+        );
+        let file = dir.join("file:lib");
+        fs::write(&file, b"").unwrap();
+        let err = checked_lean_path_entry_or_absent_skip(&file)
+            .expect_err("a failing name over an existing file must not read as absent");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("cannot be a LEAN_PATH entry") && msg.contains("file:lib"),
+            "{msg}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
     /// verso `6674cf83` (teorth/analysis' pin): the gate refuses its recipe code, but every library
     /// is literal, so its importable namespaces are known and `Lean` is not among them.
     #[test]
