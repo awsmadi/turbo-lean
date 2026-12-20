@@ -4848,10 +4848,12 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
     let Ok((_ev, lean_bin)) =
         crate::pack::resolve_server_lean_env_and_bin(&probe_store, toolchain, "")
     else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     };
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     }
@@ -5677,11 +5679,13 @@ fn directory_remote_arm_serves_attested_rows_and_sends_expected_kernel_types() -
     let mut store = TurboStore::open(Some(&store_root))?;
     let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
     else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
         drop(store);
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     };
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
         drop(store);
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
@@ -6626,10 +6630,12 @@ fn test_check_phase_timings_cover_at_least_90_percent_of_wall() -> Result<()> {
     let mut store = TurboStore::open(Some(&cache_dir))?;
     let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
     else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     };
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     }
@@ -7521,10 +7527,12 @@ fn allow_sorry_file_arm_certifies_only_the_text_it_checked() -> Result<()> {
     let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
     let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
     else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     };
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     }
@@ -7669,10 +7677,12 @@ fn allow_sorry_decl_arm_routes_an_in_file_non_exempt_sorry_as_sorry_caused() -> 
     let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
     let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
     else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     };
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     }
@@ -7883,10 +7893,12 @@ fn allow_sorry_decl_arm_names_a_non_sorry_blocker_as_the_cause() -> Result<()> {
     let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
     let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
     else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     };
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     }
@@ -8053,10 +8065,12 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
     let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
     let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
     else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     };
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     }
