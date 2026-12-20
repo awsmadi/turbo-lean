@@ -589,7 +589,7 @@ mod check_ownership {
 }
 
     #[test]
-    fn configured_lean_path_preserves_base_and_search_order() -> Result<()> {
+    fn configured_lean_path_serves_the_canonical_base_in_search_order() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "turbo-lean-path-{}-{}", std::process::id(), pack::next_tmp_id()
@@ -1145,24 +1145,41 @@ mod check_ownership {
 
     /// A declared dependency that is absent on disk cannot poison the remote path, whatever
     /// its name: a `:`-carrying declared dir that does not exist is skipped with a warning,
-    /// and once it exists the same entry takes the hard arm.
+    /// and once it exists the same entry takes the hard arm. The remote path collects dirs
+    /// and spawns no Lake, so the project is laid out by hand and needs no toolchain.
     #[cfg(unix)]
     #[test]
     fn absent_declared_dir_with_a_bad_name_never_degrades_the_remote_path() -> Result<()> {
-        let Some(fx) = HealFixture::new("remote-absent")? else { return Ok(()) };
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("remote-absent-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join(".lake/build/lib/lean"))?;
+        fs::create_dir_all(dir.join(".lake/packages"))?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
         fs::write(
-            fx.dir.join("lake-manifest.json"),
+            dir.join("lakefile.toml"),
+            "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        let dir = dir.canonicalize()?;
+        let lib = dir.join(".lake/build/lib/lean");
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        fs::write(
+            dir.join("lake-manifest.json"),
             r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"git","name":"bad:name","inherited":false,"scope":""}]}"#,
         )?;
-        let lp = try_resolve_remote_lean_path(&fx.dir, None)?;
+        let lp = try_resolve_remote_lean_path(&dir, None)?;
         assert!(
-            lp.contains(fx.lib.to_str().expect("fixture path is UTF-8")),
+            lp.contains(lib.to_str().expect("fixture path is UTF-8")),
             "the remote path must keep serving the project lib beside an absent bad-name declared dir: {lp}"
         );
         // The existing half: the remote path re-collects per call, so the same entry now
         // runs the hard arm, and the refusal names the declared dir.
-        fs::create_dir_all(fx.dir.join(".lake/packages/bad:name/.lake/build/lib/lean"))?;
-        let err = try_resolve_remote_lean_path(&fx.dir, None)
+        fs::create_dir_all(dir.join(".lake/packages/bad:name/.lake/build/lib/lean"))?;
+        let err = try_resolve_remote_lean_path(&dir, None)
             .expect_err("an EXISTING bad-name declared dir must fail the remote path hard");
         assert!(
             format!("{err:#}").contains("bad:name"),
@@ -1225,7 +1242,10 @@ mod check_ownership {
     #[cfg(unix)]
     #[test]
     fn cached_lake_env_heals_keyless_empty_and_empty_element_rows() -> Result<()> {
-        let Some(fx) = HealFixture::new("heal-keys")? else { return Ok(()) };
+        // No inherited library path, so the empty-LD cell's served value is the row's own.
+        let Some(fx) = HealFixture::with_extra_unsets("heal-keys", &["LD_LIBRARY_PATH"])? else {
+            return Ok(());
+        };
         let mut keyless = fx.seeded.clone();
         keyless.remove("LEAN_PATH");
         fx.plant(keyless)?;
@@ -1237,10 +1257,14 @@ mod check_ownership {
         let row = fx
             .read_checked()?
             .expect("the keyless heal must re-seed the cache from the fresh spawn");
+        // Every spawn product carries all three keys; only `LD_LIBRARY_PATH` may be empty
+        // (a host where every LD candidate drops), as the empty-LD cell below serves.
         for var in ["LEAN_PATH", "LEAN_SRC_PATH", "LD_LIBRARY_PATH"] {
+            let value = row.cache_form_map().get(var).cloned();
+            assert!(value.is_some(), "the re-seeded row must carry `{var}`");
             assert!(
-                row.cache_form_map().get(var).is_some_and(|v| !v.is_empty()),
-                "the re-seeded row must carry a non-empty `{var}`"
+                var == "LD_LIBRARY_PATH" || value.is_some_and(|v| !v.is_empty()),
+                "the re-seeded row's `{var}` must be non-empty"
             );
         }
         // The fully EMPTY row, the exact shape a foreign writer's `{}` takes.
@@ -1276,10 +1300,60 @@ mod check_ownership {
         let mut empty_ld = fx.seeded.clone();
         empty_ld.insert("LD_LIBRARY_PATH".to_string(), String::new());
         fx.plant(empty_ld)?;
-        let (_, empty_ld_hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        let (served, empty_ld_hit) = resolve_lake_env(&fx.store, &fx.dir)?;
         assert!(
             empty_ld_hit,
             "a present-but-empty LD_LIBRARY_PATH is a spawn product and must serve as a hit"
+        );
+        assert_eq!(
+            served.get("LD_LIBRARY_PATH").map(String::as_str),
+            Some(""),
+            "the hit serves the row's empty LD_LIBRARY_PATH as is"
+        );
+        assert!(
+            std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == fx.lib),
+            "the hit serves the row's LEAN_PATH: {}",
+            served["LEAN_PATH"]
+        );
+        Ok(())
+    }
+
+    /// An empty `LD_LIBRARY_PATH` joined with the inherited value serves exactly the inherited
+    /// entries, with no empty element in front: the loader reads a leading `:` as the cwd.
+    #[cfg(unix)]
+    #[test]
+    fn serve_joins_an_empty_ld_value_with_the_inherited_one_without_an_empty_element() -> Result<()> {
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("serve-empty-ld-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join("good"))?;
+        fs::create_dir_all(dir.join("keep"))?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let dir = dir.canonicalize()?;
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let keep = dir.join("keep");
+        let keep_s = keep.to_str().expect("the fixture root is UTF-8");
+        let _restore_ld = crate::pack::tests::ScopedEnvVar::set("LD_LIBRARY_PATH", keep_s);
+        let mut env = HashMap::from([
+            (
+                "LEAN_PATH".to_string(),
+                dir.join("good").to_string_lossy().into_owned(),
+            ),
+            ("LD_LIBRARY_PATH".to_string(), String::new()),
+        ]);
+        serve(&mut env)?;
+        assert_eq!(
+            env["LD_LIBRARY_PATH"], keep_s,
+            "an empty LD value plus the inherited one serves the inherited entry alone"
+        );
+        assert!(
+            !env["LD_LIBRARY_PATH"].starts_with(':'),
+            "no empty element may lead the served LD_LIBRARY_PATH: {}",
+            env["LD_LIBRARY_PATH"]
         );
         Ok(())
     }
@@ -1386,9 +1460,10 @@ mod check_ownership {
     #[test]
     fn serving_a_lake_env_validates_without_a_toolchain() -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
-        // Bound before the env lock: `session_fixture_root` takes that lock on first use,
-        // and a fixture under the shared temp dir races tests that point TMPDIR at a dir
-        // they later delete.
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        // A fixture under the shared temp dir is safe only for a test that holds that lock:
+        // every test that points TMPDIR at a dir it later deletes holds it while TMPDIR is
+        // moved, so a holder never reads the moved value.
         let fixture_root = crate::pack::tests::session_fixture_root();
         let dir = fixture_root.join(format!("serve-noolc-{}", crate::pack::next_tmp_id()));
         fs::create_dir_all(dir.join("good"))?;
@@ -1511,6 +1586,12 @@ mod check_ownership {
     /// discriminating.
     #[test]
     fn a_failed_serve_leaves_the_map_untouched() -> Result<()> {
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let base = fixture_root.join(format!("failed-serve-{}", pack::next_tmp_id()));
+        let caller_dir = base.join("caller");
+        fs::create_dir_all(&caller_dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(base.clone());
         let _env_guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1522,7 +1603,7 @@ mod check_ownership {
         // `serving_a_lake_env_validates_without_a_toolchain`).
         // The validator and the lake-entry rule share the "must be absolute" phrase, so the
         // assert checks the entry and the phrase, not which produced it.
-        std::env::set_var("LEAN_PATH", std::env::temp_dir());
+        std::env::set_var("LEAN_PATH", &caller_dir);
         let err = serve(&mut env).expect_err("a relative cached entry was served");
         std::env::remove_var("LEAN_PATH");
         let msg = format!("{err:#}");
@@ -1538,11 +1619,7 @@ mod check_ownership {
         // empty-map assert also proves the per-process halves never ran.
         let _restore_stack = crate::pack::tests::ScopedEnvVar::set("LEAN_STACK_SIZE_KB", "777777");
         let cwd_guard = crate::pack::tests::ScopedCwd::new()?;
-        let doomed = std::env::temp_dir().join(format!(
-            "turbo_keyless_serve_{}_{}",
-            std::process::id(),
-            pack::next_tmp_id()
-        ));
+        let doomed = base.join("doomed-cwd");
         fs::create_dir_all(&doomed)?;
         std::env::set_current_dir(&doomed)?;
         fs::remove_dir(&doomed)?;
@@ -2365,23 +2442,20 @@ mod check_ownership {
     #[test]
     fn unmodeled_config_marker_types_the_stock_lake_fallback() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let tmp = fixture_root.join(format!("unmodeled-{}", pack::next_tmp_id()));
+        fs::create_dir_all(&tmp)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(tmp.clone());
         // Serialized with the env-touching tests: the resolver reads
-        // TURBO_LEAN_STRICT_TOOLCHAIN, which other tests set under this lock.
+        // TURBO_LEAN_STRICT_TOOLCHAIN, which other tests set under this lock. Set, it fails
+        // every resolve below at the toolchain, before the lakefile model runs; unset, a
+        // toolchain that does not resolve is no error, so no toolchain is needed here.
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let tmp = std::env::temp_dir().join(format!(
-            "turbo-unmodeled-{}-{}",
-            std::process::id(),
-            pack::next_tmp_id()
-        ));
-        fs::create_dir_all(&tmp)?;
-        let _cleanup = crate::pack::tests::RemoveOnDrop(tmp.clone());
-        fs::write(tmp.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
-        fs::write(
-            tmp.join("lakefile.toml"),
-            "name = \"app\"\nzzz_unknown_key = 1\n",
-        )?;
+        let _restore_strict =
+            crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_STRICT_TOOLCHAIN");
         let root = tmp.canonicalize()?;
         // The marker is the error and its Display is the refusal message; the read is the
         // downcast, as in the guard's match arm, since a context-attached value is never a
@@ -2390,145 +2464,53 @@ mod check_ownership {
             e.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>()
                 .is_some()
         };
-        let err = crate::module_builder::resolve_project_config(&root)
-            .expect_err("an unknown top-level lakefile key must refuse");
-        assert!(
-            marker_in(&err),
-            "the model's refusal must carry the typed marker: {err:#}"
-        );
-        // The plain display names the specific refusal, so the guard's warning keeps the
-        // cause.
-        assert!(
-            err.to_string().contains("zzz_unknown_key")
-                && err.to_string().contains("fail-closed static Lake config gate"),
-            "plain display must keep the specific refusal text: {err}"
-        );
-        // The lakefile.lean flank: a `.lean` config the model cannot represent (`macro` on
-        // the root package) is the same fallback class as the unknown TOML key.
-        let lean_proj = tmp.join("leanproj");
-        fs::create_dir_all(&lean_proj)?;
-        fs::write(lean_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
-        fs::write(
-            lean_proj.join("lakefile.lean"),
-            "import Lake\nopen Lake DSL\npackage app\nmacro \"mk\" : command => cmd\n",
-        )?;
-        let lean_err = crate::module_builder::resolve_project_config(&lean_proj.canonicalize()?)
-            .expect_err("a dynamic lakefile.lean construct must refuse on the root package");
-        assert!(
-            marker_in(&lean_err),
-            "a lakefile.lean the model cannot represent must carry the typed marker: {lean_err:#}"
-        );
-        // The soundness flank of the lexical guard: `buildType` is refused by class (the
-        // TOML arm classes it Soundness), so a lakefile.lean carrying it must not ride the
-        // can't-model fallback, which would run real lake with the refused build type.
-        let bt_proj = tmp.join("btproj");
-        fs::create_dir_all(&bt_proj)?;
-        fs::write(bt_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
-        fs::write(
-            bt_proj.join("lakefile.lean"),
-            "import Lake\nopen Lake DSL\npackage app where\n  buildType := .debug\n",
-        )?;
-        let bt_err = crate::module_builder::resolve_project_config(&bt_proj.canonicalize()?)
-            .expect_err("a lakefile.lean `buildType` must refuse");
-        assert!(
-            !marker_in(&bt_err),
-            "a soundness refusal (`buildType`) must NOT carry the can't-model marker: {bt_err:#}"
-        );
-        assert!(
-            bt_err.to_string().contains("buildType")
-                && bt_err.to_string().contains("fail-closed static Lake config gate"),
-            "the refusal must name the field: {bt_err}"
-        );
-        // The refusal flank: a config the model read and refused (a non-allowlisted
-        // `moreLeanArgs` entry) carries no marker; the marker is opt-in at the can't-model
-        // sites, so a refusal is fatal by default.
-        let refused_proj = tmp.join("refusedproj");
-        fs::create_dir_all(&refused_proj)?;
-        fs::write(refused_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
-        fs::write(
-            refused_proj.join("lakefile.toml"),
-            "name = \"app\"\nmoreLeanArgs = [\"--plugin=evil.so\"]\n",
-        )?;
-        let refused_err =
-            crate::module_builder::resolve_project_config(&refused_proj.canonicalize()?)
-                .expect_err("a refused lean arg must fail the resolve");
-        assert!(
-            format!("{refused_err:#}").contains("fail-closed static Lake config gate"),
-            "the refusal must name the gate: {refused_err:#}"
-        );
-        assert!(
-            !marker_in(&refused_err),
-            "a refusal must never class as unmodelable (the fallback would run the refused argument): {refused_err:#}"
-        );
-        // The soundness-through-the-funnel flank: a TOML `needs` naming a target rides the
-        // same funnel as the can't-model fields (`unsupported_lake_field`) and comes out
-        // unmarked: this parser hashes no TOML `input_file`/`input_dir`, so the model
-        // refuses to vouch for it.
-        let needs_proj = tmp.join("needsproj");
-        fs::create_dir_all(&needs_proj)?;
-        fs::write(needs_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
-        fs::write(
-            needs_proj.join("lakefile.toml"),
-            "name = \"app\"\n[[lean_lib]]\nname = \"App\"\nneeds = [\"SomeTarget\"]\n",
-        )?;
-        let needs_err =
-            crate::module_builder::resolve_project_config(&needs_proj.canonicalize()?)
-                .expect_err("a TOML `needs` naming a target must fail the resolve");
-        assert!(
-            format!("{needs_err:#}").contains("fail-closed static Lake config gate")
-                && format!("{needs_err:#}").contains("needs"),
-            "the needs refusal must name the gate: {needs_err:#}"
-        );
-        assert!(
-            !marker_in(&needs_err),
-            "a soundness refusal through the shared funnel must never class as unmodelable: {needs_err:#}"
-        );
-        // The known-key refused-value flank: `precompileImports = true` is a known field at
-        // a refused value (`LakeField::Unsupported`), Soundness by `classify_lake_field`,
-        // so it comes out unmarked; the fallback would re-enact the refused value.
-        let value_proj = tmp.join("valueproj");
-        fs::create_dir_all(&value_proj)?;
-        fs::write(value_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
-        fs::write(
-            value_proj.join("lakefile.toml"),
-            "name = \"app\"\nprecompileImports = true\n",
-        )?;
-        let value_err =
-            crate::module_builder::resolve_project_config(&value_proj.canonicalize()?)
-                .expect_err("a refused known-key value must fail the resolve");
-        assert!(
-            format!("{value_err:#}").contains("fail-closed static Lake config gate")
-                && format!("{value_err:#}").contains("precompileImports"),
-            "the refused-value refusal must name the gate and the key: {value_err:#}"
-        );
-        assert!(
-            !marker_in(&value_err),
-            "a KNOWN key at a refused value must never class as unmodelable (the fallback would re-enact the value): {value_err:#}"
-        );
-        // The defaultFacets twin of the flank above (the same class at a lib-scoped
-        // field): TOML cannot declare custom facets, so `defaultFacets = ["extraDep"]`
-        // is a KNOWN field at a parsed value the model refuses — Soundness, unmarked —
-        // where the lakefile.lean arm keeps CantModel on purpose, since a .lean config
-        // can declare the facet its name references.
-        let facet_proj = tmp.join("facetproj");
-        fs::create_dir_all(&facet_proj)?;
-        fs::write(facet_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
-        fs::write(
-            facet_proj.join("lakefile.toml"),
-            "name = \"app\"\n[[lean_lib]]\nname = \"App\"\ndefaultFacets = [\"extraDep\"]\n",
-        )?;
-        let facet_err =
-            crate::module_builder::resolve_project_config(&facet_proj.canonicalize()?)
-                .expect_err("a refused TOML defaultFacet must fail the resolve");
-        assert!(
-            format!("{facet_err:#}").contains("fail-closed static Lake config gate")
-                && format!("{facet_err:#}").contains("defaultFacet"),
-            "the facet refusal must name the gate and the facet: {facet_err:#}"
-        );
-        assert!(
-            !marker_in(&facet_err),
-            "a TOML defaultFacet refusal must never class as unmodelable (TOML cannot declare custom facets): {facet_err:#}"
-        );
+        let gate = "fail-closed static Lake config gate";
+        // One flank per row: (project dir under the root, config file, its text, whether the
+        // needles read the plain display, the needles, whether the refusal carries the
+        // marker).
+        // - An unknown TOML key is the model's can't-represent case; its PLAIN display names
+        //   the specific refusal, so the guard's warning keeps the cause.
+        // - `macro` on a lakefile.lean root package is the same fallback class.
+        // - `buildType` in a lakefile.lean is refused by class (the TOML arm classes it
+        //   Soundness), so it must not ride the fallback, which would run real lake with the
+        //   refused build type.
+        // - A non-allowlisted `moreLeanArgs` entry is a refusal: the marker is opt-in at the
+        //   can't-model sites, so a refusal is fatal by default.
+        // - A TOML `needs` naming a target rides the can't-model fields' funnel
+        //   (`unsupported_lake_field`) and comes out unmarked: no TOML `input_file` or
+        //   `input_dir` is hashed, so the model refuses to vouch for it.
+        // - `precompileImports = true` is a known field at a refused value, Soundness by
+        //   `classify_lake_field`; the fallback would re-enact the value.
+        // - `defaultFacets = ["extraDep"]` is the same class at a lib-scoped field, since TOML
+        //   cannot declare custom facets (the lakefile.lean arm keeps CantModel on purpose).
+        let flanks: [(&str, &str, &str, bool, &[&str], bool); 7] = [
+            ("", "lakefile.toml", "name = \"app\"\nzzz_unknown_key = 1\n", true, &["zzz_unknown_key", gate], true),
+            ("leanproj", "lakefile.lean", "import Lake\nopen Lake DSL\npackage app\nmacro \"mk\" : command => cmd\n", false, &[], true),
+            ("btproj", "lakefile.lean", "import Lake\nopen Lake DSL\npackage app where\n  buildType := .debug\n", true, &["buildType", gate], false),
+            ("refusedproj", "lakefile.toml", "name = \"app\"\nmoreLeanArgs = [\"--plugin=evil.so\"]\n", false, &[gate], false),
+            ("needsproj", "lakefile.toml", "name = \"app\"\n[[lean_lib]]\nname = \"App\"\nneeds = [\"SomeTarget\"]\n", false, &[gate, "needs"], false),
+            ("valueproj", "lakefile.toml", "name = \"app\"\nprecompileImports = true\n", false, &[gate, "precompileImports"], false),
+            ("facetproj", "lakefile.toml", "name = \"app\"\n[[lean_lib]]\nname = \"App\"\ndefaultFacets = [\"extraDep\"]\n", false, &[gate, "defaultFacet"], false),
+        ];
+        for (sub, file, config, plain, needles, marked) in flanks {
+            let proj = root.join(sub);
+            fs::create_dir_all(&proj)?;
+            fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(proj.join(file), config)?;
+            let Err(err) = crate::module_builder::resolve_project_config(&proj.canonicalize()?)
+            else {
+                panic!("the `{sub}` {file} must refuse the resolve");
+            };
+            let text = if plain { err.to_string() } else { format!("{err:#}") };
+            for needle in needles {
+                assert!(text.contains(needle), "the `{sub}` refusal must name `{needle}`: {text}");
+            }
+            assert_eq!(
+                marker_in(&err),
+                marked,
+                "the `{sub}` refusal must carry the marker exactly when it is a can't-model case: {err:#}"
+            );
+        }
         // The I/O flank: the SAME project with an unreadable lakefile fails WITHOUT the
         // marker and WITH an io cause — the fatal class the guard must not fall back on.
         let lf = root.join("lakefile.toml");
@@ -2596,16 +2578,38 @@ mod check_ownership {
         let store = TurboStore::open(Some(&base.join("store")))?;
         let splits_dir = shm_file_splits_dir(&store);
         let staging = store.fast_staging_dir();
-        let count = |dir: &Path, prefix: &str| -> usize {
-            fs::read_dir(dir)
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok())
-                        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
-                        .count()
-                })
-                .unwrap_or(0)
+        assert_eq!(
+            staging, staging_override,
+            "control: the store must stage under this test's own root, or the files read below are not this test's"
+        );
+        // Each watched family as (file name, length, inode, mtime), read after the control's
+        // mtimes are backdated: a write in place moves the mtime and a replace by rename moves
+        // the inode, so a degraded write that keeps a family's file count still shows.
+        type Artifact = (std::ffi::OsString, u64, u64, std::time::SystemTime);
+        let artifacts = |dir: &Path, prefix: &str| -> Result<Vec<Artifact>> {
+            use std::os::unix::fs::MetadataExt;
+            let mut found = Vec::new();
+            for e in fs::read_dir(dir)? {
+                let e = e?;
+                if e.file_name().to_string_lossy().starts_with(prefix) {
+                    let m = fs::symlink_metadata(e.path())?;
+                    found.push((e.file_name(), m.len(), m.ino(), m.modified()?));
+                }
+            }
+            found.sort();
+            Ok(found)
         };
-        // CONTROL: a clean env persists through every writer, so each "unchanged" count
+        let families = [
+            (&splits_dir, "fk_", "fk_ shm file for a degraded split"),
+            (&splits_dir, "st_", "st_ shm file for a degraded split"),
+            (&staging, "project_stat_splits_v11_", "v11 stat slice for a degraded batch"),
+            (
+                &staging,
+                super::cache::PROJECT_SPLIT_SLICE_PREFIX,
+                "v12 project slice for a degraded batch",
+            ),
+        ];
+        // CONTROL: a clean env persists through every writer, so each "unchanged" family
         // below is an assert that could have failed.
         let clean_src = "import App\ndef c : Nat := 1\n";
         let clean_file = base.join("Clean.lean");
@@ -2619,16 +2623,26 @@ mod check_ownership {
             second_hits, 1,
             "the control's re-call must be served from a persisted artifact"
         );
-        let fk_before = count(&splits_dir, "fk_");
-        let st_before = count(&splits_dir, "st_");
-        let v11_before = count(&staging, "project_stat_splits_v11_");
-        let v12_before = count(&staging, super::cache::PROJECT_SPLIT_SLICE_PREFIX);
+        let backdated = std::time::UNIX_EPOCH + std::time::Duration::from_secs(3600);
+        for (dir, prefix, _) in &families {
+            for e in fs::read_dir(dir.as_path())? {
+                let e = e?;
+                if e.file_name().to_string_lossy().starts_with(prefix) {
+                    fs::File::options().write(true).open(e.path())?.set_modified(backdated)?;
+                }
+            }
+        }
+        let before = families
+            .iter()
+            .map(|(dir, prefix, _)| artifacts(dir.as_path(), *prefix))
+            .collect::<Result<Vec<_>>>()?;
+        for ((_, prefix, _), found) in families.iter().zip(&before) {
+            assert!(
+                !found.is_empty() && found.iter().all(|a| a.3 == backdated),
+                "the control must have written a backdated `{prefix}` artifact, or its absence assert below could not fail: {found:?}"
+            );
+        }
         let rows_before = store.file_split_and_stat_row_counts()?;
-        assert!(
-            fk_before >= 1 && st_before >= 1 && v11_before >= 1 && v12_before >= 1,
-            "the control must have written every artifact family this test counts: \
-             fk={fk_before} st={st_before} v11={v11_before} v12={v12_before}"
-        );
         assert!(
             rows_before.0 >= 1 && rows_before.1 >= 1,
             "the control must have written a split row and a stat row: {rows_before:?}"
@@ -2651,26 +2665,13 @@ mod check_ownership {
             "control on the mechanism: the planted env must degrade this computation, or \
              every absence assert below is vacuous"
         );
-        assert_eq!(
-            count(&splits_dir, "fk_"),
-            fk_before,
-            "no fk_ shm file for a degraded split"
-        );
-        assert_eq!(
-            count(&splits_dir, "st_"),
-            st_before,
-            "no st_ shm file for a degraded split"
-        );
-        assert_eq!(
-            count(&staging, "project_stat_splits_v11_"),
-            v11_before,
-            "no v11 stat slice for a degraded batch"
-        );
-        assert_eq!(
-            count(&staging, super::cache::PROJECT_SPLIT_SLICE_PREFIX),
-            v12_before,
-            "no v12 project slice for a degraded batch"
-        );
+        for ((dir, prefix, what), found) in families.iter().zip(&before) {
+            assert_eq!(
+                &artifacts(dir.as_path(), *prefix)?,
+                found,
+                "no {what}: no file added and none rewritten"
+            );
+        }
         assert_eq!(
             store.file_split_and_stat_row_counts()?,
             rows_before,
@@ -2707,6 +2708,10 @@ mod check_ownership {
         );
         let store = TurboStore::open(Some(&base.join("store")))?;
         let staging = store.fast_staging_dir();
+        assert_eq!(
+            staging, staging_override,
+            "control: the store must stage under this test's own root, or the slice planted below is not this test's"
+        );
         let src = "import App\ndef c : Nat := 1\n";
         let file = base.join("Clean.lean");
         fs::write(&file, src)?;
@@ -2803,6 +2808,10 @@ mod check_ownership {
         );
         let store = TurboStore::open(Some(&base.join("store")))?;
         let staging = store.fast_staging_dir();
+        assert_eq!(
+            staging, staging_override,
+            "control: the store must stage under this test's own root, or the names corrupted below are not this test's"
+        );
         let splits_dir = shm_file_splits_dir(&store);
         let file = base.join("Clean.lean");
         fs::write(&file, "import App\ndef c : Nat := 1\n")?;
@@ -3041,53 +3050,78 @@ mod check_ownership {
         let _ = compact_split_for_shm_cache(&split);
     }
 
-    /// Degraded shard identities never reach the store, whatever the writer: the split
-    /// mints the marker into every shard's `prefix_env_hash`, the key derivations carry
-    /// it outward (the theorem-shard key re-applies it on its hash output; the fission
-    /// key concatenates the marked hash verbatim), and BOTH store surfaces refuse marked
-    /// keys — the batch publish entrance (`begin_inflight_publish_theorem_shards`) and
-    /// the singleflight acquire (`acquire_singleflight` answers `VerifyOnly`, no lease,
-    /// ahead of every action-blob write). Every route (a direct put, a fission batch
-    /// put, a mixed batch publish, an explicit begin+commit pair, an acquire, a
-    /// worktree-action publish) leaves ZERO rows, blobs, lock files or `.done` for them,
-    /// while a clean control per route stores and reads back through the same calls.
+    /// What the degraded-key route tests share: one source split under a degraded search-dir
+    /// hash and under a clean one, each split's shard identity and theorem-shard key, and a
+    /// fresh store in its own session-root dir. Degraded shard identities never reach the
+    /// store, whatever the writer: the split mints the marker into every shard's
+    /// `prefix_env_hash`, the key derivations carry it outward, and BOTH store surfaces refuse
+    /// marked keys, the batch publish entrance (`begin_inflight_publish_theorem_shards`) and
+    /// the singleflight acquire (`acquire_singleflight` answers `VerifyOnly`, no lease, ahead
+    /// of every action-blob write). Each route test leaves ZERO rows, blobs, lock files or
+    /// `.done` for a marked key, while its clean control stores and reads back through the
+    /// same calls, so a red names its route.
+    struct DegradedKeys {
+        marked_prefix: String,
+        clean_prefix: String,
+        marked_key: String,
+        clean_key: String,
+        store: TurboStore,
+        dir: PathBuf,
+        _cleanup: crate::pack::tests::RemoveOnDrop,
+    }
+
+    impl DegradedKeys {
+        const SRC: &'static str = "theorem same : True := True.intro\n";
+
+        fn new(route: &str) -> Result<Self> {
+            let fixture_root = crate::pack::tests::session_fixture_root();
+            let dir = fixture_root.join(format!("degraded-{route}-{}", crate::pack::next_tmp_id()));
+            fs::create_dir_all(&dir)?;
+            let cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+            let degraded = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-1:call0");
+            let marked_split =
+                crate::splitter::split_lean_source(Self::SRC, std::slice::from_ref(&degraded));
+            assert!(marked_split.deps_degraded());
+            let marked_shard = marked_split
+                .shards
+                .first()
+                .expect("one theorem must shard (the identity under test)");
+            let clean_split =
+                crate::splitter::split_lean_source(Self::SRC, &["abc123".to_string()]);
+            let clean_shard = clean_split.shards.first().expect("the control shards too");
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            Ok(Self {
+                marked_prefix: marked_shard.prefix_env_hash.clone(),
+                clean_prefix: clean_shard.prefix_env_hash.clone(),
+                marked_key: compute_shard_key("tc", marked_shard),
+                clean_key: compute_shard_key("tc", clean_shard),
+                store,
+                dir,
+                _cleanup: cleanup,
+            })
+        }
+    }
+
+    /// The split mints the marker into the shard identity, and every key derivation carries
+    /// it outward: the theorem-shard key re-applies it on its hash output, the fission key
+    /// concatenates the marked hash verbatim, and the client-attested key keeps the marked
+    /// shard key whole.
     #[test]
-    fn degraded_keys_never_reach_the_shard_store() -> Result<()> {
-        let fixture_root = crate::pack::tests::session_fixture_root();
-        let dir = fixture_root.join(format!("degraded-choke-{}", crate::pack::next_tmp_id()));
-        fs::create_dir_all(&dir)?;
-        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
-        let degraded = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-1:call0");
-        let src = "theorem same : True := True.intro\n";
-        let marked_split =
-            crate::splitter::split_lean_source(src, std::slice::from_ref(&degraded));
-        assert!(marked_split.deps_degraded());
-        let marked_shard = marked_split
-            .shards
-            .first()
-            .expect("one theorem must shard (the identity under test)");
+    fn degraded_key_derivations_carry_the_marker() -> Result<()> {
+        let fx = DegradedKeys::new("derive")?;
+        let (marked_key, clean_key) = (&fx.marked_key, &fx.clean_key);
         assert!(
-            marked_shard
-                .prefix_env_hash
-                .starts_with(INVALID_SEARCH_DIRS_PREFIX),
+            fx.marked_prefix.starts_with(INVALID_SEARCH_DIRS_PREFIX),
             "the split must mint the marker into the shard identity: {}",
-            marked_shard.prefix_env_hash
+            fx.marked_prefix
         );
-        let clean_split = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
-        let clean_shard = clean_split.shards.first().expect("the control shards too");
-        // Both key derivations carry the marker outward.
-        let marked_key = compute_shard_key("tc", marked_shard);
         assert!(
             marked_key.starts_with(INVALID_SEARCH_DIRS_PREFIX),
             "the theorem-shard key must re-apply the marker on its hash output: {marked_key}"
         );
-        let clean_key = compute_shard_key("tc", clean_shard);
         assert!(!clean_key.contains(INVALID_SEARCH_DIRS_PREFIX));
-        let marked_fission = crate::check::compute_fission_store_key(
-            "tc",
-            &marked_shard.prefix_env_hash,
-            &clean_key,
-        );
+        let marked_fission =
+            crate::check::compute_fission_store_key("tc", &fx.marked_prefix, clean_key);
         assert!(
             marked_fission.contains(INVALID_SEARCH_DIRS_PREFIX),
             "the fission key must carry the marked hash verbatim: {marked_fission}"
@@ -3095,14 +3129,22 @@ mod check_ownership {
         // The client-attested derivation too: the remote offload's local publish builds
         // `client-attested-v1:<shard_key>` and rides the gated batch entrance, so a marked
         // shard key keeps its marker through the concatenation and is refused there.
-        let marked_attested = crate::pack::client_attested_receipt_key(&marked_key);
+        let marked_attested = crate::pack::client_attested_receipt_key(marked_key);
         assert!(
             marked_attested.contains(INVALID_SEARCH_DIRS_PREFIX),
             "the client-attested key must carry the marked shard key verbatim: {marked_attested}"
         );
-        // The one entrance refuses every marked key on every route; the clean control
-        // proves each route is live rather than dead.
-        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        Ok(())
+    }
+
+    /// A direct put of a marked key leaves no row, the remote offload's local publish of a
+    /// marked client-attested key included; the clean control proves the route live.
+    #[test]
+    fn a_direct_put_of_a_degraded_key_leaves_no_row() -> Result<()> {
+        let mut fx = DegradedKeys::new("put")?;
+        let (marked_key, clean_key) = (fx.marked_key.clone(), fx.clean_key.clone());
+        let marked_attested = crate::pack::client_attested_receipt_key(&marked_key);
+        let store = &mut fx.store;
         store.put_theorem_shard("tc", &marked_key, "same", b"receipt", 1)?;
         assert!(
             !store.has_theorem_shard(&marked_key),
@@ -3119,6 +3161,17 @@ mod check_ownership {
             store.has_theorem_shard(&clean_attested),
             "control: a clean client-attested key must store"
         );
+        Ok(())
+    }
+
+    /// A fission batch put of a marked key leaves no row; the clean control stores.
+    #[test]
+    fn a_fission_batch_put_of_a_degraded_key_leaves_no_row() -> Result<()> {
+        let mut fx = DegradedKeys::new("fission")?;
+        let marked_fission =
+            crate::check::compute_fission_store_key("tc", &fx.marked_prefix, &fx.clean_key);
+        let (clean_key, clean_prefix) = (fx.clean_key.clone(), fx.clean_prefix.clone());
+        let store = &mut fx.store;
         store.batch_put_theorem_shards(
             "tc",
             &[(
@@ -3132,7 +3185,29 @@ mod check_ownership {
             !store.has_theorem_shard(&marked_fission),
             "a fission batch put of a marked key must leave no row"
         );
-        // A mixed batch is FILTERED, never aborted: its clean member still lands.
+        let clean_fission = crate::check::compute_fission_store_key(
+            "tc",
+            &clean_prefix,
+            &clean_key,
+        );
+        store.batch_put_theorem_shards(
+            "tc",
+            &[(clean_fission.clone(), "same".to_string(), b"receipt".to_vec(), 1)],
+        )?;
+        assert!(
+            store.has_theorem_shard(&clean_fission),
+            "control: a fission batch put of a clean key must store"
+        );
+        Ok(())
+    }
+
+    /// A mixed batch publish is FILTERED, never aborted: its marked member leaves no row and
+    /// its clean member still lands.
+    #[test]
+    fn a_mixed_batch_publish_drops_only_its_degraded_member() -> Result<()> {
+        let mut fx = DegradedKeys::new("mixed")?;
+        let (marked_key, clean_key) = (fx.marked_key.clone(), fx.clean_key.clone());
+        let store = &mut fx.store;
         store.batch_publish_theorem_shards(
             "tc",
             "trusted",
@@ -3154,10 +3229,18 @@ mod check_ownership {
             store.has_theorem_shard(&clean_key),
             "control: the mixed batch must keep its clean member"
         );
-        // The explicit begin+commit pair (the zygote callback's shape) funnels through
-        // the same entrance: an all-marked begin stages nothing — and SAYS so through
-        // the `#[must_use]` answer a transaction-tracking caller reads — and the commit
-        // is a clean no-op.
+        Ok(())
+    }
+
+    /// The explicit begin+commit pair (the zygote callback's shape) funnels through the same
+    /// entrance: an all-marked begin stages nothing, and SAYS so through the `#[must_use]`
+    /// answer a transaction-tracking caller reads, and the commit is a clean no-op.
+    #[test]
+    fn an_all_degraded_begin_and_commit_stages_nothing() -> Result<()> {
+        let mut fx = DegradedKeys::new("inflight")?;
+        let marked_key = fx.marked_key.clone();
+        let src = DegradedKeys::SRC;
+        let store = &mut fx.store;
         let begin = store.begin_inflight_publish_theorem_shards(
             "tc",
             "trusted",
@@ -3178,13 +3261,48 @@ mod check_ownership {
             !store.has_theorem_shard(&marked_key),
             "an explicit begin+commit of a marked key must leave no row"
         );
-        // The LEASE surface, ahead of every action-blob write: a marked key answers
-        // `VerifyOnly` — no lease, no `locks/<key>.lock` (lock files are never unlinked,
-        // so creating one would be a permanent trace), no row, no `.done` — on every
-        // acquire, while the clean control takes a real lease, really publishes, and hits
-        // its `.done` on the next acquire. A marked LEASE cannot be obtained outside the
-        // store at all, so the publishers' own refusals of one are pinned by the store's
-        // tests instead.
+        // Control through the same pair, on a clean key the store does not hold yet.
+        let inflight_split =
+            crate::splitter::split_lean_source(src, &["inflight-ctl".to_string()]);
+        let inflight_key = compute_shard_key(
+            "tc",
+            inflight_split.shards.first().expect("the inflight control shards too"),
+        );
+        assert!(
+            !inflight_key.contains(INVALID_SEARCH_DIRS_PREFIX)
+                && !store.has_theorem_shard(&inflight_key),
+            "control: a clean key not yet stored: {inflight_key}"
+        );
+        let begin = store.begin_inflight_publish_theorem_shards(
+            "tc",
+            "trusted",
+            &[(inflight_key.clone(), "same".to_string(), b"receipt".to_vec(), 1)],
+        )?;
+        assert_eq!(
+            begin,
+            crate::db::InflightBegin::Staged,
+            "control: a clean begin stages its item"
+        );
+        store.commit_inflight_publish()?;
+        assert!(
+            store.has_theorem_shard(&inflight_key),
+            "control: an explicit begin+commit of a clean key must store"
+        );
+        Ok(())
+    }
+
+    /// The LEASE surface, ahead of every action-blob write: a marked key answers
+    /// `VerifyOnly` (no lease, no `locks/<key>.lock`, since lock files are never unlinked and
+    /// creating one would be a permanent trace, no row, no `.done`) on every acquire, while
+    /// the clean control takes a real lease, really publishes, and hits its `.done` on the
+    /// next acquire. A marked LEASE cannot be obtained outside the store at all, so the
+    /// publishers' own refusals of one are pinned by the store's tests instead.
+    #[test]
+    fn a_degraded_key_takes_no_lease_and_leaves_no_action_row() -> Result<()> {
+        let mut fx = DegradedKeys::new("lease")?;
+        let (marked_key, clean_key, dir) =
+            (fx.marked_key.clone(), fx.clean_key.clone(), fx.dir.clone());
+        let store = &mut fx.store;
         let locks_dir = dir.join("store").join("locks");
         // The one path every `.done` assert below reads; the clean control proves it is
         // where a publish writes one.
@@ -3209,6 +3327,13 @@ mod check_ownership {
             !done_path(&marked_key).exists(),
             "no `.done` may exist for a marked key"
         );
+        // The actions table read directly: the acquire answers before it reads a row, so a
+        // marked row with no `.done` would pass every acquire above. The clean control below
+        // proves this read finds a published row.
+        assert!(
+            !store.has_cached_action_readonly(&marked_key, "trusted")?,
+            "no action row may exist for a marked key"
+        );
         // The clean control's Some carries the OUTPUT-MANIFEST hash
         // (`rel_path:blob_hash\n` digested), recomputed here so the formula is pinned
         // independently of the implementation's helper.
@@ -3220,8 +3345,7 @@ mod check_ownership {
             h.update(b"\n");
             h.finalize().to_hex().to_string()
         };
-        // The marked run's bytes were never handed to the store; the worktree segment
-        // below relies on this blob being PROVEN absent.
+        // The marked run's bytes were never handed to the store.
         let marked_bytes_hash = blake3::hash(b"degraded-bytes").to_hex().to_string();
         assert!(
             store.read_verified_blob(&marked_bytes_hash).is_none(),
@@ -3261,6 +3385,10 @@ mod check_ownership {
             done_path(&clean_action_key).exists(),
             "control: the clean publish writes its `.done` at the path the absence asserts read"
         );
+        assert!(
+            store.has_cached_action_readonly(&clean_action_key, "trusted")?,
+            "control: the action-row read finds the clean publish's row"
+        );
         drop(clean_lease);
         assert!(
             matches!(
@@ -3269,15 +3397,32 @@ mod check_ownership {
             ),
             "control: the clean key's `.done` must serve the next acquire as a hit"
         );
-        // The WORKTREE-ACTION publisher (`publish_ingested_worktree_action`) is its own
-        // route into the store, so its gate must return BEFORE the publication guard,
-        // any blob probe and any row write (only the input validation, the
-        // trace-companion check, runs ahead of it, so malformed outputs fail alike on
-        // both runs). Handing the marked call a
-        // blob that is PROVEN absent (the marked bytes above never stored) pins the
-        // ordering: past the gate, that very blob makes the publisher bail "missing or
-        // torn", which is exactly what the clean control shows. `Degraded` is the
-        // publisher's "nothing persisted" answer.
+        Ok(())
+    }
+
+    /// The WORKTREE-ACTION publisher (`publish_ingested_worktree_action`) is its own route
+    /// into the store, so its gate must return BEFORE the publication guard, any blob probe
+    /// and any row write (only the input validation, the trace-companion check, runs ahead of
+    /// it, so malformed outputs fail alike on both runs). Handing the marked call a blob that
+    /// is PROVEN absent pins the ordering: past the gate, that very blob makes the publisher
+    /// bail "missing or torn", which is exactly what the clean control shows. `Degraded` is
+    /// the publisher's "nothing persisted" answer.
+    #[test]
+    fn a_degraded_worktree_publish_persists_nothing() -> Result<()> {
+        let mut fx = DegradedKeys::new("worktree")?;
+        let (marked_key, clean_key, dir) =
+            (fx.marked_key.clone(), fx.clean_key.clone(), fx.dir.clone());
+        let store = &mut fx.store;
+        let locks_dir = dir.join("store").join("locks");
+        let done_path = |key: &str| locks_dir.join(format!("{key}.done"));
+        let lock_count =
+            |d: &std::path::Path| fs::read_dir(d).map(|it| it.count()).unwrap_or(0);
+        // The marked run's bytes are never handed to the store.
+        let marked_bytes_hash = blake3::hash(b"degraded-bytes").to_hex().to_string();
+        assert!(
+            store.read_verified_blob(&marked_bytes_hash).is_none(),
+            "no blob may exist for the marked run's bytes"
+        );
         let unstaged = crate::db::BlobEntry {
             blob_hash: marked_bytes_hash.clone(),
             kind: "file".to_string(),
@@ -3312,15 +3457,20 @@ mod check_ownership {
             "a marked worktree publish must write no `.done`"
         );
         assert!(
+            !store.has_cached_action_readonly(&wt_marked_key, "trusted")?,
+            "a marked worktree publish must write no action row"
+        );
+        assert!(
             matches!(
                 store.acquire_singleflight(&wt_marked_key, "tc", "zygote", "trusted")?,
                 crate::db::SingleflightOutcome::VerifyOnly
             ),
             "a marked worktree key answers VerifyOnly"
         );
-        // No `<key>.lock` either. The publication-guard file already exists here (the
-        // clean control above took the guard), so this count cannot see the guard; the
-        // store's fresh-store test pins that a marked worktree publish takes none.
+        // No `<key>.lock` either. The publication-guard file already exists here (a store's
+        // open takes the guard once), so this count cannot see the guard;
+        // `marked_worktree_publish_takes_no_publication_guard` clears that file to pin that a
+        // marked worktree publish takes none.
         assert_eq!(
             lock_count(&locks_dir),
             locks_before_wt,
@@ -3427,14 +3577,6 @@ mod check_ownership {
             return Ok(());
         };
         let dir = fx.dir.clone();
-        // Control: no package dir, no inherited value, no lossy entry; the fixture's own
-        // seeding spawn is this control.
-        let control = &fx.seeded;
-        assert!(
-            !control["LD_LIBRARY_PATH"].contains(char::REPLACEMENT_CHARACTER),
-            "control: {}",
-            control["LD_LIBRARY_PATH"]
-        );
         // The inherited value is per process and never cached: the spawn's map does not
         // carry it, and serving appends the current process's filtered value (the valid
         // entry kept, the non-UTF-8 and empty entries dropped).
@@ -3462,6 +3604,8 @@ mod check_ownership {
             "serving must append the valid inherited entry: {}",
             mixed["LD_LIBRARY_PATH"]
         );
+        // The serve's lossy check can fail: the inherited value carries a non-UTF-8 entry,
+        // which a lossy conversion would serve as U+FFFD.
         assert!(
             !mixed["LD_LIBRARY_PATH"].contains(char::REPLACEMENT_CHARACTER),
             "the non-UTF-8 inherited entry must be dropped, not converted: {}",
@@ -3757,16 +3901,21 @@ mod check_ownership {
             );
             let mut expected_ld: Vec<PathBuf> =
                 std::env::split_paths(&control["LD_LIBRARY_PATH"]).collect();
-            expected_ld.insert(1, dir.join(".lake/packages/manidep/.lake/build/lib"));
+            let project_lib = dir.join(".lake/build/lib");
+            let slot = expected_ld
+                .iter()
+                .position(|p| *p == project_lib)
+                .with_context(|| {
+                    format!(
+                        "control: the project's own lib must be on LD_LIBRARY_PATH: {}",
+                        control["LD_LIBRARY_PATH"]
+                    )
+                })?;
+            expected_ld.insert(slot + 1, dir.join(".lake/packages/manidep/.lake/build/lib"));
             assert_eq!(
                 std::env::split_paths(&env["LD_LIBRARY_PATH"]).collect::<Vec<_>>(),
                 expected_ld,
                 "the dangling declared dir rides LD_LIBRARY_PATH at its manifest spelling, right after the project's own lib: {}",
-                env["LD_LIBRARY_PATH"]
-            );
-            assert!(
-                !env["LD_LIBRARY_PATH"].contains('\u{FFFD}'),
-                "nothing lossy may be minted onto LD_LIBRARY_PATH: {}",
                 env["LD_LIBRARY_PATH"]
             );
             assert!(
@@ -3830,11 +3979,6 @@ mod check_ownership {
         assert_eq!(
             env["LD_LIBRARY_PATH"], control["LD_LIBRARY_PATH"],
             "an existing non-UTF-8 manifest package is DROPPED from LD_LIBRARY_PATH — neither carried at some spelling nor lossy-converted"
-        );
-        assert!(
-            !env["LD_LIBRARY_PATH"].contains('\u{FFFD}'),
-            "nothing lossy may be minted onto LD_LIBRARY_PATH: {}",
-            env["LD_LIBRARY_PATH"]
         );
         assert!(
             fx.store.get_lake_env(&key)?.is_miss(),
@@ -4695,18 +4839,21 @@ mod check_ownership {
     }
 
     /// The lake-entry rule's named error survives the main build path
-    /// (`build_project_modules_native`, through the scheduler's fallible search-path read):
-    /// a project whose own path carries `:` makes every tool-derived entry a separator
-    /// carrier, so the build refuses up front, naming the dir, even when every module is a
-    /// CAS hit.
+    /// (`build_project_modules_native`): an existing declared dependency whose lib dir
+    /// carries `:` cannot become a LEAN_PATH entry, so the build refuses up front by the
+    /// per-entry rule, naming the dependency's dir, even when every module is a CAS hit. The
+    /// project dir itself carries no separator, so the project-dir check cannot answer first.
     #[test]
     fn native_build_names_the_separator_dir_in_its_error() -> Result<()> {
         // The session root (bound before the env lock, which its first use takes), a
         // drop-owned tree, and the toolchain skip guard.
         let fixture_root = crate::pack::tests::session_fixture_root();
         let base = fixture_root.join(format!("sep-native-{}", pack::next_tmp_id()));
-        let proj = base.join("sep:proj");
+        let proj = base.join("proj");
+        let dep = proj.join("vendor/de:p");
         fs::create_dir_all(proj.join("Smoke"))?;
+        // Built, so the dependency's entry takes the hard arm rather than the absent skip.
+        fs::create_dir_all(dep.join(".lake/build/lib/lean"))?;
         let _cleanup = crate::pack::tests::RemoveOnDrop(base.clone());
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
@@ -4719,11 +4866,14 @@ mod check_ownership {
         )?;
         fs::write(
             proj.join("lakefile.lean"),
-            "import Lake\nopen Lake DSL\npackage demo\n@[default_target]\nlean_lib «Smoke» where\n  globs := #[.one `Smoke.A]\n",
+            "import Lake\nopen Lake DSL\npackage demo\nrequire dep from \"vendor/de:p\"\n@[default_target]\nlean_lib «Smoke» where\n  globs := #[.one `Smoke.A]\n",
         )?;
+        fs::write(
+            proj.join("lake-manifest.json"),
+            r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":"vendor/de:p","inherited":false,"scope":""}]}"#,
+        )?;
+        fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n")?;
         fs::write(proj.join("Smoke/A.lean"), "def a : Nat := 1\n")?;
-        // The probe reads the dir's `lean-toolchain` and resolves executables by toolchain
-        // NAME, so the `:` in the project path cannot trip it into a false skip.
         if !crate::pack::tests::skip_unless_toolchain(&proj) {
             return Ok(());
         }
@@ -4738,18 +4888,40 @@ mod check_ownership {
             true,
             None,
         )
-        .expect_err("a `:`-carrying project dir must fail the native build up front");
+        .expect_err("a `:`-carrying dependency lib dir must fail the native build up front");
         let msg = format!("{err:#}");
-        // Either layer's refusal satisfies the pin, so long as the dir is named: the
-        // per-entry rule ("cannot be a LEAN_PATH entry") and the project-dir check
-        // ("path-list separator") state the same fail-closed property.
+        // The separator rule's own wording, from the rule: `describe` ends with the entry.
+        let probe = crate::module_builder::LakeEnvEntryError::Separator(':')
+            .describe("X", crate::module_builder::SearchPathVar::LeanPath);
+        let rule = probe
+            .strip_suffix("`X`")
+            .context("the separator rule's message ends with the quoted entry")?;
         assert!(
-            msg.contains("sep:proj")
-                && (msg.contains("cannot be a LEAN_PATH entry")
-                    || msg.contains("path-list separator")),
-            "the through-path error must name the dir through either layer's rule: {msg}"
+            msg.contains("cannot be a LEAN_PATH entry") && msg.contains(rule) && msg.contains("de:p"),
+            "the build must refuse by the per-entry separator rule, naming the dependency's dir: {msg}"
         );
         Ok(())
+    }
+
+    /// `tests/daemon_lifecycle.rs` builds against the binary alone, so it matches the two
+    /// separator rules' wordings as literals; this pins those literals to what the rules
+    /// emit, so a reworded rule fails here, by name, before a CLI needle goes stale.
+    #[test]
+    fn separator_rules_emit_the_cli_test_needles() {
+        let entry_err = crate::module_builder::checked_lean_path_entry(Path::new("/a:b"))
+            .expect_err("a `:`-carrying dir cannot be a LEAN_PATH entry");
+        let entry = format!("{entry_err:#}");
+        assert!(
+            entry.contains("cannot be a LEAN_PATH entry")
+                && entry.contains("one of its list separators"),
+            "the entry rule's wording moved; move the needles in tests/daemon_lifecycle.rs with it: {entry}"
+        );
+        let dir_err = absolute_project_dir(Path::new("/a:b"))
+            .expect_err("a `:`-carrying project dir cannot be minted");
+        assert!(
+            dir_err.to_string().contains("a path-list separator"),
+            "the project-dir rule's wording moved; move the needle in tests/daemon_lifecycle.rs with it: {dir_err}"
+        );
     }
 
     /// A project with Lake file inputs, laid out by hand because `LakeTree` uses a `lakefile.toml`
