@@ -9460,17 +9460,18 @@ fn lake_materialization_fetch_hint(output: &str) -> Option<String> {
 /// (before any ceiling the process already sets), so Git started in a package directory with no
 /// repository of its own finds none, instead of reaching a repository above it: the workspace's
 /// own, whose objects a change to the workspace can supply. A package's own repository, and the
-/// workspace's at its root, are found as before. Each directory is named by its absolute path,
-/// resolved against this process's working directory, since Git ignores a relative entry. A
-/// directory whose path holds `:`, the list's separator, cannot be named in it and is left out,
-/// and so is one with no absolute form; the guard's checks still cover packages there. The Lake
-/// materialization query and the trusted stock-lake build both run under it.
+/// workspace's at its root, are found as before. Each directory is named as
+/// [`git_ceiling_entry`] spells it: by its absolute path, since Git ignores a relative entry, or
+/// by its canonical path when the absolute one holds `:`, the list's separator. A directory with
+/// no such spelling is left out, and the trusted stock-lake guard refuses a workspace with a
+/// package directory under it that has no repository of its own
+/// ([`ensure_unnamed_ceilings_bound_no_package`]), the one place Git would search above it. The
+/// Lake materialization query and the trusted stock-lake build both run under it.
 pub(crate) fn apply_offline_lake_git_env<'a>(cmd: &'a mut Command, packages_dirs: &[PathBuf]) -> &'a mut Command {
     let inherited = std::env::var_os("GIT_CEILING_DIRECTORIES").filter(|v| !v.is_empty());
     let mut ceiling = std::ffi::OsString::new();
-    let absolute: Vec<PathBuf> = packages_dirs.iter().filter_map(|d| std::path::absolute(d).ok()).collect();
-    let nameable = absolute.iter().map(|d| d.as_os_str()).filter(|d| !d.as_encoded_bytes().contains(&b':'));
-    for entry in nameable.chain(inherited.as_deref()) {
+    let named: Vec<PathBuf> = packages_dirs.iter().filter_map(|d| git_ceiling_entry(d)).collect();
+    for entry in named.iter().map(|d| d.as_os_str()).chain(inherited.as_deref()) {
         if !ceiling.is_empty() {
             ceiling.push(":");
         }
@@ -9493,6 +9494,64 @@ pub(crate) fn apply_offline_lake_git_env<'a>(cmd: &'a mut Command, packages_dirs
             "GIT_CONFIG_PARAMETERS",
             "'core.fsmonitor=' 'core.hooksPath=/dev/null' 'core.sshCommand=false' 'core.askPass=' 'credential.helper=' 'protocol.allow=never' 'diff.external=' 'core.attributesFile=/dev/null' 'submodule.recurse=false'",
         )
+}
+
+/// How `GIT_CEILING_DIRECTORIES` can name the directory `dir`: its absolute path, resolved
+/// against this process's working directory, when that holds no `:`; otherwise its canonical
+/// path when that one holds none (Git resolves each ceiling entry to its canonical path before
+/// comparing, so the two name the same ceiling). `None` when neither spelling can be listed.
+fn git_ceiling_entry(dir: &Path) -> Option<PathBuf> {
+    let nameable = |p: &Path| !p.as_os_str().as_encoded_bytes().contains(&b':');
+    let absolute = std::path::absolute(dir).ok()?;
+    if nameable(&absolute) {
+        return Some(absolute);
+    }
+    fs::canonicalize(dir).ok().filter(|c| nameable(c))
+}
+
+/// No package directory Lake would run Git in sits, with no repository of its own, under a
+/// packages directory that [`git_ceiling_entry`] cannot name: Git started there would search
+/// above the packages directory, where no ceiling stops it, and reach the repository the
+/// workspace sits in. A package directory with its own `.git`, or one below a `.git` that is
+/// still under the packages directory (a `subDir` package in its repository), stops Git's search
+/// before that; so does any packages directory the ceiling list names. Such a directory is a
+/// path holding `:` both as given and resolved, or one with no absolute form.
+fn ensure_unnamed_ceilings_bound_no_package(cfg: &ProjectConfig) -> Result<()> {
+    let root = cfg.root_pkg.pkg_root.as_path();
+    for dir in offline_lake_packages_dirs(root, &cfg.root_pkg.packages_dir) {
+        if git_ceiling_entry(&dir).is_some() {
+            continue;
+        }
+        let Ok(unbounded) = fs::canonicalize(&dir) else {
+            continue; // No packages directory, so no package directory under it.
+        };
+        let packages = cfg
+            .manifest_packages
+            .iter()
+            .map(|mp| (mp.name.as_str(), mp.dir.as_path()))
+            .chain(cfg.dep_pkgs.iter().map(|p| (p.name.as_str(), p.pkg_root.as_path())));
+        for (name, pkg_dir) in packages {
+            let Ok(physical) = fs::canonicalize(pkg_dir) else {
+                continue;
+            };
+            if !physical.starts_with(&unbounded) || physical == unbounded {
+                continue;
+            }
+            let has_repository = physical
+                .ancestors()
+                .take_while(|d| *d != unbounded.as_path())
+                .any(|d| fs::symlink_metadata(d.join(".git")).is_ok());
+            if !has_repository {
+                let _ = c_abi::verify_static_lake_config(true, true, false, false);
+                anyhow::bail!(
+                    "Lake's Git would run for dependency `{name}` in {}, which has no repository of its own, under the packages directory {}, whose path Git's ceiling list cannot name (it holds `:`), so Git would search above the packages directory; move the workspace to a path without `:`: fail-closed static Lake config gate",
+                    physical.display(),
+                    dir.display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The packages directories of the workspace at `root`, for [`apply_offline_lake_git_env`]: the
@@ -9543,7 +9602,10 @@ pub(crate) fn offline_lake_packages_dirs(root: &Path, config_packages_dir: &Path
 /// These checks read lake-manifest.json as Lake will ([`OfflineLakeManifest`]), so a manifest
 /// the gate cannot read is refused, and so is one with an entry under a name the gate cannot
 /// read (the resolve skips it, so nothing here would check it) or two entries under one name
-/// (Lake keeps the last, the checks would take the first).
+/// (Lake keeps the last, the checks would take the first). And a packages directory Git's
+/// ceiling list cannot name (a path holding `:`) is refused when a package directory under it
+/// has no repository of its own, where Lake's Git would search above it
+/// ([`ensure_unnamed_ceilings_bound_no_package`]).
 ///
 /// Outside this guard: with no `lake-manifest.json`, Lake resolves the root's `require`s itself,
 /// so a `path` require loads a config the resolve never read (a Git or Reservoir `require` fails
@@ -9588,7 +9650,8 @@ fn ensure_offline_lake_may_load_workspace(cfg: &ProjectConfig, remedy: &str) -> 
     manifest.ensure_each_name_is_read_once()?;
     ensure_manifest_checkouts_at_their_revisions(cfg, &manifest.packages_dir)?;
     ensure_copied_path_entries_load_read_trees(cfg, &manifest)?;
-    ensure_package_overrides_name_read_packages(cfg, &roots, &manifest)
+    ensure_package_overrides_name_read_packages(cfg, &roots, &manifest)?;
+    ensure_unnamed_ceilings_bound_no_package(cfg)
 }
 
 /// `lake-manifest.json` read once for the guard's checks that need more than the resolved
@@ -17865,15 +17928,32 @@ mod tests {
 
     /// `apply_offline_lake_git_env` names every packages directory it can in Git's ceiling list,
     /// before any ceiling the process sets, each by its absolute path (Git ignores a relative
-    /// entry, so a relative workspace would otherwise get no ceiling), and leaves out one whose
-    /// path holds `:`, the list's separator, rather than name two wrong directories.
+    /// entry, so a relative workspace would otherwise get no ceiling). A directory whose absolute
+    /// path holds `:`, the list's separator, is named by its canonical path when that one holds
+    /// none, and left out when it holds one too, rather than name two wrong directories. The
+    /// relative leg reads the working directory, so the cell holds the lock that tests changing it
+    /// hold. Naming each directory once is `offline_lake_packages_dirs`'s part: it lists the
+    /// manifest's packages directory only when it is not the config's.
     #[test]
-    fn offline_lake_git_env_names_each_packages_directory_once() {
+    fn offline_lake_git_env_names_each_packages_directory_by_a_path_git_reads() -> Result<()> {
+        let dir = crate::pack::tests::session_fixture_root()
+            .join(format!("ceiling-names-{}", crate::pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let real = dir.join("plain");
+        fs::create_dir_all(real.join(".lake/packages"))?;
+        let linked = dir.join("li:nk");
+        std::os::unix::fs::symlink(&real, &linked)?;
+        let colon = dir.join("co:lon");
+        fs::create_dir_all(colon.join(".lake/packages"))?;
         let dirs = [
             PathBuf::from("/w/a/.lake/packages"),
             PathBuf::from("/w/a/pkgs"),
-            PathBuf::from("/w/b:c/.lake/packages"),
             PathBuf::from("rel/ws/.lake/packages"),
+            linked.join(".lake/packages"),
+            colon.join(".lake/packages"),
         ];
         let mut cmd = Command::new("git");
         apply_offline_lake_git_env(&mut cmd, &dirs);
@@ -17883,11 +17963,73 @@ mod tests {
             .and_then(|(_, v)| v)
             .map(|v| v.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let relative = std::path::absolute("rel/ws/.lake/packages").expect("the test's working directory");
-        let relative = relative.to_string_lossy();
+        let relative = std::path::absolute("rel/ws/.lake/packages")?.display().to_string();
+        let resolved = real.join(".lake/packages").canonicalize()?.display().to_string();
         let entries: Vec<&str> = ceiling.split(':').collect();
-        assert_eq!(&entries[..3], ["/w/a/.lake/packages", "/w/a/pkgs", &*relative], "{ceiling}");
-        assert!(!ceiling.contains("/w/b"), "a directory holding `:` is left out: {ceiling}");
+        assert_eq!(
+            &entries[..4],
+            ["/w/a/.lake/packages", "/w/a/pkgs", relative.as_str(), resolved.as_str()],
+            "{ceiling}"
+        );
+        assert!(!ceiling.contains("co:lon") && !ceiling.contains("li:nk"), "no spelling holding `:` is listed: {ceiling}");
+        assert_eq!(git_ceiling_entry(&colon.join(".lake/packages")), None, "a directory `:` holds however it is spelled has no entry");
+        // Each directory once: the manifest naming the config's packages directory adds none.
+        fs::write(real.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": []}"#)?;
+        assert_eq!(
+            offline_lake_packages_dirs(&real, Path::new(".lake/packages")),
+            vec![real.join(".lake/packages")],
+            "the packages directory both name is listed once"
+        );
+        Ok(())
+    }
+
+    /// Under a packages directory Git's ceiling list cannot name (its path holds `:` however it
+    /// is spelled), a package directory with no repository of its own would let Lake's Git search
+    /// above the packages directory, into the repository the workspace sits in, so the trusted
+    /// stock-lake guard refuses the workspace. Controls: the package with a `.git` of its own
+    /// passes there, and the same workspace at a path without `:` passes without one.
+    #[test]
+    fn trusted_stock_lake_refuses_a_package_git_cannot_bound_under_a_colon_path() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("colon-ceiling")?;
+        fx.apply_env(&env_guard);
+        let workspace = |name: &str| -> Result<PathBuf> {
+            let ws = fx.root.join(name);
+            let loose = ws.join(".lake/packages/loose");
+            fs::create_dir_all(&loose)?;
+            fs::write(ws.join("lean-toolchain"), "leanprover/lean4:v4.35.0-p4test\n")?;
+            fs::write(ws.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage «ws»\nlean_lib «Ws»\n")?;
+            fs::write(
+                ws.join("lake-manifest.json"),
+                serde_json::json!({
+                    "version": "1.1.0", "packagesDir": ".lake/packages",
+                    "packages": [{"type": "path", "name": "loose", "dir": ".lake/packages/loose", "inherited": false}]
+                })
+                .to_string(),
+            )?;
+            fs::write(loose.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage «loose»\nlean_lib «Loose»\n")?;
+            Ok(ws)
+        };
+        let colon = workspace("w:s")?;
+        clear_p4_h1_in_process_memos_for_test();
+        clear_search_dir_canonical_memo();
+        let cfg = resolve_project_config_impl(&colon, false, true)?;
+        assert!(cfg.dep_pkgs.iter().any(|p| p.name.contains("loose")), "premise: the package resolves");
+        let err = match ensure_trusted_stock_lake_may_load_workspace(&cfg) {
+            Ok(()) => panic!("a package with no repository under a packages directory Git cannot bound must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("`loose`") && err.contains("no repository of its own") && err.contains("holds `:`"), "{err}");
+        fs::create_dir_all(colon.join(".lake/packages/loose/.git"))?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        let plain = workspace("ws")?;
+        clear_search_dir_canonical_memo();
+        let cfg = resolve_project_config_impl(&plain, false, true)?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        Ok(())
     }
 
     /// Git started under `apply_offline_lake_git_env` reads no replace refs, as the guard's
