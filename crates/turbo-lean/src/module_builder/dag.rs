@@ -9539,6 +9539,11 @@ pub(crate) fn offline_lake_packages_dirs(root: &Path, config_packages_dir: &Path
 ///   which points a pinned package at its private copy with `copy` off and copies the manifest
 ///   entry's other fields, has exactly that shape.
 ///
+/// These checks read lake-manifest.json as Lake will ([`OfflineLakeManifest`]), so a manifest
+/// the gate cannot read is refused, and so is one with an entry under a name the gate cannot
+/// read (the resolve skips it, so nothing here would check it) or two entries under one name
+/// (Lake keeps the last, the checks would take the first).
+///
 /// Outside this guard: with no `lake-manifest.json`, Lake resolves the root's `require`s itself,
 /// so a `path` require loads a config the resolve never read (a Git or Reservoir `require` fails
 /// at fetch, a Reservoir one after a lookup over HTTP); the resolve keeps no list of `require`s,
@@ -9560,9 +9565,9 @@ pub(crate) fn ensure_trusted_stock_lake_may_load_workspace(cfg: &ProjectConfig) 
 /// Where Lake reads package overrides, relative to the workspace root.
 pub(crate) const LAKE_PACKAGE_OVERRIDES_FILE: &str = ".lake/package-overrides.json";
 
-/// [`ensure_trusted_stock_lake_may_load_workspace`]'s check, naming `remedy` in its refusals of a
-/// package directory with no config and of a manifest it cannot place; a checkout off its
-/// manifest revision names its own remedy ([`off_revision_remedy`]).
+/// [`ensure_trusted_stock_lake_may_load_workspace`]'s check, naming `remedy` (a fetch) in its
+/// refusal of a package directory with no config, the one shape a fetch can cure; every other
+/// refusal names its own remedy.
 fn ensure_offline_lake_may_load_workspace(cfg: &ProjectConfig, remedy: &str) -> Result<()> {
     ensure_lake_may_load_workspace(cfg)?;
     let roots: HashSet<&Path> = cfg.dep_pkgs.iter().map(|p| p.pkg_root.as_path()).collect();
@@ -9578,9 +9583,80 @@ fn ensure_offline_lake_may_load_workspace(cfg: &ProjectConfig, remedy: &str) -> 
             mp.dir.display()
         );
     }
-    ensure_manifest_checkouts_at_their_revisions(cfg, remedy)?;
-    ensure_copied_path_entries_load_read_trees(cfg, remedy)?;
-    ensure_package_overrides_name_read_packages(cfg, &roots)
+    let manifest = OfflineLakeManifest::read(cfg)?;
+    manifest.ensure_each_name_is_read_once()?;
+    ensure_manifest_checkouts_at_their_revisions(cfg, &manifest.packages_dir)?;
+    ensure_copied_path_entries_load_read_trees(cfg, &manifest)?;
+    ensure_package_overrides_name_read_packages(cfg, &roots, &manifest)
+}
+
+/// `lake-manifest.json` read once for the guard's checks that need more than the resolved
+/// entries keep: the manifest's packages directory, made absolute, and its raw entries. Lake
+/// reads the file again when it runs, so a manifest edited after the resolve is read here as
+/// Lake will read it.
+struct OfflineLakeManifest {
+    packages_dir: PathBuf,
+    entries: Vec<serde_json::Value>,
+}
+
+impl OfflineLakeManifest {
+    /// No manifest reads as Lake's default packages directory and no entries, as
+    /// [`parse_lake_manifest`] reads it. A manifest the gate cannot read or parse is refused:
+    /// every check below depends on it.
+    fn read(cfg: &ProjectConfig) -> Result<Self> {
+        let root = cfg.root_pkg.pkg_root.as_path();
+        let path = root.join("lake-manifest.json");
+        if !path.is_file() {
+            return Ok(Self { packages_dir: root.join(".lake/packages"), entries: Vec::new() });
+        }
+        let refuse = |what: String| {
+            let _ = c_abi::verify_static_lake_config(true, true, false, false);
+            anyhow::anyhow!(
+                "Lake would materialize the workspace's dependencies from a manifest the gate cannot read ({what}); repair {} so the gate can read it: fail-closed static Lake config gate",
+                path.display()
+            )
+        };
+        let raw = fs::read_to_string(&path).map_err(|e| refuse(e.to_string()))?;
+        let (packages_dir, _, _) =
+            parse_lake_manifest_str(root, &path, &raw, cfg.is_untrusted).map_err(|e| refuse(format!("{e:#}")))?;
+        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| refuse(e.to_string()))?;
+        let entries = val.get("packages").and_then(|p| p.as_array()).cloned().unwrap_or_default();
+        Ok(Self { packages_dir: root.join(packages_dir), entries })
+    }
+
+    /// The raw entry Lake keys by the package name `name` (unique once
+    /// [`Self::ensure_each_name_is_read_once`] passes).
+    fn entry_named(&self, name: &str) -> Option<&serde_json::Value> {
+        self.entries.iter().find(|e| {
+            e.get("name").and_then(|n| n.as_str()).and_then(manifest_entry_names).is_some_and(|(_, n)| n == name)
+        })
+    }
+
+    /// Every entry has a name the gate reads, and no two give the same package name. The
+    /// resolve skips an entry whose name it cannot read, so every check here would pass it while
+    /// Lake loads it by the name it does read; and Lake keys the manifest's entries by name,
+    /// keeping the last of two, while each check here takes the first.
+    fn ensure_each_name_is_read_once(&self) -> Result<()> {
+        let refuse = |what: String| {
+            let _ = c_abi::verify_static_lake_config(true, true, false, false);
+            anyhow::anyhow!("Lake would load {what}: fail-closed static Lake config gate")
+        };
+        let mut seen = HashSet::new();
+        for entry in &self.entries {
+            let raw_name = entry.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let Some((_, name)) = manifest_entry_names(raw_name) else {
+                return Err(refuse(format!(
+                    "the manifest entry named `{raw_name}` by a name the gate cannot read, so the resolve never read it; give the entry its package's name in lake-manifest.json"
+                )));
+            };
+            if !seen.insert(name.clone()) {
+                return Err(refuse(format!(
+                    "dependency `{name}` from the last of two manifest entries that give that name, and the gate cannot tell which of them it read; remove one of them from lake-manifest.json"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The directory Lake keeps a manifest `git` entry's repository in: the entry's own directory
@@ -9622,27 +9698,16 @@ fn manifest_entry_checkout(packages_dir: &Path, dir: &Path) -> Option<PathBuf> {
 /// and the Lake materialization query of an ordinary trusted resolve. So a checkout that holds a
 /// new pin but sits at an old one (two branches, both fetched) is refused on both, where Lake
 /// would move it; the refusal names checking the commit out ([`off_revision_remedy`]), not the
-/// arm's `remedy`, which names a fetch.
-fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, remedy: &str) -> Result<()> {
-    let root = cfg.root_pkg.pkg_root.as_path();
-    let mut git_entries = cfg.manifest_packages.iter().filter(|mp| mp.pkg_type == "git").peekable();
-    if git_entries.peek().is_none() {
-        return Ok(());
-    }
-    let packages_dir = match parse_lake_manifest(root, cfg.is_untrusted) {
-        Ok((packages_dir, _, _)) => root.join(packages_dir),
-        Err(e) => {
+/// arm's remedy, which names a fetch. `packages_dir` is the manifest's packages directory
+/// ([`OfflineLakeManifest`]).
+fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, packages_dir: &Path) -> Result<()> {
+    for mp in cfg.manifest_packages.iter().filter(|mp| mp.pkg_type == "git") {
+        // The resolve placed every Git entry under the manifest's packages directory, so an
+        // entry outside it means the manifest changed after the resolve read it.
+        let Some(checkout) = manifest_entry_checkout(packages_dir, &mp.dir) else {
             let _ = c_abi::verify_static_lake_config(true, true, false, false);
             anyhow::bail!(
-                "Lake would materialize the workspace's Git dependencies from a manifest the gate cannot read ({e:#}); {remedy}: fail-closed static Lake config gate"
-            );
-        }
-    };
-    for mp in git_entries {
-        let Some(checkout) = manifest_entry_checkout(&packages_dir, &mp.dir) else {
-            let _ = c_abi::verify_static_lake_config(true, true, false, false);
-            anyhow::bail!(
-                "Lake would materialize dependency `{}` ({}) somewhere the gate cannot place under the manifest's packages directory {}; {remedy}: fail-closed static Lake config gate",
+                "Lake would materialize dependency `{}` ({}) somewhere the gate cannot place under the manifest's packages directory {}, a manifest changed since the gate read the workspace; run again, so the gate reads it as it is now: fail-closed static Lake config gate",
                 mp.name,
                 mp.dir.display(),
                 packages_dir.display()
@@ -9812,38 +9877,34 @@ fn copied_path_entry_loads_elsewhere(packages_dir: &Path, dir_name: &str, dir: &
 /// takes such an entry from its copy under the manifest's packages directory when one is there
 /// ([`copied_path_entry_loads_elsewhere`]), and the resolve reads the entry's `dir`, so a copy
 /// that is not that directory is a tree the gate never read. The resolved entries keep no `copy`
-/// flag, so it is read from lake-manifest.json; a flag that is not a boolean is refused.
-fn ensure_copied_path_entries_load_read_trees(cfg: &ProjectConfig, remedy: &str) -> Result<()> {
-    if !cfg.manifest_packages.iter().any(|mp| mp.pkg_type == "path") {
-        return Ok(());
-    }
-    let root = cfg.root_pkg.pkg_root.as_path();
+/// flag, so it is read from lake-manifest.json ([`OfflineLakeManifest`]); a flag that is not a
+/// boolean is refused, and so is a `path` entry the resolved entries do not hold, which means
+/// the manifest changed after the resolve read it. Each refusal names its own remedy: a fetch
+/// cures none of them.
+fn ensure_copied_path_entries_load_read_trees(cfg: &ProjectConfig, manifest: &OfflineLakeManifest) -> Result<()> {
     let refuse = |what: String| {
         let _ = c_abi::verify_static_lake_config(true, true, false, false);
-        anyhow::anyhow!("Lake would load {what}; {remedy}: fail-closed static Lake config gate")
+        anyhow::anyhow!("Lake would load {what}: fail-closed static Lake config gate")
     };
-    let (packages_dir, raw) = match (
-        parse_lake_manifest(root, cfg.is_untrusted),
-        fs::read_to_string(root.join("lake-manifest.json")).ok().and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()),
-    ) {
-        (Ok((packages_dir, _, _)), Some(raw)) => (root.join(packages_dir), raw),
-        _ => return Err(refuse("the workspace's path dependencies from a manifest the gate cannot read".to_string())),
-    };
-    let entries = raw.get("packages").and_then(|p| p.as_array()).map(Vec::as_slice).unwrap_or_default();
-    for entry in entries.iter().filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("path")) {
+    let path_entries = manifest.entries.iter().filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("path"));
+    for entry in path_entries {
+        // Every name reads ([`OfflineLakeManifest::ensure_each_name_is_read_once`]).
         let raw_name = entry.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let Some((dir_name, name)) = manifest_entry_names(raw_name) else {
-            continue;
+            return Err(refuse(format!("the manifest entry named `{raw_name}`, whose name the gate cannot read; give the entry its package's name in lake-manifest.json")));
         };
         let Some(mp) = cfg.manifest_packages.iter().find(|mp| mp.name == name) else {
-            continue;
-        };
-        let copies = path_entry_copies(entry)
-            .map_err(|()| refuse(format!("dependency `{name}` by a `copy` flag the gate cannot read")))?;
-        if copies && copied_path_entry_loads_elsewhere(&packages_dir, &dir_name, &mp.dir) {
             return Err(refuse(format!(
-                "dependency `{name}` from its copy {}, not from {}, which the resolve read; remove the copy or the entry's `copy` flag",
-                packages_dir.join(&dir_name).display(),
+                "dependency `{name}` from a `path` entry the resolve did not read, in a manifest changed since the gate read the workspace; run again, so the gate reads it as it is now"
+            )));
+        };
+        let copies = path_entry_copies(entry).map_err(|()| {
+            refuse(format!("dependency `{name}` by a `copy` flag the gate cannot read; set the entry's `copy` to true or false in lake-manifest.json"))
+        })?;
+        if copies && copied_path_entry_loads_elsewhere(&manifest.packages_dir, &dir_name, &mp.dir) {
+            return Err(refuse(format!(
+                "dependency `{name}` from its copy {}, not from {}, which the resolve read; remove the copy, or set the entry's `copy` to false",
+                manifest.packages_dir.join(&dir_name).display(),
                 mp.dir.display()
             )));
         }
@@ -9859,7 +9920,11 @@ fn ensure_copied_path_entries_load_read_trees(cfg: &ProjectConfig, remedy: &str)
 /// `MaterializedDep.configFile`), so any other entry would make Lake load a package, a revision
 /// of one, another package's tree under its name, or another config file in the read
 /// directory, none of which the resolve read as that package.
-fn ensure_package_overrides_name_read_packages(cfg: &ProjectConfig, roots: &HashSet<&Path>) -> Result<()> {
+fn ensure_package_overrides_name_read_packages(
+    cfg: &ProjectConfig,
+    roots: &HashSet<&Path>,
+    manifest: &OfflineLakeManifest,
+) -> Result<()> {
     let file = cfg.root_pkg.pkg_root.join(LAKE_PACKAGE_OVERRIDES_FILE);
     let refuse = |what: String| {
         let _ = c_abi::verify_static_lake_config(true, true, false, false);
@@ -9878,13 +9943,8 @@ fn ensure_package_overrides_name_read_packages(cfg: &ProjectConfig, roots: &Hash
     let Some(entries) = val.get("packages").and_then(|v| v.as_array()) else {
         return Err(refuse("which hold no `packages` list the gate can read; remove the file".to_string()));
     };
-    // The manifest's own entries, read as Lake reads them, for the `manifestFile` an override
-    // may repeat; the resolved entries keep no such field.
-    let manifest_entries: Vec<serde_json::Value> = fs::read_to_string(cfg.root_pkg.pkg_root.join("lake-manifest.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("packages").and_then(|p| p.as_array()).cloned())
-        .unwrap_or_default();
+    // The manifest's own entries ([`OfflineLakeManifest`], read as Lake reads them) give the
+    // `manifestFile` an override may repeat; the resolved entries keep no such field.
     for entry in entries {
         let raw_name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let override_dir = (entry.get("type").and_then(|v| v.as_str()) == Some("path"))
@@ -9906,13 +9966,9 @@ fn ensure_package_overrides_name_read_packages(cfg: &ProjectConfig, roots: &Hash
         let same_config = optional_str_field(entry, "configFile").is_ok_and(|c| c == mp.config_file);
         let same_manifest_file = match optional_str_field(entry, "manifestFile") {
             Ok(None) => true,
-            Ok(Some(file)) => manifest_entries
-                .iter()
-                .filter(|m| {
-                    m.get("name").and_then(|n| n.as_str()).and_then(manifest_entry_names).map(|(_, n)| n).as_ref()
-                        == Some(&mp.name)
-                })
-                .any(|m| optional_str_field(m, "manifestFile") == Ok(Some(file.clone()))),
+            Ok(Some(file)) => manifest
+                .entry_named(&mp.name)
+                .is_some_and(|m| optional_str_field(m, "manifestFile") == Ok(Some(file))),
             Err(()) => false,
         };
         if !(same_config && same_manifest_file) {
@@ -9926,9 +9982,7 @@ fn ensure_package_overrides_name_read_packages(cfg: &ProjectConfig, roots: &Hash
             Ok(false) => false,
             Ok(true) => {
                 let dir_name = manifest_entry_names(raw_name).map(|(dir_name, _)| dir_name).unwrap_or_default();
-                parse_lake_manifest(&cfg.root_pkg.pkg_root, cfg.is_untrusted).map_or(true, |(packages_dir, _, _)| {
-                    copied_path_entry_loads_elsewhere(&cfg.root_pkg.pkg_root.join(packages_dir), &dir_name, &mp.dir)
-                })
+                copied_path_entry_loads_elsewhere(&manifest.packages_dir, &dir_name, &mp.dir)
             }
             Err(()) => true,
         };
@@ -16974,6 +17028,64 @@ mod tests {
         fs::write(&head, format!("{pinned}\n"))?;
         ensure_trusted_stock_lake_may_load_workspace(&nested)?;
         fs::remove_dir_all(fx.otherdep_dir.join(".git"))?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        Ok(())
+    }
+
+    /// The trusted stock-lake guard reads lake-manifest.json once, as Lake will, and refuses what
+    /// it cannot check, each refusal with its own remedy rather than the arm's fetch, which cures
+    /// none of them: a manifest it cannot parse, one whose packages directory moved after the
+    /// resolve placed the Git entries, an entry whose name it cannot read (the resolve skips such
+    /// an entry), two entries under one name (Lake keeps the last), and a `path` entry the
+    /// resolve never read. Control: the manifest the resolve read passes.
+    #[test]
+    fn trusted_stock_lake_refuses_a_manifest_it_cannot_check_naming_what_to_do() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("manifest-shapes")?;
+        fx.apply_env(&env_guard);
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_with_trust(&fx.proj, false)?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        let manifest_path = fx.proj.join("lake-manifest.json");
+        let original = fs::read_to_string(&manifest_path)?;
+        let git_entry = |name: &str, rev: String| {
+            serde_json::json!({
+                "type": "git", "name": name, "url": format!("https://example.invalid/{name}.git"),
+                "rev": rev, "inherited": false
+            })
+        };
+        let with = |packages_dir: &str, packages: serde_json::Value| {
+            serde_json::json!({"version": "1.1.0", "packagesDir": packages_dir, "packages": packages}).to_string()
+        };
+        let both = || serde_json::json!([git_entry("recip", "1".repeat(40)), git_entry("otherdep", "2".repeat(40))]);
+        let mut extra = both();
+        extra.as_array_mut().expect("an array").push(serde_json::json!({
+            "type": "path", "name": "late", "dir": "deps/late", "inherited": false
+        }));
+        let mut doubled = both();
+        doubled.as_array_mut().expect("an array").push(git_entry("otherdep", "2".repeat(40)));
+        let mut nameless = both();
+        nameless.as_array_mut().expect("an array").push(serde_json::json!({
+            "type": "path", "name": "", "dir": "deps/late", "inherited": false
+        }));
+        for (shape, manifest, expected) in [
+            ("a manifest it cannot parse", "{ not json".to_string(), "repair"),
+            ("a manifest whose packages directory moved", with("vendor/pkgs", both()), "run again"),
+            ("a path entry the resolve never read", with(".lake/packages", extra), "the resolve did not read"),
+            ("two entries under one name", with(".lake/packages", doubled), "two manifest entries"),
+            ("an entry whose name the gate cannot read", with(".lake/packages", nameless), "cannot read"),
+        ] {
+            fs::write(&manifest_path, manifest)?;
+            let err = match ensure_trusted_stock_lake_may_load_workspace(&cfg) {
+                Ok(()) => panic!("trusted stock lake must refuse {shape}"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(err.contains(expected) && !err.contains(UNREAD_LAKE_PACKAGE_REMEDY), "{shape}: {err}");
+        }
+        fs::write(&manifest_path, original)?;
         ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
         Ok(())
     }
