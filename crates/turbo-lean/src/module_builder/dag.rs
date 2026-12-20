@@ -16573,6 +16573,39 @@ mod tests {
         Ok(())
     }
 
+    /// A flank pinning a known limit, not a fix: with no `lake-manifest.json`, Lake resolves the
+    /// root's `require`s itself, so a `path` require loads a config the resolve never read. The
+    /// resolve keeps no list of `require`s, so the trusted stock-lake guard cannot see one, and it
+    /// passes this workspace. A guard that learns to read `require`s turns this cell.
+    #[test]
+    fn trusted_stock_lake_guard_cannot_see_a_path_require_without_a_manifest() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("no-manifest")?;
+        fx.apply_env(&env_guard);
+        let sibling = fx.root.join("sibling");
+        fs::create_dir_all(&sibling)?;
+        fs::write(sibling.join("lakefile.toml"), "name = \"sibling\"\n[[lean_lib]]\nname = \"Sibling\"\n")?;
+        fs::remove_file(fx.proj.join("lakefile.lean"))?;
+        fs::write(
+            fx.proj.join("lakefile.toml"),
+            "name = \"root\"\n[[require]]\nname = \"sibling\"\npath = \"../sibling\"\n[[lean_lib]]\nname = \"Root\"\n",
+        )?;
+        fs::remove_file(fx.proj.join("lake-manifest.json"))?;
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_with_trust(&fx.proj, false)?;
+        assert!(cfg.manifest_packages.is_empty(), "control: the workspace has no manifest");
+        let sibling = sibling.canonicalize()?;
+        assert!(
+            cfg.dep_pkgs.iter().all(|p| p.pkg_root != sibling),
+            "control: the resolve never read the package the `path` require names"
+        );
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        Ok(())
+    }
+
     #[test]
     fn p4_h1_mutant_l17_concurrent_persistent_cache_writers_and_readers() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
