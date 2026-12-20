@@ -781,6 +781,35 @@ fn directory_zero_miss_line_honors_the_persistence_note() {
     assert_eq!(zero_miss_line(1, 0, &receipts), ZeroMissLine::NotAllPersisted);
 }
 
+/// The zero-miss JSON status reads the same decision as the human line. A sub-run shortfall
+/// on a run with no whole-file misses and no deferral, where the status used to say every
+/// shard was cached beside receipts read as not persisted, reads "file_verified"; only the
+/// all-cached line reads "all_shards_cached"; a sorry run keeps its own status.
+#[test]
+fn directory_zero_miss_status_follows_the_line() {
+    use super::directory::{
+        note_directory_receipts, zero_miss_line, zero_miss_status, ShardBatchFacts,
+        SubRunPersistence, WholeRunsPersistence,
+    };
+    let subject = Path::new("Dir");
+    let empty = serde_json::json!({});
+    for (run, want) in [
+        (SubRunPersistence::NothingOwed, "all_shards_cached"),
+        (SubRunPersistence::Partial, "file_verified"),
+        (SubRunPersistence::SkippedDegraded, "file_verified"),
+    ] {
+        let label = format!("{run:?}");
+        let mut fold = WholeRunsPersistence::default();
+        fold.absorb_class(Some(run), &empty);
+        let mut out = serde_json::json!({});
+        let receipts =
+            note_directory_receipts(&mut out, &fold, 0, ShardBatchFacts::default(), subject);
+        let line = zero_miss_line(0, 0, &receipts);
+        assert_eq!(zero_miss_status(false, &line), want, "run={label} receipts={receipts:?}");
+        assert_eq!(zero_miss_status(true, &line), "verified_modulo_sorry", "run={label}");
+    }
+}
+
 /// The words both directory paths print beside their verifies, read off the note: a
 /// policy-gated file alone (a sorry file, or a kernel-gate deferral) makes the summary's
 /// bool false but is no shortfall, so the miss-path word stays "cached" and the

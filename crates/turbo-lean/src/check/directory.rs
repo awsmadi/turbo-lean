@@ -262,6 +262,20 @@ pub(super) fn zero_miss_line(
     }
 }
 
+/// The zero-miss path's JSON status, read off the same decision as its human line
+/// ([`zero_miss_line`]): "all_shards_cached" only when that line is the all-cached one, so a
+/// JSON reader is never told every shard was cached beside receipts read as not persisted.
+/// A run that used a sorry keeps "verified_modulo_sorry".
+pub(super) fn zero_miss_status(dir_used_sorry: bool, line: &ZeroMissLine) -> &'static str {
+    if dir_used_sorry {
+        "verified_modulo_sorry"
+    } else if *line == ZeroMissLine::AllCached {
+        "all_shards_cached"
+    } else {
+        "file_verified"
+    }
+}
+
 /// Whether the directory's cross-file batch goes to the configured remote. Marked keys
 /// never go on the wire, and neither does the search-path resolver's failure answer (the
 /// sentinel), which the server would refuse after a round trip: both keep the batch local,
@@ -749,14 +763,9 @@ pub(super) fn check_directory(
         let elapsed_ms = t0.elapsed().as_millis();
         let combined_hits = total_hits + whole_hits;
         let combined_misses = whole_misses;
+        // The status is set from the note's decision below (`zero_miss_status`).
         let mut out_json = serde_json::json!({
-            "status": if dir_used_sorry {
-                "verified_modulo_sorry"
-            } else if whole_misses > 0 || deferred_verified_files > 0 {
-                "file_verified"
-            } else {
-                "all_shards_cached"
-            },
+            "status": "file_verified",
             "file": file.display().to_string(),
             "files_checked": dir_files.len(),
             "file_split_cache_hits": split_cache_hits,
@@ -784,6 +793,7 @@ pub(super) fn check_directory(
         // facts, read off what the note decided (`zero_miss_line`, and the same shortfall
         // on the modulo-sorry line).
         let line = zero_miss_line(whole_misses, deferred_verified_files, &receipts);
+        out_json["status"] = zero_miss_status(dir_used_sorry, &line).into();
         if emit_stdout {
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
