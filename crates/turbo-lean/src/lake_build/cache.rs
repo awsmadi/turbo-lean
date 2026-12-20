@@ -739,8 +739,10 @@ pub(crate) fn key_carries_degrade(key: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DegradeReason {
     /// Every failure of the caller's own `LEAN_PATH` read (`caller_lean_path_utf8`), which
-    /// is more than UTF-8: a separator the resolution introduced, and a relative entry with
-    /// no caller cwd to anchor it.
+    /// is more than UTF-8: a NUL byte (the read refuses one in a process value and in a
+    /// served request's carried value alike, so a NUL the caller carries, the remote
+    /// sentinel included, lands here), a separator the resolution introduced, and a
+    /// relative entry with no caller cwd to anchor it.
     InvalidCallerLeanPath,
     InvalidProjectLibDirs,
     InvalidCallerLeanPathEntry,
@@ -1013,6 +1015,12 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
             Some((reason, why)) => Err((reason, anyhow::anyhow!("{why}"))),
             None => Ok(Some(s.to_string())),
         },
+        // The caller's own value takes no guard here, because its read already refuses a
+        // NUL in every arm that reads a value: the process env (which no OS lets hold a NUL
+        // anyway) and a served request's carried value (through the anchor the server also
+        // runs before it scopes the request). So a NUL the caller carries, the sentinel
+        // included, arrives as this `Err` and degrades as the caller's `LEAN_PATH`. It never
+        // reaches the dir push below, where a non-dir entry would drop under a healthy key.
         None => crate::module_builder::caller_lean_path_utf8()
             .map_err(|e| (DegradeReason::InvalidCallerLeanPath, e)),
     };

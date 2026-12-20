@@ -1850,6 +1850,105 @@ mod check_ownership {
         );
     }
 
+    /// A NUL from either source degrades the key and serves no dirs; neither drops it under a
+    /// healthy key. The caller's own value has no guard of its own in the resolver: its read
+    /// refuses a NUL, so a NUL the caller carries (the sentinel, the sentinel spliced after a
+    /// real entry, a stray NUL) degrades as the caller's `LEAN_PATH`, never as the sentinel. A
+    /// process env cannot hold a NUL (`set_var` panics), so those cells ride a served request's
+    /// carried value, the one way a NUL reaches that read. The value the remote resolver hands a
+    /// checker when it fails is the sentinel, which the checker passes on as the explicit path,
+    /// and there it takes the sentinel's reason. Controls: the process env holds a real dir
+    /// throughout and is served healthy on its own, so a carried value the read ignored would
+    /// show as that healthy key; a carried value naming another real dir is served alone, under
+    /// a healthy key equal to it; and the sentinel's text with its NULs removed only drops.
+    #[test]
+    fn nul_from_either_source_degrades_never_a_healthy_key() -> Result<()> {
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let base = fixture_root.join(format!("either-source-nul-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(base.join("process-lib"))?;
+        fs::create_dir_all(base.join("carried-lib"))?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(base.clone());
+        let process_dir = base.join("process-lib").canonicalize()?;
+        let carried_dir = base.join("carried-lib").canonicalize()?;
+        let process_entry = process_dir.to_str().expect("fixture path is UTF-8").to_string();
+        let carried_entry = carried_dir.to_str().expect("fixture path is UTF-8").to_string();
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let _process_lp = crate::pack::tests::ScopedEnvVar::set("LEAN_PATH", &process_entry);
+        let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+        let resolve_carrying = |carried: &str| {
+            let _scope = crate::module_builder::ScopedCallerEnvGuard::new(
+                crate::module_builder::ScopedCallerEnv {
+                    lean_path: Some(carried.to_string()),
+                    ld_library_path: None,
+                    lean_stack_size_kb: None,
+                    caller_cwd: Some(base.clone()),
+                },
+            );
+            resolve_olean_search_dirs_and_tc(Path::new(""), None)
+        };
+
+        // Control: with no carry, the process value is served under a healthy key.
+        let (proc_dirs, proc_key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), None);
+        assert!(
+            degrade_reason_in(&proc_key).is_none(),
+            "control: the process value alone must be served healthy: {proc_key}"
+        );
+        assert_eq!(proc_dirs, vec![process_dir.clone()], "control: the process dir alone");
+
+        // The sentinel alone, spliced after a real entry, and a NUL that is not the sentinel
+        // (its first byte cut, so it still carries a NUL; and a plain `/a\0/b`).
+        let spliced = format!("{carried_entry}:{sentinel}");
+        let cut = &sentinel[1..];
+        assert!(cut.contains('\0') && !cut.contains(sentinel), "the cut value carries a NUL, not the sentinel");
+        for carried in [sentinel, spliced.as_str(), cut, "/a\0/b"] {
+            let (dirs, key, _) = resolve_carrying(carried);
+            assert_eq!(
+                degrade_reason_in(&key),
+                Some(DegradeReason::InvalidCallerLeanPath.as_str()),
+                "a NUL the caller carries must degrade as the caller's LEAN_PATH: {carried:?} -> {key:?}"
+            );
+            assert!(dirs.is_empty(), "a degraded resolve serves no dirs: {carried:?} -> {dirs:?}");
+        }
+
+        // Control: the sentinel's text without its NULs carries no NUL, so it is an ordinary
+        // relative entry; anchored under the caller cwd it names no dir and only drops.
+        let unnul = sentinel.replace('\0', "");
+        assert!(!unnul.contains('\0'), "the stripped value carries no NUL");
+        let (unnul_dirs, unnul_key, _) = resolve_carrying(&unnul);
+        assert!(
+            degrade_reason_in(&unnul_key).is_none(),
+            "control: a NUL-free carried entry that names no dir must not degrade: {unnul_key}"
+        );
+        assert!(unnul_dirs.is_empty(), "control: it drops, serving no dirs: {unnul_dirs:?}");
+
+        // Control: a clean carried value is served alone (the carry, not the process value).
+        let (clean_dirs, clean_key, _) = resolve_carrying(&carried_entry);
+        assert!(
+            degrade_reason_in(&clean_key).is_none(),
+            "control: a clean carried value must be served healthy: {clean_key}"
+        );
+        assert_eq!(clean_dirs, vec![carried_dir.clone()], "control: the carried dir alone");
+        assert_eq!(clean_key, carried_entry, "control: the key is the carried entry alone");
+
+        // The checker's hand-off: the remote resolver's failure answer (an empty project dir
+        // fails before any spawn) is the sentinel, and passed on as the explicit path it takes
+        // the sentinel's reason.
+        let handed = resolve_remote_lean_path(Path::new(""), None);
+        assert_eq!(handed, sentinel, "a failed remote resolve hands back the sentinel");
+        let (handed_dirs, handed_key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(&handed));
+        assert_eq!(
+            degrade_reason_in(&handed_key),
+            Some(DegradeReason::RemoteSearchPathSentinel.as_str()),
+            "the handed-off sentinel as the explicit path must take the sentinel's reason: {handed_key:?}"
+        );
+        assert!(handed_dirs.is_empty(), "a degraded resolve serves no dirs: {handed_dirs:?}");
+        Ok(())
+    }
+
     /// An empty project dir is the no-project state, legal at the hash resolver alone: no
     /// project dir is collected, and a caller entry naming a real dir is served under a
     /// HEALTHY key, so the split and shard hashing of a run with no project stays
