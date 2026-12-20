@@ -3151,8 +3151,12 @@ fn clean_pinned_git_checkout_in_scope(
                 touches
             },
         ) {
-            // An I/O error means Git did not run; any other error is its refusal.
-            return if err.chain().any(|e| e.is::<std::io::Error>()) { None } else { Some(false) };
+            // The check marks a Git it could not set up or spawn; any other error is its refusal.
+            return if err.downcast_ref::<crate::trusted_tools::GitNotRun>().is_some() {
+                None
+            } else {
+                Some(false)
+            };
         }
         allowed_gitlinks.sort();
         allowed_gitlinks.dedup();
@@ -12446,6 +12450,98 @@ lean_lib Smoke where
         assert!(
             subdir_pin_verdict(&fx, "lean"),
             "a new memo window reads Git again"
+        );
+        Ok(())
+    }
+
+    /// The memo gate at the gitlink listing, in both directions. Git's own refusal holds for the
+    /// window, so the next call is served from the memo even once the listing would pass. A
+    /// listing Git could not run is not kept, so the next call runs Git and passes. Both failures
+    /// are planted in the listing itself, after the first Git command was set up, so this is the
+    /// gate at the listing and not the setup check before it.
+    #[cfg(unix)]
+    #[test]
+    fn pin_memo_keeps_a_gitlink_refusal_and_drops_a_git_that_could_not_run() -> Result<()> {
+        use crate::trusted_tools::{PlantedGitlinkFailure, PlantedGitlinkFailureGuard};
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A concurrent memo reset starts a new window and forces a recomputation, so retry on a
+        // fresh checkout.
+        let mut kept = false;
+        for _ in 0..5 {
+            let fx = subdir_pin_fixture("memo_refusal", false, false)?;
+            {
+                let _planted = PlantedGitlinkFailureGuard::new(PlantedGitlinkFailure::Refusal);
+                assert!(
+                    !subdir_pin_verdict(&fx, "lean"),
+                    "a refused gitlink listing fails closed"
+                );
+            }
+            if !subdir_pin_verdict(&fx, "lean") {
+                kept = true;
+                break;
+            }
+        }
+        assert!(kept, "Git's own refusal must be served from the memo for the window");
+
+        let fx = subdir_pin_fixture("memo_not_run", false, false)?;
+        {
+            let _planted = PlantedGitlinkFailureGuard::new(PlantedGitlinkFailure::NotRun);
+            assert!(
+                !subdir_pin_verdict(&fx, "lean"),
+                "a gitlink listing Git could not run fails closed"
+            );
+        }
+        assert!(
+            subdir_pin_verdict(&fx, "lean"),
+            "a gitlink listing Git could not run must not be memoized, so the next call passes"
+        );
+        Ok(())
+    }
+
+    /// Which gitlink-check errors carry `GitNotRun`, on real checkouts: a refused gitlink and a
+    /// listing Git fails are Git's answers and do not; a Git that cannot be set up for the
+    /// checkout does, and its error reads exactly as the cause. Uses the plain trusted Git, whose
+    /// setup always reads the repository's config, so the result does not depend on the Git
+    /// version.
+    #[cfg(unix)]
+    #[test]
+    fn gitlink_check_marks_only_a_git_that_could_not_run() -> Result<()> {
+        use crate::trusted_tools::{reject_gitlinks, GitNotRun};
+        let clean = subdir_pin_fixture("not_run_clean", false, false)?;
+        let canon = clean.repo.canonicalize()?;
+        reject_gitlinks(&canon, &[clean.rev.as_str()], Path::new("."))?;
+
+        let gitlink = subdir_pin_fixture("not_run_gitlink", false, true)?;
+        let err = reject_gitlinks(
+            &gitlink.repo.canonicalize()?,
+            &[gitlink.rev.as_str()],
+            Path::new("."),
+        )
+        .expect_err("a gitlink must be refused");
+        assert!(format!("{err:#}").contains("vendor/tests"), "{err:#}");
+        assert!(err.downcast_ref::<GitNotRun>().is_none(), "a refused gitlink is Git's answer");
+
+        let missing = "1".repeat(clean.rev.len());
+        let err = reject_gitlinks(&canon, &[missing.as_str()], Path::new("."))
+            .expect_err("listing an unknown commit must fail");
+        assert!(format!("{err:#}").contains("Cannot list Git entries"), "{err:#}");
+        assert!(err.downcast_ref::<GitNotRun>().is_none(), "a failed listing is Git's answer");
+
+        let config = clean.repo.join(".git/config");
+        let mut broken = fs::read(&config)?;
+        broken.extend_from_slice(b"[broken\n");
+        fs::write(&config, &broken)?;
+        let err = reject_gitlinks(&canon, &[clean.rev.as_str()], Path::new("."))
+            .expect_err("a Git that cannot be set up must fail");
+        assert!(
+            err.downcast_ref::<GitNotRun>().is_some(),
+            "a Git that cannot be set up carries the marker: {err:#}"
+        );
+        assert!(
+            err.to_string().starts_with("Cannot isolate repository Git filters"),
+            "the marker leaves the cause's text unchanged: {err:#}"
         );
         Ok(())
     }
