@@ -2798,39 +2798,43 @@ fn run(cli: Cli) -> Result<()> {
                             },
                             module_builder::caller_lean_path_utf8,
                         );
-                        if let Err(gate_reason) = toolchain_only {
-                            // The --lean-path hint rides only the refusals that flag can
-                            // actually serve: a DECLARING project is refused by the
-                            // --lean-path arm itself (declared inputs are wired by the
-                            // resolved env, not a search path), so offering the flag here
-                            // would spell out the gate's own bypass. Both the declaring
-                            // claim and the hint's omission key on the PRECISE signal,
-                            // so a scan false positive (a comment, a string, a config
-                            // the resolve does not adopt) neither
-                            // mislabels the project nor hides the escape that works.
-                            return Err(e.context(format!(
-                                "Failed to resolve Lake environment for `{}`{}: fail-closed eval gate ({gate_reason}){}",
-                                proj_dir.display(),
-                                if declares_inputs {
-                                    format!(" {}", declared_claim(declared_reason()))
-                                } else {
-                                    String::new()
-                                },
-                                if declares_inputs {
-                                    ""
-                                } else {
-                                    "; pass --lean-path to evaluate against an explicit search path"
-                                }
-                            )));
-                        }
+                        // The path the gate read and vetted is the one this arm evaluates
+                        // on: the caller's LEAN_PATH is read once, so the gate and the
+                        // evaluation cannot act on two different values.
+                        let caller_lp = match toolchain_only {
+                            Ok(vetted_lp) => vetted_lp.unwrap_or_default(),
+                            Err(gate_reason) => {
+                                // The --lean-path hint rides only the refusals that flag can
+                                // actually serve: a DECLARING project is refused by the
+                                // --lean-path arm itself (declared inputs are wired by the
+                                // resolved env, not a search path), so offering the flag
+                                // here would spell out the gate's own bypass. Both the
+                                // declaring claim and the hint's omission key on the
+                                // PRECISE signal, so a scan false positive (a comment, a
+                                // string, a config the resolve does not adopt) neither
+                                // mislabels the project nor hides the escape that works.
+                                return Err(e.context(format!(
+                                    "Failed to resolve Lake environment for `{}`{}: fail-closed eval gate ({gate_reason}){}",
+                                    proj_dir.display(),
+                                    if declares_inputs {
+                                        format!(" {}", declared_claim(declared_reason()))
+                                    } else {
+                                        String::new()
+                                    },
+                                    if declares_inputs {
+                                        ""
+                                    } else {
+                                        "; pass --lean-path to evaluate against an explicit search path"
+                                    }
+                                )));
+                            }
+                        };
                         eprintln!(
                             "[turbo-lean] warning: the Lake environment for `{}` did not resolve ({:#}); evaluating `{}` on the caller's path, since its imports need only the toolchain",
                             proj_dir.display(),
                             e,
                             file.display()
                         );
-                        let caller_lp =
-                            module_builder::caller_lean_path_utf8()?.unwrap_or_default();
                         let (ev, lb) =
                             pack::resolve_server_lean_env_and_bin(&store, &toolchain, &caller_lp)?;
                         let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
@@ -3043,9 +3047,10 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 /// Whether `eval` may still run a file on the caller's LEAN_PATH when its project's Lake
-/// environment did not resolve: `Ok` when its imports need only the toolchain, else the
-/// reason the fail-closed gate holds. The toolchain and the caller's path are read lazily,
-/// in order, and only when the checks before them pass.
+/// environment did not resolve: `Ok` when its imports need only the toolchain, carrying the
+/// caller's path the gate read and vetted (the value the fallback evaluates on, so nothing
+/// reads it a second time), else the reason the fail-closed gate holds. The toolchain and
+/// the caller's path are read lazily, in order, and only when the checks before them pass.
 ///
 /// Toolchain-only is decided by RESOLUTION, never by name prefix: each import must BE a
 /// builtin of the RESOLVED toolchain (githash-bound), so a project's own `Lean.*`/`Std.*`
@@ -3068,7 +3073,7 @@ fn eval_imports_need_only_toolchain(
     hdr: &module_builder::HeaderInfo,
     resolve_toolchain: impl FnOnce() -> Result<(String, PathBuf)>,
     caller_lean_path: impl FnOnce() -> Result<Option<String>>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Option<String>, String> {
     if may_declare_inputs {
         return Err(
             "a Lake config may declare file inputs, which the caller's path cannot supply"
@@ -3109,7 +3114,7 @@ fn eval_imports_need_only_toolchain(
             spec.module
         ));
     }
-    Ok(())
+    Ok(lp)
 }
 
 /// Directory whose `turbo-lean.toml` configures `export`: the `--cone` project (as resolved by
@@ -3179,7 +3184,7 @@ mod eval_gate_tests {
         src: &str,
         tc: impl FnOnce() -> Result<(String, PathBuf)>,
         lp: impl FnOnce() -> Result<Option<String>>,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<Option<String>, String> {
         let hdr = module_builder::parse_header_info(src);
         eval_imports_need_only_toolchain(may_declare_inputs, &hdr, tc, lp)
     }
@@ -3294,7 +3299,28 @@ mod eval_gate_tests {
                 || Ok((String::new(), PathBuf::new())),
                 || Ok(None)
             ),
-            Ok(())
+            Ok(None)
         );
+    }
+
+    /// A pass hands back the caller's path the gate read and vetted, so the fallback
+    /// evaluates on that value and nothing reads the environment a second time.
+    #[test]
+    fn a_pass_hands_back_the_caller_path_it_vetted() {
+        let root = scratch("vetted_lp");
+        let caller = root.join("caller");
+        std::fs::create_dir_all(&caller).unwrap();
+        let lp = caller.to_str().unwrap().to_string();
+        let read = lp.clone();
+        assert_eq!(
+            gate(
+                false,
+                "import Lean\n",
+                || Ok((String::new(), PathBuf::new())),
+                move || Ok(Some(read))
+            ),
+            Ok(Some(lp))
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
