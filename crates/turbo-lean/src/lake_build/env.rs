@@ -276,8 +276,11 @@ fn spawn_lake_env_with_pairs(canon_proj: &ProjectDir) -> Result<SpawnedLakeEnv> 
             {
                 continue;
             }
-            // The same build-root derivation as the LEAN_PATH scan's
-            // (`resolve_package_lean_lib_dir`), with its existence gate.
+            // Each folder's dirs come from its own build root, the root the LEAN_PATH scan
+            // reads (`resolve_package_lean_lib_dir`), with an existence gate. The folder set
+            // is narrower: this reads `.lake/packages` only and skips manifest packages,
+            // while the LEAN_PATH collector also reads the root's configured `packagesDir`
+            // when no manifest resolves.
             for pkg_lib in crate::module_builder::resolve_package_ld_dirs(&pkg_dir, None) {
                 if !pkg_lib.is_dir() {
                     continue;
