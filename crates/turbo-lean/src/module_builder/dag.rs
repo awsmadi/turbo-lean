@@ -9481,15 +9481,18 @@ pub(crate) fn apply_offline_lake_git_env<'a>(cmd: &'a mut Command, packages_dir:
 /// The trusted stock-lake guard: [`ensure_lake_may_load_workspace`], plus no package Lake would
 /// load from a tree the resolve did not read. That arm runs Lake under
 /// [`apply_offline_lake_git_env`], and Lake reads the manifest as a lockfile, materializing only
-/// the entries a `require` reaches. So an entry whose directory is missing is either never touched
-/// (a stale entry, or one behind a `meta if` that is off) or fails at fetch with nothing cloned
-/// and no config loaded, and it passes here. Three shapes need no transport, and each is refused:
+/// the entries a `require` reaches. So an entry with no repository is either never touched (a
+/// stale entry, or one behind a `meta if` that is off) or fails at fetch: Lake initializes an
+/// empty repository there and loads no config. It passes here. Three shapes need no transport,
+/// and each is refused:
 /// - a present package directory with no config: Lake can check a pinned revision out of that
 ///   directory's own Git objects and load a config the gate never classed;
-/// - a Git entry whose checkout is present and holds the entry's revision but is not at it, or
+/// - a Git entry whose repository is present and holds the entry's revision but is not at it, or
 ///   whose HEAD or revision the gate cannot compare, or that names no revision: Lake checks the
-///   pinned commit out over the tree the resolve read (`checkout --detach`). A checkout that
-///   lacks the pinned commit passes, since Lake would have to fetch it;
+///   pinned commit out over the tree the resolve read (`checkout --detach`). The repository is the
+///   entry's directory under the manifest's packages directory, so a `subDir` entry is checked
+///   even when its subdirectory is missing at HEAD. A repository that lacks the pinned commit
+///   passes, since Lake would have to fetch it;
 /// - an entry of `.lake/package-overrides.json` other than a `path` entry onto the package
 ///   directory the manifest gives the same name, read by the resolve: Lake applies that file over
 ///   the manifest by name, and the resolve reads only the manifest. The file the trusted head
@@ -9537,45 +9540,66 @@ fn ensure_offline_lake_may_load_workspace(cfg: &ProjectConfig, remedy: &str) -> 
     ensure_package_overrides_name_read_packages(cfg, &roots)
 }
 
-/// The Git checkout Lake materializes a manifest `git` entry into: the nearest directory from the
-/// entry's package directory upward (a `subDir` entry's package sits inside its checkout) that
-/// holds a `.git`, strictly below the workspace `root`. `None` when the package directory is
-/// missing or no such directory exists; Lake then has to clone or fetch, which the offline
-/// environment stops.
-fn manifest_entry_checkout(root: &Path, dir: &Path) -> Option<PathBuf> {
-    if !dir.is_dir() {
-        return None;
+/// The directory Lake keeps a manifest `git` entry's repository in: the entry's own directory
+/// directly under the manifest's packages directory `packages_dir`. Lake materializes the
+/// manifest's entries under the `packagesDir` the manifest names, whatever the workspace config
+/// says (Lake 4.37, `Workspace.materializeDeps`), and keeps each repository at
+/// `<packagesDir>/<name>` (`PackageEntry.materialize`). A `subDir` entry's package directory
+/// `dir` sits below it, so the repository is found whether or not `dir` exists at the checkout's
+/// HEAD. `None` when `dir` is not below `packages_dir`.
+fn manifest_entry_checkout(packages_dir: &Path, dir: &Path) -> Option<PathBuf> {
+    match dir.strip_prefix(packages_dir).ok()?.components().next()? {
+        std::path::Component::Normal(name) => Some(packages_dir.join(name)),
+        _ => None,
     }
-    let mut cur = dir;
-    while cur != root && cur.starts_with(root) {
-        if fs::symlink_metadata(cur.join(".git")).is_ok() {
-            return Some(cur.to_path_buf());
-        }
-        cur = cur.parent()?;
-    }
-    None
 }
 
-/// Every manifest `git` entry whose checkout is present is checked out at the entry's revision,
-/// unless the checkout lacks that commit. Lake compares a present checkout's HEAD with the
-/// revision and, when they differ and the checkout holds the pinned commit, checks it out
-/// (`checkout --detach`) with no transport, so it would load a tree the resolve never read.
-/// When the checkout lacks the commit, Lake has to fetch it, which the offline environment
-/// stops, and an entry no `require` reaches is never touched; that passes here.
+/// Every manifest `git` entry whose repository is present is checked out at the entry's
+/// revision, unless the repository lacks that commit. Lake takes a repository as present when a
+/// `.git` exists in the entry's directory under the packages directory
+/// ([`manifest_entry_checkout`]); it compares that repository's HEAD with the revision and,
+/// when they differ and the repository holds the pinned commit, checks it out (`checkout
+/// --detach`, then `clean`) with no transport, so it would load a tree the resolve never read.
+/// A `subDir` entry is checked on its repository too: the subdirectory may be missing at HEAD
+/// and present at the pinned commit. When the repository lacks the commit, or there is none,
+/// Lake has to fetch, which the offline environment stops, and an entry no `require` reaches is
+/// never touched; that passes here.
 ///
-/// HEAD is read from the checkout's Git files without running Git; whether the checkout holds
-/// the commit is asked of trusted Git ([`checkout_lacks_commit`]). A HEAD that does not resolve to
-/// a commit and a revision that is not a full commit id are refused unless the checkout lacks
-/// the revision, since the comparison cannot be made; an entry that names no revision is
-/// refused outright (Lake writes one for every Git entry). The guard cannot tell a stale entry
-/// from one a `require` reaches, since the resolve keeps no list of `require`s, so a stale entry
-/// whose checkout holds its pinned commit at another HEAD is refused as well.
+/// HEAD is read from the repository's Git files without running Git; whether the repository
+/// holds the commit is asked of trusted Git ([`checkout_lacks_commit`]). A HEAD that does not
+/// resolve to a commit and a revision that is not a full commit id are refused unless the
+/// repository lacks the revision, since the comparison cannot be made; an entry that names no
+/// revision is refused outright. The guard cannot tell a stale entry from one a `require`
+/// reaches, since the resolve keeps no list of `require`s, so a stale entry whose repository
+/// holds its pinned commit at another HEAD is refused as well.
 fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, remedy: &str) -> Result<()> {
     let root = cfg.root_pkg.pkg_root.as_path();
-    for mp in cfg.manifest_packages.iter().filter(|mp| mp.pkg_type == "git") {
-        let Some(checkout) = manifest_entry_checkout(root, &mp.dir) else {
-            continue;
+    let mut git_entries = cfg.manifest_packages.iter().filter(|mp| mp.pkg_type == "git").peekable();
+    if git_entries.peek().is_none() {
+        return Ok(());
+    }
+    let packages_dir = match parse_lake_manifest(root, cfg.is_untrusted) {
+        Ok((packages_dir, _, _)) => root.join(packages_dir),
+        Err(e) => {
+            let _ = c_abi::verify_static_lake_config(true, true, false, false);
+            anyhow::bail!(
+                "Lake would materialize the workspace's Git dependencies from a manifest the gate cannot read ({e:#}); {remedy}: fail-closed static Lake config gate"
+            );
+        }
+    };
+    for mp in git_entries {
+        let Some(checkout) = manifest_entry_checkout(&packages_dir, &mp.dir) else {
+            let _ = c_abi::verify_static_lake_config(true, true, false, false);
+            anyhow::bail!(
+                "Lake would materialize dependency `{}` ({}) somewhere the gate cannot place under the manifest's packages directory {}; {remedy}: fail-closed static Lake config gate",
+                mp.name,
+                mp.dir.display(),
+                packages_dir.display()
+            );
         };
+        if matches!(fs::symlink_metadata(checkout.join(".git")), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
         let refuse = |what: String| {
             let _ = c_abi::verify_static_lake_config(true, true, false, false);
             anyhow::anyhow!(
@@ -16518,6 +16542,7 @@ mod tests {
     /// over the tree the resolve read. The trusted stock-lake guard refuses such a checkout and
     /// names both commits and what to do; it refuses a HEAD it cannot read, a manifest revision
     /// that is not a commit id, and an entry that names no revision, since none can be compared.
+    /// A `subDir` entry is checked on its repository, though the subdirectory is missing at HEAD.
     /// The `.git` here holds only HEAD, a repository Git cannot read, so whether it holds the
     /// pinned commit is unknown and the guard fails closed; the next cell covers real
     /// repositories. Controls: the workspace at its manifest revisions passes, and so does a
@@ -16580,6 +16605,24 @@ mod tests {
         }
         let err = refusal(&unnamed, "a Git entry that names no revision");
         assert!(err.contains("`otherdep`") && err.contains("does not name"), "{err}");
+        // A `subDir` entry: Lake keeps its repository at the entry's directory and checks the
+        // pinned commit out there, so a subdirectory missing at the drifted HEAD hides nothing.
+        let sub = fx.otherdep_dir.join("sub");
+        let mut nested = cfg.clone();
+        for mp in nested.manifest_packages.iter_mut().filter(|mp| mp.name == "otherdep") {
+            mp.dir = sub.clone();
+        }
+        assert!(!sub.exists(), "premise: the subdirectory is missing at the checkout's HEAD");
+        fs::write(&head, format!("{drifted}\n"))?;
+        let err = refusal(&nested, "a subDir entry whose repository is off its manifest revision");
+        assert!(
+            err.contains("`otherdep`")
+                && err.contains(&format!("its manifest revision {pinned}"))
+                && err.contains(&format!("the checkout is at {drifted}")),
+            "{err}"
+        );
+        fs::write(&head, format!("{pinned}\n"))?;
+        ensure_trusted_stock_lake_may_load_workspace(&nested)?;
         fs::remove_dir_all(fx.otherdep_dir.join(".git"))?;
         ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
         Ok(())
@@ -16590,7 +16633,8 @@ mod tests {
     /// stock-lake guard, as a revision check must let it; a required one would too, since Lake
     /// would have to fetch the commit, which the offline environment stops. A checkout that holds
     /// its pinned commit at another HEAD is refused, stale or not: the resolve keeps no list of
-    /// `require`s, so the guard cannot tell the two apart. The pinned commit at HEAD passes.
+    /// `require`s, so the guard cannot tell the two apart. The pinned commit at HEAD passes. A
+    /// `subDir` entry whose subdirectory exists only at the pinned commit is refused the same way.
     #[test]
     fn trusted_stock_lake_passes_a_checkout_that_lacks_its_pinned_commit() -> Result<()> {
         let _env_lock = crate::pack::tests::env_test_lock()
@@ -16648,6 +16692,36 @@ mod tests {
             "{err}"
         );
         ensure_trusted_stock_lake_may_load_workspace(&pinned_at(&c1))?;
+        // A `subDir` entry whose subdirectory, with a config, exists only at the pinned commit
+        // c3, while the checkout sits at c1 without it. Lake would check c3 out with no
+        // transport and load `sub/lakefile.lean`, which the resolve never read; the guard
+        // refuses it. Pinned at c1, HEAD is the pinned commit and it passes.
+        let sub = fx.otherdep_dir.join("sub");
+        fs::create_dir_all(&sub)?;
+        fs::write(sub.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage «sub»\n")?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-q", "-m", "c3"])?;
+        let c3 = git(&["rev-parse", "HEAD"])?;
+        git(&["checkout", "-q", "--detach", &c1])?;
+        assert!(!sub.exists(), "premise: the subdirectory is missing at the checkout's HEAD");
+        let in_sub = |rev: &str| {
+            let mut nested = pinned_at(rev);
+            for mp in nested.manifest_packages.iter_mut().filter(|mp| mp.name == "otherdep") {
+                mp.dir = sub.clone();
+            }
+            nested
+        };
+        let err = match ensure_trusted_stock_lake_may_load_workspace(&in_sub(&c3)) {
+            Ok(()) => panic!("a subDir entry whose subdirectory exists only at its pinned commit must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("`otherdep`")
+                && err.contains(&format!("its manifest revision {c3}"))
+                && err.contains(&format!("the checkout is at {c1}")),
+            "{err}"
+        );
+        ensure_trusted_stock_lake_may_load_workspace(&in_sub(&c1))?;
         Ok(())
     }
 
@@ -16756,29 +16830,23 @@ mod tests {
         Ok(())
     }
 
-    /// `manifest_entry_checkout` takes the nearest `.git` from a package directory upward,
-    /// strictly below the workspace root: a `subDir` package finds its checkout above it, the
-    /// workspace's own `.git` is never taken for a package's, and a missing directory has none.
+    /// `manifest_entry_checkout` is the entry's own directory directly under the manifest's
+    /// packages directory, where Lake keeps the entry's repository: a `subDir` package finds it
+    /// above itself whether or not the subdirectory exists, and the packages directory itself, or
+    /// a directory outside it, is no entry's repository.
     #[test]
-    fn manifest_entry_checkout_stops_below_the_workspace_root() -> Result<()> {
-        let root = Path::new("/tmp").join(format!(
-            "turbo-entry-checkout-{}-{}",
-            std::process::id(),
-            crate::pack::next_tmp_id()
-        ));
-        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
-        let checkout = root.join(".lake/packages/mono");
-        let sub = checkout.join("pkgs/core");
-        let loose = root.join(".lake/packages/loose");
-        for dir in [&sub, &loose, &checkout.join(".git"), &root.join(".git")] {
-            fs::create_dir_all(dir)?;
-        }
-        assert_eq!(manifest_entry_checkout(&root, &sub), Some(checkout.clone()), "a subDir package finds its checkout");
-        assert_eq!(manifest_entry_checkout(&root, &checkout), Some(checkout.clone()), "a package finds its own checkout");
-        assert_eq!(manifest_entry_checkout(&root, &loose), None, "the workspace's own .git is never a package's");
-        assert_eq!(manifest_entry_checkout(&root, &root.join(".lake/packages/missing")), None, "a missing directory has none");
-        assert_eq!(manifest_entry_checkout(&root, &root), None, "the root is never a package checkout");
-        Ok(())
+    fn manifest_entry_checkout_is_the_entrys_directory_under_the_packages_directory() {
+        let packages = Path::new("/w/.lake/packages");
+        let mono = packages.join("mono");
+        assert_eq!(manifest_entry_checkout(packages, &mono.join("pkgs/core")), Some(mono.clone()), "a subDir package finds its repository");
+        assert_eq!(
+            manifest_entry_checkout(packages, &mono.join("missing/sub")),
+            Some(mono.clone()),
+            "a subdirectory missing at HEAD changes nothing"
+        );
+        assert_eq!(manifest_entry_checkout(packages, &mono), Some(mono.clone()), "a package is its own repository");
+        assert_eq!(manifest_entry_checkout(packages, packages), None, "the packages directory is no entry's repository");
+        assert_eq!(manifest_entry_checkout(packages, Path::new("/w/vendor/dep")), None, "a directory outside it has none");
     }
 
     /// Git started inside the workspace's packages directory finds only a repository inside it:
