@@ -9512,10 +9512,23 @@ fn git_ceiling_entry(dir: &Path) -> Option<PathBuf> {
 /// No package directory Lake would run Git in sits, with no repository of its own, under a
 /// packages directory that [`git_ceiling_entry`] cannot name: Git started there would search
 /// above the packages directory, where no ceiling stops it, and reach the repository the
-/// workspace sits in. A package directory with its own `.git`, or one below a `.git` that is
-/// still under the packages directory (a `subDir` package in its repository), stops Git's search
-/// before that; so does any packages directory the ceiling list names. Such a directory is a
-/// path holding `:` both as given and resolved, or one with no absolute form.
+/// workspace sits in. Git's search ends at a repository in the package directory, or in a
+/// directory between it and the packages directory (a `subDir` package in its repository), as
+/// Git itself reads one ([`git_search_stops_at`]): a `.git` that is an empty directory, a link
+/// to nothing, or a directory without what Git requires of a repository ends nothing, and Git
+/// searches on above it. Any packages directory the ceiling list names ends the search too. A
+/// directory the list cannot name is a path holding `:` both as given and resolved, or one with
+/// no absolute form.
+///
+/// The directories checked are those Lake runs a searching Git in: a resolved package's root and
+/// a manifest entry's directory, where Lake's build-cache lookups run Git for a package it loaded
+/// (Lake 4.37, `Package.getBarrelUrl`, `Package.fetchArtifactCache`, `Package.getReleaseUrl`). A
+/// Git entry's own directory under the packages directory is not one of them while it holds no
+/// `.git`: Lake's first Git command there is `git init` (`materializeGitRepo`), which searches for
+/// nothing, and the fetch after it fails offline, so the package never loads. So a package
+/// directory that does not exist passes, a `subDir` missing at the checkout's HEAD included, and
+/// a `.git` in the entry's directory that Git cannot read is refused by
+/// [`ensure_manifest_checkouts_at_their_revisions`], since Git answers none of its probes there.
 fn ensure_unnamed_ceilings_bound_no_package(cfg: &ProjectConfig) -> Result<()> {
     let root = cfg.root_pkg.pkg_root.as_path();
     for dir in offline_lake_packages_dirs(root, &cfg.root_pkg.packages_dir) {
@@ -9532,7 +9545,7 @@ fn ensure_unnamed_ceilings_bound_no_package(cfg: &ProjectConfig) -> Result<()> {
             .chain(cfg.dep_pkgs.iter().map(|p| (p.name.as_str(), p.pkg_root.as_path())));
         for (name, pkg_dir) in packages {
             let Ok(physical) = fs::canonicalize(pkg_dir) else {
-                continue;
+                continue; // No package directory, so Lake loads nothing from it (see above).
             };
             if !physical.starts_with(&unbounded) || physical == unbounded {
                 continue;
@@ -9540,7 +9553,7 @@ fn ensure_unnamed_ceilings_bound_no_package(cfg: &ProjectConfig) -> Result<()> {
             let has_repository = physical
                 .ancestors()
                 .take_while(|d| *d != unbounded.as_path())
-                .any(|d| fs::symlink_metadata(d.join(".git")).is_ok());
+                .any(git_search_stops_at);
             if !has_repository {
                 let _ = c_abi::verify_static_lake_config(true, true, false, false);
                 anyhow::bail!(
@@ -9552,6 +9565,77 @@ fn ensure_unnamed_ceilings_bound_no_package(cfg: &ProjectConfig) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether Git's search for a repository, coming to the directory `dir`, ends there instead of
+/// going on to its parent (Git's `setup_git_directory_gently_1`), read without running Git. It
+/// ends at a `.git` that is a regular file: a gitfile, which Git reads, and fails on if it is
+/// invalid, rather than searching past it. It ends at a `.git` directory only when that holds
+/// what Git requires of a repository ([`git_directory_is_repository`]). Anything else at `.git`
+/// does not end it: nothing there, a link that resolves to nothing, an empty directory, or one
+/// missing part of a repository; Git searches on above all of them.
+fn git_search_stops_at(dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    match fs::metadata(&dot_git) {
+        Ok(meta) if meta.is_file() => true,
+        Ok(meta) if meta.is_dir() => git_directory_is_repository(&dot_git),
+        _ => false,
+    }
+}
+
+/// Git's test of a repository directory `gitdir` (`is_git_directory`): a `HEAD` that is a link
+/// whose target starts `refs/`, or a file that names a ref under `refs/` (`ref: refs/...`, with
+/// only spaces, tabs and line breaks between) or a commit id (`validate_headref`), and `objects`
+/// and `refs` that Git can enter, in the directory a `commondir` file names (relative to
+/// `gitdir`, or absolute) when there is one. Where this reading could differ from Git's it
+/// answers no, the side on which the ceiling guard refuses: it takes `objects` and `refs` only
+/// as directories, and a `commondir` it cannot read as no repository.
+fn git_directory_is_repository(gitdir: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    let head = gitdir.join("HEAD");
+    let names_a_ref_or_commit = match fs::symlink_metadata(&head) {
+        Ok(m) if m.file_type().is_symlink() => {
+            fs::read_link(&head).is_ok_and(|t| t.as_os_str().as_bytes().starts_with(b"refs/"))
+        }
+        Ok(m) if m.file_type().is_file() => {
+            // Git reads at most 255 bytes of `HEAD`, and skips only these as spaces.
+            let mut buf = Vec::with_capacity(255);
+            let read = fs::File::open(&head).and_then(|f| f.take(255).read_to_end(&mut buf));
+            let names_a_ref = buf.strip_prefix(b"ref:".as_slice()).is_some_and(|rest| {
+                let skip = rest.iter().take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')).count();
+                rest[skip..].starts_with(b"refs/")
+            });
+            let names_a_commit = buf.get(..40).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit));
+            read.is_ok() && (names_a_ref || names_a_commit)
+        }
+        _ => false,
+    };
+    if !names_a_ref_or_commit {
+        return false;
+    }
+    let common = match fs::symlink_metadata(gitdir.join("commondir")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir.to_path_buf(),
+        Ok(_) => {
+            let Ok(text) = fs::read_to_string(gitdir.join("commondir")) else {
+                return false;
+            };
+            let named = text.trim_end_matches(['\n', '\r']);
+            if named.is_empty() {
+                return false;
+            }
+            gitdir.join(named)
+        }
+        Err(_) => return false,
+    };
+    let enterable = |dir: PathBuf| {
+        fs::metadata(&dir).is_ok_and(|m| m.is_dir())
+            && std::ffi::CString::new(dir.as_os_str().as_bytes())
+                // SAFETY: `path` is a NUL-terminated string that outlives the call, which only
+                // reads it.
+                .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0)
+    };
+    enterable(common.join("objects")) && enterable(common.join("refs"))
 }
 
 /// The packages directories of the workspace at `root`, for [`apply_offline_lake_git_env`]: the
@@ -17987,8 +18071,11 @@ mod tests {
     /// Under a packages directory Git's ceiling list cannot name (its path holds `:` however it
     /// is spelled), a package directory with no repository of its own would let Lake's Git search
     /// above the packages directory, into the repository the workspace sits in, so the trusted
-    /// stock-lake guard refuses the workspace. Controls: the package with a `.git` of its own
-    /// passes there, and the same workspace at a path without `:` passes without one.
+    /// stock-lake guard refuses the workspace. A `.git` that Git searches past is no repository of
+    /// its own: an empty directory, and a link to nothing, are refused like no `.git` at all.
+    /// Controls: the package passes there once it holds a repository, first one with exactly what
+    /// Git requires of a repository directory, then one `git init` made, and the same workspace
+    /// at a path without `:` passes with none.
     #[test]
     fn trusted_stock_lake_refuses_a_package_git_cannot_bound_under_a_colon_path() -> Result<()> {
         let _env_lock = crate::pack::tests::env_test_lock()
@@ -18024,12 +18111,122 @@ mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(err.contains("`loose`") && err.contains("no repository of its own") && err.contains("holds `:`"), "{err}");
-        fs::create_dir_all(colon.join(".lake/packages/loose/.git"))?;
+        let loose = colon.join(".lake/packages/loose");
+        let dot_git = loose.join(".git");
+        let refused = |what: &str| match ensure_trusted_stock_lake_may_load_workspace(&cfg) {
+            Ok(()) => panic!("{what} is no repository of its own, so the package must be refused"),
+            Err(e) => {
+                let err = format!("{e:#}");
+                assert!(err.contains("`loose`") && err.contains("no repository of its own"), "{what}: {err}");
+            }
+        };
+        fs::create_dir_all(&dot_git)?;
+        refused("an empty `.git` directory");
+        fs::remove_dir(&dot_git)?;
+        std::os::unix::fs::symlink(loose.join("nowhere"), &dot_git)?;
+        refused("a `.git` link to nothing");
+        fs::remove_file(&dot_git)?;
+        // What Git requires of a repository directory, and no more.
+        fs::create_dir_all(dot_git.join("objects"))?;
+        fs::create_dir_all(dot_git.join("refs"))?;
+        fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n")?;
         ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        fs::remove_dir_all(&dot_git)?;
+        if let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&loose)? {
+            let out = Command::new(&git_bin)
+                .arg("-C")
+                .arg(&loose)
+                .args(["-c", "init.defaultBranch=main", "init", "-q"])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "git init: {}", String::from_utf8_lossy(&out.stderr));
+            ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        }
         let plain = workspace("ws")?;
         clear_search_dir_canonical_memo();
         let cfg = resolve_project_config_impl(&plain, false, true)?;
         ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        Ok(())
+    }
+
+    /// `git_search_stops_at` answers as Git's repository search does, read from the files alone:
+    /// a `.git` regular file ends it; a `.git` directory ends it only with a `HEAD` naming a
+    /// `refs/` ref or a commit, and `objects` and `refs` Git can enter, in the common directory
+    /// when a `commondir` names one; nothing else does. Where the reading is unsure it answers no:
+    /// a `HEAD` Git would reject (a form feed before the ref, which Git does not skip), an
+    /// `objects` that is a file, a `commondir` naming nothing.
+    #[test]
+    fn git_search_stops_only_where_git_takes_a_repository() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = Path::new("/tmp").join(format!(
+            "turbo-lake-git-stop-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&root)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
+        let mut n = 0;
+        let mut case = |setup: &dyn Fn(&Path) -> std::io::Result<()>| -> Result<bool> {
+            n += 1;
+            let dir = root.join(format!("case-{n}"));
+            fs::create_dir_all(&dir)?;
+            setup(&dir)?;
+            Ok(git_search_stops_at(&dir))
+        };
+        let repository = |dot_git: &Path, head: &[u8]| -> std::io::Result<()> {
+            fs::create_dir_all(dot_git.join("objects"))?;
+            fs::create_dir_all(dot_git.join("refs"))?;
+            fs::write(dot_git.join("HEAD"), head)
+        };
+        assert!(!case(&|_| Ok(()))?, "no `.git`");
+        assert!(!case(&|d| fs::create_dir(d.join(".git")))?, "an empty `.git` directory");
+        assert!(!case(&|d| symlink(d.join("nowhere"), d.join(".git")))?, "a `.git` link to nothing");
+        assert!(case(&|d| fs::write(d.join(".git"), "gitdir: ../elsewhere\n"))?, "a gitfile ends the search, valid or not");
+        assert!(case(&|d| repository(&d.join(".git"), b"ref: refs/heads/main\n"))?, "a repository directory");
+        assert!(case(&|d| repository(&d.join(".git"), b"ref:\t refs/heads/main\n"))?, "spaces and tabs after `ref:`");
+        assert!(case(&|d| repository(&d.join(".git"), "a".repeat(40).as_bytes()))?, "a detached HEAD");
+        assert!(!case(&|d| repository(&d.join(".git"), b"ref:\x0crefs/heads/main\n"))?, "a form feed Git does not skip");
+        assert!(!case(&|d| repository(&d.join(".git"), b"ref: heads/main\n"))?, "a ref outside `refs/`");
+        assert!(!case(&|d| repository(&d.join(".git"), b"nonsense\n"))?, "a HEAD naming nothing");
+        assert!(case(&|d| {
+            repository(&d.join(".git"), b"")?;
+            fs::remove_file(d.join(".git/HEAD"))?;
+            symlink("refs/heads/main", d.join(".git/HEAD"))
+        })?, "a HEAD link into `refs/`");
+        assert!(!case(&|d| {
+            repository(&d.join(".git"), b"")?;
+            fs::remove_file(d.join(".git/HEAD"))?;
+            symlink("elsewhere", d.join(".git/HEAD"))
+        })?, "a HEAD link elsewhere");
+        assert!(!case(&|d| {
+            repository(&d.join(".git"), b"ref: refs/heads/main\n")?;
+            fs::remove_dir(d.join(".git/objects"))?;
+            fs::write(d.join(".git/objects"), "")
+        })?, "an `objects` that is a file");
+        assert!(!case(&|d| {
+            repository(&d.join(".git"), b"ref: refs/heads/main\n")?;
+            fs::remove_dir(d.join(".git/refs"))
+        })?, "no `refs`");
+        let linked = |d: &Path, common: &str| -> std::io::Result<()> {
+            fs::create_dir_all(d.join("common/objects"))?;
+            fs::create_dir_all(d.join("common/refs"))?;
+            fs::create_dir_all(d.join(".git"))?;
+            fs::write(d.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+            fs::write(d.join(".git/commondir"), common)
+        };
+        assert!(case(&|d| linked(d, "../common\n"))?, "objects and refs in the directory `commondir` names");
+        assert!(!case(&|d| linked(d, "../missing\n"))?, "a `commondir` naming nothing");
+        // Git enters `objects` only with search permission; root has it everywhere.
+        // SAFETY: `geteuid` reads the process's effective user id and has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let no_entry = case(&|d| {
+                repository(&d.join(".git"), b"ref: refs/heads/main\n")?;
+                fs::set_permissions(d.join(".git/objects"), fs::Permissions::from_mode(0o600))
+            });
+            fs::set_permissions(root.join(format!("case-{n}/.git/objects")), fs::Permissions::from_mode(0o700))?;
+            assert!(!no_entry?, "an `objects` Git cannot enter");
+        }
         Ok(())
     }
 
