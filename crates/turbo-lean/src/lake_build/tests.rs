@@ -1489,6 +1489,47 @@ mod check_ownership {
         Ok(())
     }
 
+    /// A package whose config cannot be read keeps the default layout's native-library dir,
+    /// as its lean-lib dir does (`resolve_package_lean_lib_dir`). The spawn's manifest loop
+    /// and `.lake/packages` scan push this resolver's output alone, and the spawned env is
+    /// cached, so a fallback that dropped the dir would drop the package's native libraries
+    /// from every env served from that row. Cases: no config file, an unparsable one, and a
+    /// `configFile` the manifest names that is absent. Control: a readable config with its
+    /// own `buildDir` resolves under that root, so the cases take the fallback arm.
+    #[test]
+    fn ld_dirs_of_an_unreadable_package_config_fall_back_to_the_default_layout() -> Result<()> {
+        let root = crate::pack::tests::session_fixture_root()
+            .join(format!("ld-fallback-{}", pack::next_tmp_id()));
+        fs::create_dir_all(&root)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
+        let root = root.canonicalize()?;
+        let (absent, garbled, named, readable) =
+            (root.join("absent"), root.join("garbled"), root.join("named"), root.join("readable"));
+        for d in [&absent, &garbled, &named, &readable] {
+            fs::create_dir_all(d)?;
+        }
+        fs::write(garbled.join("lakefile.toml"), "name = = \"broken\n[[lean_lib\n")?;
+        fs::write(named.join("lakefile.toml"), "name = \"named\"\n[[lean_lib]]\nname = \"Named\"\n")?;
+        fs::write(
+            readable.join("lakefile.toml"),
+            "name = \"readable\"\nbuildDir = \"out\"\n[[lean_lib]]\nname = \"Readable\"\n",
+        )?;
+        for (pkg, config_file) in [(&absent, None), (&garbled, None), (&named, Some("missing.toml"))] {
+            assert_eq!(
+                crate::module_builder::resolve_package_ld_dirs(pkg, config_file),
+                vec![pkg.join(".lake/build/lib")],
+                "an unreadable config must keep the default layout's native-library dir: {}",
+                pkg.display()
+            );
+        }
+        assert!(
+            crate::module_builder::resolve_package_ld_dirs(&readable, None)
+                .contains(&readable.join("out/lib")),
+            "control: a readable config resolves under its own build root"
+        );
+        Ok(())
+    }
+
     /// The real serve half for toolchain-free tests: the project-entry validation, then the
     /// shared serve body (`finish_serve_untied`). A real hit also runs `check_cache_form`
     /// before and the toolchain sanitize between; this helper carries neither.
