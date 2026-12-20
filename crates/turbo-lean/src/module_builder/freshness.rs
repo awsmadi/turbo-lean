@@ -12267,19 +12267,118 @@ lean_lib Smoke where
     }
 
     /// Every gitlink in the repository around a `subDir` package still fails closed, including
-    /// one that a filter scoped to the package's own paths would admit.
+    /// one that a filter scoped to the package's own paths would admit. The gitlink listing is the
+    /// check that refuses: it lists exactly this gitlink, and `git status` sees a clean checkout,
+    /// so a status failure cannot stand in for it. The gitlink is refused whether or not its
+    /// directory exists on disk.
     #[cfg(unix)]
     #[test]
     fn subdir_pinned_package_any_gitlink_fails_closed() -> Result<()> {
-        let fx = subdir_pin_fixture("gitlink", false, true)?;
-        let (cfg, _) = subdir_pin_cfg(&fx, "lean");
+        for with_dir in [true, false] {
+            let fx = subdir_pin_fixture("gitlink", false, true)?;
+            if !with_dir {
+                fs::remove_dir(fx.repo.join("vendor/tests"))?;
+            }
+            let canon = fx.repo.canonicalize()?;
+            let (cfg, _) = subdir_pin_cfg(&fx, "lean");
+            assert!(
+                !package_gitlink_touches_lean(Path::new("vendor/tests"), &cfg.dep_pkgs[0]),
+                "control: a package-scoped gitlink filter would admit this gitlink"
+            );
+            let mut listed = Vec::new();
+            crate::trusted_tools::reject_gitlinks_readonly(
+                &canon,
+                &[fx.rev.as_str()],
+                Path::new("."),
+                |rel| {
+                    listed.push(rel.to_path_buf());
+                    false
+                },
+            )?;
+            assert!(
+                !listed.is_empty() && listed.iter().all(|p| p == Path::new("vendor/tests")),
+                "control: the gitlink listing runs and sees only this gitlink: {listed:?}"
+            );
+            let refusal = crate::trusted_tools::reject_gitlinks_readonly(
+                &canon,
+                &[fx.rev.as_str()],
+                Path::new("."),
+                |_| true,
+            )
+            .expect_err("the gitlink listing must refuse the gitlink");
+            assert!(format!("{refusal:#}").contains("vendor/tests"), "{refusal:#}");
+            if with_dir {
+                let mut st = crate::trusted_tools::git_readonly_checkout(&canon)?;
+                let out = st
+                    .args([
+                        "--no-optional-locks",
+                        "-C",
+                        &canon.to_string_lossy(),
+                        "status",
+                        "--porcelain",
+                        "-z",
+                        "-uall",
+                        crate::trusted_tools::NO_SUBMODULES,
+                    ])
+                    .output()?;
+                assert!(
+                    out.status.success() && out.stdout.is_empty(),
+                    "control: git status sees a clean checkout: {}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+            }
+            assert!(
+                !subdir_pin_verdict(&fx, "lean"),
+                "a gitlink anywhere in the subDir package's repository must fail closed \
+                 (gitlink directory on disk: {with_dir})"
+            );
+        }
+        Ok(())
+    }
+
+    /// The exemption follows the package's own `buildDir`. With `buildDir = "out"`, untracked
+    /// outputs under `<subDir>/out` pass, while the same file under the default `.lake/build`
+    /// and a `.lean` file under `out` do not.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_exemption_follows_a_custom_build_dir() -> Result<()> {
+        for (rel, clean) in [
+            ("lean/out/lib/lean/PlainLib.olean", true),
+            ("lean/.lake/build/lib/lean/PlainLib.olean", false),
+            ("lean/out/lib/lean/Gen.lean", false),
+        ] {
+            let fx = subdir_pin_fixture("build_dir", false, false)?;
+            let path = fx.repo.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, b"artifact")?;
+            assert_eq!(
+                subdir_pin_verdict_with(&fx, "lean", |cfg| {
+                    cfg.dep_pkgs[0].build_dir = PathBuf::from("out")
+                }),
+                clean,
+                "untracked {rel} with buildDir = \"out\""
+            );
+        }
+        Ok(())
+    }
+
+    /// With no resolved config for the `subDir` package nothing is exempt: the package at its pin
+    /// is clean while unbuilt, and its build outputs make the pin dirty.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_without_a_config_exempts_nothing() -> Result<()> {
+        let unbuilt = subdir_pin_fixture("no_cfg_unbuilt", false, false)?;
         assert!(
-            !package_gitlink_touches_lean(Path::new("vendor/tests"), &cfg.dep_pkgs[0]),
-            "control: a package-scoped gitlink filter would admit this gitlink"
+            subdir_pin_verdict_with(&unbuilt, "lean", |cfg| cfg.dep_pkgs.clear()),
+            "control: without a config an unbuilt subDir package at its pin is clean"
         );
+        let built = subdir_pin_fixture("no_cfg_built", false, false)?;
+        let out = built.repo.join("lean/.lake/build/lib/lean");
+        fs::create_dir_all(&out)?;
+        fs::write(out.join("PlainLib.olean"), b"artifact")?;
         assert!(
-            !subdir_pin_verdict(&fx, "lean"),
-            "a gitlink anywhere in the subDir package's repository must fail closed"
+            !subdir_pin_verdict_with(&built, "lean", |cfg| cfg.dep_pkgs.clear()),
+            "without a config the default build dir is not exempt"
         );
         Ok(())
     }
