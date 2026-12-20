@@ -7463,7 +7463,7 @@ fn allow_sorry_file_arm_audit_route_keeps_a_reached_refusal() {
 #[test]
 fn allow_sorry_file_arm_certifies_only_the_text_it_checked() -> Result<()> {
     use super::single_decl::{build_cone_scoped_decl_audit_source, decl_certifiable};
-    use super::single_file::CONE_OVERRIDE_FOR_TESTS;
+    use super::single_file::{CONE_OVERRIDE_FOR_TESTS, CONE_OVERRIDE_READS};
     let fixture_root = session_fixture_root();
     let _guard = crate::pack::tests::env_test_lock()
         .lock()
@@ -7516,6 +7516,7 @@ fn allow_sorry_file_arm_certifies_only_the_text_it_checked() -> Result<()> {
         CONE_OVERRIDE_FOR_TESTS.with(|o| {
             *o.borrow_mut() = Some(("gap_user".to_string(), missed_cone.to_string()));
         });
+        CONE_OVERRIDE_READS.with(|n| n.set(0));
         let mut check_file = |file: &Path| {
             run_check_command_inner(
                 &mut store,
@@ -7533,6 +7534,13 @@ fn allow_sorry_file_arm_certifies_only_the_text_it_checked() -> Result<()> {
             )
         };
         let first = check_file(&gap_file)?;
+        // The override is what the cell tests: without it gap_user is judged on its real cone,
+        // which is not certifiable, and every count below reads the same. So the cell first
+        // proves the arm read it, on this thread.
+        assert!(
+            CONE_OVERRIDE_READS.with(|n| n.get()) >= 1,
+            "the file arm judged gap_user on the override's cone: {first}"
+        );
         assert_eq!(first["status"], "verified_modulo_sorry", "{first}");
         assert_eq!(
             first["clean_shards_cached"], 1,
@@ -7540,7 +7548,11 @@ fn allow_sorry_file_arm_certifies_only_the_text_it_checked() -> Result<()> {
         );
         let unstored = first["uncertified_verified"].as_u64().unwrap_or(0)
             + first["policy_verified"].as_u64().unwrap_or(0);
-        assert_eq!(unstored, 2, "gap_bad and gap_user verify, unstored: {first}");
+        assert_eq!(
+            unstored, 2,
+            "gap_bad and gap_user verify, unstored (uncertified {}, policy {}): {first}",
+            first["uncertified_verified"], first["policy_verified"]
+        );
         let second = check_file(&gap_file)?;
         assert_eq!(second["shard_hits"], 1, "only the sibling's receipt serves: {second}");
         drop(check_file);
@@ -7612,16 +7624,30 @@ fn allow_sorry_decl_arm_routes_an_in_file_non_exempt_sorry_as_sorry_caused() -> 
         proj.join("lakefile.toml"),
         "name = \"non_exempt_pkg\"\ndefaultTargets = [\"Mod\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
     )?;
-    let cases: [(&str, &str, &str); 3] = [
-        ("Mod/BySorry.lean", "theorem dep_bs : 1 = 1 := by sorry\ntheorem uses_bs : 1 = 1 := dep_bs\n", "uses_bs"),
-        ("Mod/Admit.lean", "theorem dep_ad : 1 = 1 := by admit\ntheorem uses_ad : 1 = 1 := dep_ad\n", "uses_ad"),
+    // The fourth field is the theorem whose own text holds the sorry, which the file entrance
+    // attributes by name; for the termination proof, whether the def is a shard of its own is
+    // the splitter's call, so the file entrance is held only to attributing some decl.
+    let cases: [(&str, &str, &str, Option<&str>); 3] = [
+        (
+            "Mod/BySorry.lean",
+            "theorem dep_bs : 1 = 1 := by sorry\ntheorem uses_bs : 1 = 1 := dep_bs\n",
+            "uses_bs",
+            Some("dep_bs"),
+        ),
+        (
+            "Mod/Admit.lean",
+            "theorem dep_ad : 1 = 1 := by admit\ntheorem uses_ad : 1 = 1 := dep_ad\n",
+            "uses_ad",
+            Some("dep_ad"),
+        ),
         (
             "Mod/WfSorry.lean",
             "def wfF : Nat → Nat\n  | 0 => 0\n  | n + 1 => wfF n\ntermination_by n => n\ndecreasing_by sorry\ntheorem uses_wf : wfF 0 = wfF 0 := rfl\n",
             "uses_wf",
+            None,
         ),
     ];
-    for (rel, src, _) in &cases {
+    for (rel, src, _, _) in &cases {
         fs::write(proj.join(rel), src)?;
     }
     let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
@@ -7635,7 +7661,7 @@ fn allow_sorry_decl_arm_routes_an_in_file_non_exempt_sorry_as_sorry_caused() -> 
         return Ok(());
     }
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-        for (rel, _, decl) in &cases {
+        for (rel, _, decl, holder) in &cases {
             let file = proj.join(rel);
             let out = run_check_command_inner(
                 &mut store,
@@ -7670,7 +7696,20 @@ fn allow_sorry_decl_arm_routes_an_in_file_non_exempt_sorry_as_sorry_caused() -> 
                 true,
             )?;
             assert_eq!(whole["status"], "verified_modulo_sorry", "{decl}, file entrance: {whole}");
-            assert_eq!(whole["used_sorry"], true, "{decl}, file entrance: {whole}");
+            // `used_sorry` starts from the file's own hygiene here, so it reads true whatever
+            // the arm decided; the sorry's attribution is what the arm decided.
+            let named: Vec<&str> = whole["sorry_decls"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            assert!(!named.is_empty(), "{decl}, file entrance: a decl holds the sorry: {whole}");
+            assert_eq!(whole["sorry_count"], named.len(), "{decl}, file entrance: {whole}");
+            if let Some(holder) = holder {
+                assert!(
+                    named.iter().any(|d| d == holder || d.ends_with(&format!(".{holder}"))),
+                    "{decl}, file entrance: the sorry is attributed to `{holder}`: {whole}"
+                );
+            }
         }
         Ok(())
     }));

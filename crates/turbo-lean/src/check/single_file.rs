@@ -85,6 +85,9 @@ thread_local! {
     /// standing for a cone the builder's heuristic got wrong.
     pub(super) static CONE_OVERRIDE_FOR_TESTS: std::cell::RefCell<Option<(String, String)>> =
         const { std::cell::RefCell::new(None) };
+    /// How many times the override above stood in for the cone builder on this thread, so a
+    /// test proves its override was read (an arm run on another thread never reads it).
+    pub(super) static CONE_OVERRIDE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The cone a shard of a file that is not clean for certification is judged on
@@ -99,6 +102,7 @@ fn shard_cone_source(src: &str, shard: &splitter::TheoremShard) -> String {
                 .map(|(_, cone)| cone.clone())
         });
         if let Some(cone) = over {
+            CONE_OVERRIDE_READS.with(|n| n.set(n.get() + 1));
             return cone;
         }
     }
