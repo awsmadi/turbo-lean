@@ -9789,6 +9789,15 @@ fn source_declares_top_level_main(src: &str) -> bool {
 /// the number of distinct executables, not the number of their importers. A
 /// module whose own closure reaches two `main`s runs alone. Imports are read
 /// from the local sources in `source_paths` only.
+///
+/// The grouping assumes the modules of one batch store no two different
+/// constants of one name, and it does not check that: `main` is the only name it
+/// keeps apart. Two importers of one executable, like two modules that reach no
+/// `main` (which always shared a batch), may each declare a same-named
+/// definition, and an environment loading both is refused, by Lean's import and
+/// by con-leche's merge alike. Each caller handles that refusal: the statement
+/// dump splits on it, and the con-leche path checks each root of such a batch on
+/// its own (`verify_con_leche_batch_or_each_root`).
 fn partition_statement_dump_batches<V>(
     modules: &BTreeMap<String, V>,
     source_paths: &BTreeMap<String, PathBuf>,
@@ -9906,10 +9915,46 @@ enum ConLecheClosure<'a> {
     Bound(&'a crate::zygote::ClosureSnapshot),
 }
 
+/// Run `batch` through `run`, and when the run is refused only because two roots
+/// of the batch store different constants of one name
+/// ([`crate::kernel::is_con_leche_duplicate_constant_rejection`]), run each root
+/// of the batch on its own instead. That refusal is a fact about the grouping,
+/// not about any root: the roots are independent closures, and each per-root run
+/// still loads its root's whole closure, so a clash inside one closure, or any
+/// other rejection, still fails. Every root must then be accepted; the first
+/// downgrade a run reports is returned, as [`verify_root_partition`] does. A
+/// one-root batch, or any other error, passes through unchanged. The retry is
+/// per root, never a split of the batch into smaller groups.
+fn verify_con_leche_batch_or_each_root<T>(
+    batch: &[String],
+    mut run: impl FnMut(&[String]) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    match run(batch) {
+        Err(err) if batch.len() > 1 && crate::kernel::is_con_leche_duplicate_constant_rejection(&err) => {
+            eprintln!(
+                "[turbo-lean] con-leche refused batch {batch:?} only for a name two of its roots both declare; checking each root on its own"
+            );
+            let mut downgrade = None;
+            for root in batch {
+                let outcome = run(std::slice::from_ref(root))?;
+                if downgrade.is_none() {
+                    downgrade = outcome;
+                }
+            }
+            Ok(downgrade)
+        }
+        other => other,
+    }
+}
+
 /// Separate independent executables, never the imports within a root. Source
 /// analysis only chooses the grouping. Each run checks complete .olean closures
 /// against identical search paths, binary digest and original kernel policy.
-/// Never retry a rejected batch by splitting it.
+/// Never retry a rejected batch by splitting it: a rejection is a verdict about
+/// the closures it checked. The one rejection that is not is a name two roots of
+/// a batch both declare, which only the grouping put together; that batch is
+/// checked again root by root (`verify_con_leche_batch_or_each_root`), and every
+/// root must be accepted on its own.
 fn verify_con_leche_roots(
     cfg: &crate::module_builder::ProjectConfig,
     prov: &crate::kernel::KernelProvenance,
@@ -9930,13 +9975,27 @@ fn verify_con_leche_roots(
         }
         other => other,
     };
-    let result = verify_root_partition(roots, &batches, |batch| {
+    // A single batch over the live path that has to be checked root by root runs
+    // several invocations too, so the retries seal the root set first; the
+    // refused live run they replace counts for nothing.
+    let mut retry_seal: Option<crate::zygote::ClosureSnapshot> = None;
+    let mut runs = 0usize;
+    let mut run_batch = |batch: &[String]| -> Result<Option<crate::kernel::KernelProvenance>> {
+        runs += 1;
         // Each run reads the search path its own seal check just returned.
         let path = match closure {
             ConLecheClosure::Bound(snap) => {
                 crate::zygote::ensure_bound_audit_closure(snap, "con_leche_before_batch")?.0
             }
-            ConLecheClosure::Live(live_path) => live_path.to_owned(),
+            ConLecheClosure::Live(live_path) if runs == 1 => live_path.to_owned(),
+            ConLecheClosure::Live(live_path) => {
+                if retry_seal.is_none() {
+                    retry_seal =
+                        Some(crate::zygote::materialize_bound_audit_closure(cfg, roots, live_path)?);
+                }
+                let snap = retry_seal.as_ref().expect("sealed above");
+                crate::zygote::ensure_bound_audit_closure(snap, "con_leche_before_root")?.0
+            }
         };
         let paths: Vec<PathBuf> = std::env::split_paths(&path).collect();
         let label = format!("{context} {batch:?}");
@@ -9948,9 +10007,15 @@ fn verify_con_leche_roots(
                 Ok(Some(downgraded))
             }
         }
+    };
+    let result = verify_root_partition(roots, &batches, |batch| {
+        verify_con_leche_batch_or_each_root(batch, &mut run_batch)
     })?;
     if let ConLecheClosure::Bound(snap) = closure {
         crate::zygote::ensure_live_closure_matches_snapshot(snap, "con_leche_after_batches")?;
+    }
+    if let Some(snap) = &retry_seal {
+        crate::zygote::ensure_live_closure_matches_snapshot(snap, "con_leche_after_roots")?;
     }
     Ok(result)
 }
@@ -27100,6 +27165,100 @@ end ParityNs
         assert_eq!(fallback, Some("declined"));
         assert_eq!(verify_root_partition::<()>(&roots, &batches, |_| Ok(None))?, None);
         Ok(())
+    }
+
+    /// Two test modules that import one executable share a batch (the grouping by `main`), and
+    /// each declares a same-named definition. Con-leche's merge never lets two definitions share
+    /// a name, so checking that batch as one run refused a project whose roots each check on
+    /// their own. The batch is now checked again root by root: every root accepted accepts it; a
+    /// root rejected on its own still fails; and any other rejection of the batch, a decline
+    /// carrying the same text, or a one-root batch is never retried. The runner stands in for
+    /// con-leche and gives the error text `evaluate_con_leche_outcome` builds.
+    #[test]
+    fn con_leche_two_importers_of_one_main_are_checked_root_by_root() -> Result<()> {
+        use crate::kernel::{is_con_leche_duplicate_constant_rejection, CON_LECHE_DUPLICATE_CONSTANT_TEXT};
+        let dir = make_temp_test_dir("con_leche_two_importers");
+        let run = || -> Result<()> {
+            fs::create_dir_all(&dir)?;
+            let mut modules = BTreeMap::new();
+            let mut paths = BTreeMap::new();
+            for (m, src) in [
+                ("Main", "def main : IO Unit := pure ()\n"),
+                ("TestA", "import Main\ndef helper : Nat := 1\n"),
+                ("TestB", "import Main\ndef helper : Nat := 2\n"),
+            ] {
+                let p = dir.join(format!("{m}.lean"));
+                fs::write(&p, src)?;
+                modules.insert(m.to_string(), ());
+                paths.insert(m.to_string(), p);
+            }
+            let roots: Vec<String> = modules.keys().cloned().collect();
+            let batches = partition_statement_dump_batches(&modules, &paths);
+            assert_eq!(batches, vec![roots.clone()], "fixture: the importers of one main share a batch");
+            let rejected = |what: &str| {
+                anyhow::anyhow!(
+                    "`con-leche --verified` rejected ci-verify {roots:?} (exit 1): con-leche: invalid: olean:0: {what} (olean)"
+                )
+            };
+            let duplicate = format!("{CON_LECHE_DUPLICATE_CONSTANT_TEXT} helper");
+            let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+            // Con-leche's merge: a run whose roots both declare `helper` is refused.
+            let con_leche = |batch: &[String]| -> Result<Option<&'static str>> {
+                calls.borrow_mut().push(batch.to_vec());
+                if batch.iter().filter(|m| matches!(m.as_str(), "TestA" | "TestB")).count() > 1 {
+                    return Err(rejected(&duplicate));
+                }
+                Ok((batch == ["TestA"]).then_some("declined"))
+            };
+
+            // The exposure: one run per batch, with no retry, refuses the project.
+            let refused = verify_root_partition(&roots, &batches, con_leche).unwrap_err();
+            assert!(is_con_leche_duplicate_constant_rejection(&refused), "{refused:#}");
+            calls.borrow_mut().clear();
+            let outcome = verify_root_partition(&roots, &batches, |batch| {
+                verify_con_leche_batch_or_each_root(batch, con_leche)
+            })?;
+            assert_eq!(outcome, Some("declined"), "every root accepted; a root's downgrade stands");
+            let singles: Vec<Vec<String>> = roots.iter().map(|r| vec![r.clone()]).collect();
+            let mut expected = vec![roots.clone()];
+            expected.extend(singles);
+            assert_eq!(*calls.borrow(), expected, "the batch once, then each root on its own");
+
+            // A root rejected on its own still fails the batch.
+            let strict = |batch: &[String]| -> Result<Option<&'static str>> {
+                if batch.len() > 1 {
+                    return Err(rejected(&duplicate));
+                }
+                if batch == ["TestB"] {
+                    return Err(rejected("TestB.helper does not type-check"));
+                }
+                Ok(None)
+            };
+            let err = verify_root_partition(&roots, &batches, |batch| {
+                verify_con_leche_batch_or_each_root(batch, strict)
+            })
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("does not type-check"), "{err:#}");
+
+            // Never retried: another rejection, a decline with the same text, a one-root batch.
+            for (batch, err_text) in [
+                (roots.clone(), "`con-leche --verified` rejected ci-verify (exit 1): Main.main does not type-check"),
+                (roots.clone(), "`con-leche --verified` declined ci-verify (exit 2): two modules store different constants named helper"),
+                (vec!["TestA".to_string()], "`con-leche --verified` rejected ci-verify (exit 1): two modules store different constants named helper"),
+            ] {
+                calls.borrow_mut().clear();
+                let err = verify_con_leche_batch_or_each_root(&batch, |b| -> Result<Option<()>> {
+                    calls.borrow_mut().push(b.to_vec());
+                    Err(anyhow::anyhow!("{err_text}"))
+                })
+                .unwrap_err();
+                assert_eq!(calls.borrow().len(), 1, "not retried: {err:#}");
+            }
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 
     #[test]
