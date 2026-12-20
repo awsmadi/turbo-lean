@@ -185,8 +185,10 @@ impl DirectoryReceipts {
 /// (counted as `contract_violations`) reads `partial`; a policy-gated file (a kernel-gate
 /// deferral or a sub-run's own policy pairing) reads (false, not_due), the per-file
 /// signature; otherwise the run stored what it owed or owed nothing. The bool is true only
-/// when a repeat directory run finds every verify this one made. Writes the counts beside
-/// the state and returns what it decided.
+/// when a repeat directory run finds every verify this one made. Writes three counts beside
+/// the state: `policy_gated_unpersisted` always, and `remote_unmirrored` and
+/// `contract_violations` only when nonzero, so a reader takes an absent key as 0. Returns
+/// what it decided.
 pub(super) fn note_directory_receipts(
     out_json: &mut serde_json::Value,
     whole: &WholeRunsPersistence,

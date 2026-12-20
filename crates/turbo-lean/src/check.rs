@@ -1099,11 +1099,14 @@ pub(crate) fn run_check_command_inner(
                             &search_paths,
                             &mod_spec.module_name,
                         );
-                        // The verifier takes the provenance mutably but writes only its
+                        // The verifier takes the provenance mutably. Today it writes only its
                         // `export` field, which `KernelProvenance::insert_json_fields` does
-                        // not read, so the provenance fields the summary already carries stay
-                        // true (the ConLeche arm above re-inserts them because its downgrade
-                        // replaces the provenance whole).
+                        // not read, so the re-insert below changes nothing; it is there so
+                        // the summary keeps describing the provenance the publish runs under
+                        // if the verifier ever writes a field the summary carries (the
+                        // ConLeche arm above re-inserts for the same reason, after its
+                        // downgrade replaces the provenance whole).
+                        kernel_prov.insert_json_fields(&mut out_json);
                         publish_deferred_after_alien_verdict(
                             store,
                             &toolchain,
@@ -1593,15 +1596,20 @@ fn receipts_outcome(
     receipts_outcome_by_class(owed && policy_stores, owed && !policy_stores, degraded)
 }
 
-/// [`receipts_outcome`] for an arm that reads its own publishes back. `left_unpublished`
-/// is set when a verify the gate expected to store left no row the next run's lookup
-/// serves: no lease was granted for its key, the lease-backed write wrote nothing, or the
-/// row it wrote fails the lookup's own test (`rows_lookup_would_not_serve`). That turns a
-/// gate's `stored` into `partial`; every other state stands, since it already claims no
-/// store. The first two causes are belts (only a degrade-marked key goes without a lease,
-/// only a marked lease writes nothing, and both arms skip their publishes on a degrade).
-/// The third is live in the whole-file arm: a file that is neither eligible for sharding
-/// nor in ambiguous scope gets a row its lookup has no kernel type hash to serve.
+/// [`receipts_outcome`] for an arm that knows whether its publishes left the next run a
+/// row to serve. `left_unpublished` is set when a verify the gate expected to store left
+/// no row the next run's lookup serves: no lease was granted for its key, the lease-backed
+/// write wrote nothing, the row it wrote fails the lookup's own test
+/// (`rows_lookup_would_not_serve`), or the receipt was minted for a key the lookup has no
+/// kernel type hash for. That turns a gate's `stored` into `partial`; every other state
+/// stands, since it already claims no store. The first two causes are belts (only a
+/// degrade-marked key goes without a lease, only a marked lease writes nothing, and both
+/// lease-publishing arms skip their publishes on a degrade). The third is live in the
+/// whole-file arm: a file that is neither eligible for sharding nor in ambiguous scope gets
+/// a row its lookup has no kernel type hash to serve. The fourth is the parallel and
+/// sharded modulo-sorry arms' fold over their mints (`single_file::publish_parallel_verified`,
+/// `single_file::publish_sharded_clean_receipts`), a belt no input reaches today: both arms
+/// run only once every shard key has its hash.
 fn receipts_outcome_after_publish(
     owed: bool,
     policy_stores: bool,

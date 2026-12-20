@@ -5359,8 +5359,17 @@ pub fn run_ci_verify_command(
             // staging first would put CAS bytes on disk that the publisher then refuses.
             // The test reads the FINAL key: the con-leche fallback above can rewrite it
             // after the acquire, and the up-to-date entry never acquires at all. It is a
-            // belt no current ci-verify key reaches: `ci_verify_persists_under` says why.
-            if ci_verify_persists_under(&action_key)
+            // belt no current ci-verify key reaches (`ci_verify_persists_under` says why), so
+            // a key that does reach it fails a debug assertion, and otherwise says on stderr
+            // that this run verified and persisted nothing.
+            let persists = ci_verify_persists_under(&action_key);
+            debug_assert!(persists, "a ci-verify action key carries the degrade marker");
+            if !persists {
+                eprintln!(
+                    "[turbo-lean] ci-verify: the action key carries the degrade marker; verified, nothing persisted"
+                );
+            }
+            if persists
                 && !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir)
             {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;

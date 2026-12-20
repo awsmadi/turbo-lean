@@ -1670,8 +1670,8 @@ fn test_untrusted_cut_replay_marked_key_stores_nothing() {
         "the replay's hit probe finds nothing under the marked key"
     );
     // Store-is-alive control through the same fixture, isolating the marker as the only
-    // variable: the same cut keyed over the same import digest with the marker and tag
-    // stripped (`fixture-nonce`) verifies once and stores, so a repeat replay serves a HIT.
+    // variable: the same cut keyed over a fresh, unmarked import digest (`fixture-nonce`)
+    // verifies once and stores, so a repeat replay serves a HIT.
     // The skip above was the key's marker, not a dead store and not the other imports.
     let unmarked_import = "fixture-nonce".to_string();
     let control_items: Vec<_> = shards[..1]
