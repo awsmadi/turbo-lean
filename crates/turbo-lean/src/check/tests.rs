@@ -8002,7 +8002,8 @@ fn allow_sorry_unaudited_reason_names_the_true_cause() {
 fn allow_sorry_names_a_non_sorry_blocker_whatever_the_cause() {
     use super::single_decl::{
         allow_sorry_unaudited_reason, allow_sorry_decl_answer, cone_hygiene, decl_certifiable,
-        file_not_certifiable_items, ModuloOutcome as M, StrictOutcome as S, UnauditedReason as R,
+        file_not_certifiable_items, not_certifiable_items_text, ModuloOutcome as M, StrictOutcome as S,
+        UnauditedReason as R,
     };
     let blocked_src = concat!(
         "def implG (n : Nat) : Nat := n\n",
@@ -8028,6 +8029,13 @@ fn allow_sorry_names_a_non_sorry_blocker_whatever_the_cause() {
     let sorry_only = crate::splitter::split_lean_source("theorem lemS : 1 = 1 := sorry\n", &[]).hygiene;
     assert!(sorry_only.is_clean_modulo_sorry(), "control: a sorry alone blocks nothing else");
     assert_eq!(file_not_certifiable_items(&sorry_only), None, "a file clean modulo sorry names no items");
+    // The text both arms print: the items, or the hygiene gate's own words for an empty list,
+    // never an empty field.
+    assert_eq!(not_certifiable_items_text(&items), items.join(", "));
+    assert_eq!(
+        not_certifiable_items_text(&[]),
+        "file contains forbidden axioms or checking-weakening options"
+    );
 
     // One reading of the cone for both sites.
     let commented = "-- a sorry in a comment\ntheorem t : True := trivial\n";

@@ -670,11 +670,7 @@ pub(super) fn check_single_file(
             anyhow::bail!(
                 "Soundness hygiene violation in {}: {}",
                 file.display(),
-                if items.is_empty() {
-                    "file contains forbidden axioms or checking-weakening options".to_string()
-                } else {
-                    items.join(", ")
-                }
+                super::single_decl::not_certifiable_items_text(&items)
             );
         }
         if !split.has_ambiguous_scope && misses == 0 && split.hygiene.is_clean_for_certification() && !split.shards.is_empty() {

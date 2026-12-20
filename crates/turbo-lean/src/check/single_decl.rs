@@ -3896,7 +3896,20 @@ pub(super) fn cone_hygiene(cone_src: &str) -> splitter::HygieneReport {
 /// `None` when the file is clean modulo sorry. A cone sorry named as the cause beside such an
 /// item does not hide the item. Pinned by `allow_sorry_names_a_non_sorry_blocker_whatever_the_cause`.
 pub(super) fn file_not_certifiable_items(file: &splitter::HygieneReport) -> Option<Vec<String>> {
-    (!file.is_clean_modulo_sorry()).then(|| file.disallowed_items_modulo_sorry())
+    // One read of the list: `is_clean_modulo_sorry` is its emptiness, so a second read could
+    // only disagree if the axiom policy changed between them.
+    let items = file.disallowed_items_modulo_sorry();
+    (!items.is_empty()).then_some(items)
+}
+
+/// A file's non-sorry blockers as text, in both arms: the items, or the hygiene gate's own
+/// words when the list names none, so a line never reads "not certifiable: , N ms".
+pub(super) fn not_certifiable_items_text(items: &[String]) -> String {
+    if items.is_empty() {
+        "file contains forbidden axioms or checking-weakening options".to_string()
+    } else {
+        items.join(", ")
+    }
 }
 
 /// What the strict check of an `--allow-sorry` decl reached.
@@ -4936,11 +4949,11 @@ pub(super) fn check_single_decl(
         );
         crate::phase_timing::record_active_span_since("elaboration", elab_started);
         if emit_stdout {
-            let blockers = not_certifiable_items.as_deref().map(|items| items.join(", ")).unwrap_or_default();
-            let also_blocked = if blockers.is_empty() {
-                String::new()
-            } else {
+            let blockers = not_certifiable_items_text(not_certifiable_items.as_deref().unwrap_or_default());
+            let also_blocked = if not_certifiable_items.is_some() {
                 format!("; the file is also not certifiable: {blockers}")
+            } else {
+                String::new()
             };
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
