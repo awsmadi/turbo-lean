@@ -705,6 +705,8 @@ impl PrClassificationAccum {
 /// classify write): a row whose dep list or split carries the degrade marker
 /// (`split_row_degraded`) gets no entry, so each writer's len-equality gate skips the whole
 /// write and no map ever holds a degraded entry. There is no unchecked builder to bypass it.
+/// The warm rebuild also drops a row with a marked dep list before its split work, the list
+/// half of this same predicate, so a row it drops early is one this skip would drop.
 ///
 /// The skip matters for both halves. An entry whose dep list is marked could never serve
 /// (the list's belt entry is unique to one call, so the read path's dep check fails). But
@@ -1108,6 +1110,15 @@ pub(crate) fn warm_git_head_tree_cache(
                                 crate::lake_build::compute_imported_olean_interface_hashes(
                                     bs, canon_dir, None,
                                 );
+                            // A marked dep list makes the row degraded whatever its split
+                            // says (`split_row_degraded` ORs the list in), so the builder
+                            // below would leave it out: skip the split work for it first.
+                            // In a degraded env every file's list is marked, so the warm
+                            // costs the dep hashes alone. The builder stays the one place
+                            // an entry is made.
+                            if crate::lake_build::list_degrade_reason(&dep_hashes).is_some() {
+                                return None;
+                            }
                             let (sp, matches_worktree): (
                                 std::borrow::Cow<'_, splitter::SplitResult>,
                                 bool,
