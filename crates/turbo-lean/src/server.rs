@@ -609,6 +609,60 @@ mod tests {
         }
     }
 
+    /// The bytes the forwarder writes are what the peek reads: a body built by
+    /// `mcp_forward_body` (the forwarder's own helper; the forwarder is compiled out of
+    /// tests) and serialized as the wire sees it installs that body's tags, filtered to the
+    /// policy keys, for a trusted `/mcp` caller. The peek is all-or-nothing, so a client-side
+    /// change to the field's type or encoding would install the empty policy on every
+    /// forwarded request with only a once-per-process warning; this test fails on such a
+    /// change.
+    #[test]
+    fn the_forwarded_policy_tags_are_what_the_peek_installs() {
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                crate::zygote::clear_inbound_policy();
+            }
+        }
+        let request_key = crate::zygote::REQUEST_POLICY_KEYS[0];
+        let runtime_key = crate::zygote::MCP_RUNTIME_POLICY_KEYS[0];
+        // The forwarder's policy read prefers this thread's installed policy over the
+        // process env, so this map fixes the body and no ambient variable reaches it.
+        let _clear = ClearOnDrop;
+        crate::zygote::set_inbound_policy(std::collections::BTreeMap::from([
+            (request_key.to_string(), "A.b".to_string()),
+            (runtime_key.to_string(), "1".to_string()),
+            ("not_a_policy_key".to_string(), "x".to_string()),
+        ]));
+        let forward = crate::zygote::mcp_forward_body(
+            &serde_json::json!({"method": "tools/list", "timeout_ms": 7}),
+            None,
+            std::path::PathBuf::from("/c"),
+            crate::zygote::McpCallerCarry {
+                caller_cwd: std::path::PathBuf::from("/x"),
+                lean_path: None,
+                ld_library_path: None,
+                lean_stack_size_kb: None,
+            },
+        );
+        let wire = serde_json::to_vec(&forward).expect("the forwarded body serializes");
+        let mut expected = forward.policy_tags.clone();
+        expected.retain(|key, _| {
+            crate::zygote::REQUEST_POLICY_KEYS.contains(&key.as_str())
+                || crate::zygote::MCP_RUNTIME_POLICY_KEYS.contains(&key.as_str())
+        });
+        assert!(
+            expected.get(request_key).map(String::as_str) == Some("A.b")
+                && expected.get(runtime_key).map(String::as_str) == Some("1"),
+            "precondition: the body carries the installed tags: {expected:?}"
+        );
+        assert_eq!(
+            super::inbound_policy_from_body(&wire, true, "/mcp"),
+            Some(expected),
+            "the peek must install the forwarded body's own tags, filtered to the policy keys"
+        );
+    }
+
     #[test]
     fn request_axiom_policy_ignores_ambient_env_when_inbound_policy_is_set() {
         let _env_guard = crate::pack::tests::env_test_lock()
