@@ -1100,13 +1100,16 @@ fn begin_bulk_write<'a>(
     write_tx(conn)
 }
 
-/// The one rule every action publisher applies before its upsert: a TRUSTED publish drops
-/// `action_key`'s attestations when they no longer describe the row it replaces, because
-/// the row was not trusted (an earlier run's claims about outputs this publish replaces) or
-/// its output manifest differs from `manifest_hash`. The native-peer borrow check reads a
-/// `module_full` row's attestations and joins them by action key alone, so a claim left
-/// over changed outputs would vouch for blobs it never saw. A trusted republish of the same
-/// outputs keeps them.
+/// The one rule every action publisher applies before its upsert: a TRUSTED publish keeps
+/// only the attestations of `action_key` that describe the row it writes, a trusted row
+/// whose output manifest is `manifest_hash`. It drops them when the row it replaces was
+/// not trusted (an earlier run's claims about outputs this publish replaces), when that
+/// row's output manifest differs, and when no row is under them at all. The native-peer
+/// borrow check reads a `module_full` row's attestations and joins them by action key
+/// alone, so a claim left over changed outputs would vouch for blobs it never saw. A
+/// trusted republish of the same outputs keeps them. The foreign key from `attestations`
+/// to `actions` refuses a claim with no row and cascades a deleted row's claims, so the
+/// last case needs a writer that bypassed it; the predicate does not rely on that.
 ///
 /// It runs inside the publish transaction, before the upsert: afterwards the prior row is
 /// gone (SQLite's RETURNING yields only the new values). The transaction is IMMEDIATE, so
@@ -1124,8 +1127,8 @@ fn drop_stale_attestations_before_publish(
     }
     tx.execute(
         "DELETE FROM attestations WHERE action_key = ?1
-           AND EXISTS (SELECT 1 FROM actions WHERE action_key = ?1
-                         AND (trust_domain != 'trusted' OR output_manifest_hash IS NOT ?2))",
+           AND NOT EXISTS (SELECT 1 FROM actions WHERE action_key = ?1
+                             AND trust_domain = 'trusted' AND output_manifest_hash IS ?2)",
         params![action_key, manifest_hash],
     )?;
     Ok(())
@@ -9850,8 +9853,9 @@ mod tests {
 
     /// Only a trusted run attests a trusted row: an untrusted run's attestation for a
     /// trusted key is refused and writes nothing, and leaves the trusted run's claim as it
-    /// was. Controls: the trusted run attests its row, and an untrusted run still attests
-    /// its own untrusted row and a key with no row.
+    /// was. Controls: the trusted run attests its row, an untrusted run still attests its
+    /// own untrusted row, and a key with no row takes no claim from anyone (the foreign key
+    /// refuses it).
     #[test]
     fn an_untrusted_run_cannot_attest_a_trusted_row() -> Result<()> {
         let (dir, mut store) = tmp_store("untrusted_attestation_on_trusted_row")?;
@@ -9899,8 +9903,59 @@ mod tests {
         assert!(publish(&mut store, "guarded_untrusted", &untrusted_out, "untrusted:ci")?.published().is_some(), "precondition: the untrusted row lands");
         store.record_attestation("guarded_untrusted", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)?;
         assert_eq!(version(&store, "guarded_untrusted")?.as_deref(), Some("untrusted"), "control: an untrusted run attests its own row");
-        store.record_attestation("guarded_no_row", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)?;
-        assert_eq!(version(&store, "guarded_no_row")?.as_deref(), Some("untrusted"), "control: a key with no row");
+        let no_row = store
+            .record_attestation("guarded_no_row", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)
+            .expect_err("a claim about a key with no row");
+        assert!(format!("{no_row:#}").contains("FOREIGN KEY constraint failed"), "{no_row:#}");
+        assert_eq!(version(&store, "guarded_no_row")?, None, "control: a key with no row takes no claim");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A trusted publish keeps only the claims that describe the row it writes, so a claim
+    /// with no action row under it does not survive onto a new trusted row of that key. The
+    /// foreign key refuses such a claim and cascades a deleted row's claims, so no store
+    /// path writes one; the test plants it with the key check off. Control: an orphan under
+    /// a key no publish touches stays, since only a publish of a key drops its claims.
+    #[test]
+    fn trusted_publish_drops_a_claim_that_has_no_row_under_it() -> Result<()> {
+        let (dir, mut store) = tmp_store("trusted_publish_orphan_claim")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let bytes = b"orphan-claim-trusted";
+        let out = BlobEntry {
+            rel_path: ".lake/build/lib/lean/A.olean".into(),
+            blob_hash: store.store_immutable_blob(bytes, "olean", "trusted", 0)?,
+            kind: "olean".into(),
+            size_bytes: bytes.len() as u64,
+        };
+        let claims = |st: &TurboStore, key: &str| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = ?1", [key], |r| r.get(0))?)
+        };
+        store.conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO attestations VALUES ('orphan_published','c','v','[]',NULL,0);
+             INSERT INTO attestations VALUES ('orphan_untouched','c','v','[]',NULL,0);
+             PRAGMA foreign_keys = ON;",
+        )?;
+        let fk: i64 = store.conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        assert_eq!(
+            (fk, claims(&store, "orphan_published")?, claims(&store, "orphan_untouched")?),
+            (1, 1, 1),
+            "precondition: both orphans are planted and the key check is back on"
+        );
+        assert!(
+            store
+                .publish_ingested_worktree_action(
+                    None, "orphan_published", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
+                    1, "trusted", 0, None,
+                )?
+                .published()
+                .is_some(),
+            "precondition: the trusted row lands"
+        );
+        assert_eq!(claims(&store, "orphan_untouched")?, 1, "control: a key no publish touched keeps its orphan");
+        assert_eq!(claims(&store, "orphan_published")?, 0, "a claim with no row under it must not survive onto the trusted row");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
