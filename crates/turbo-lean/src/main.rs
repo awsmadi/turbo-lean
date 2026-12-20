@@ -3196,6 +3196,25 @@ mod eval_gate_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The toolchain's own lib dir on the caller's path claims every root, and it is no
+    /// shadow: the claims check passes it, so the file reaches the import check (which
+    /// refuses here only because this toolchain holds no oleans).
+    #[test]
+    fn the_toolchain_lib_on_the_caller_path_is_no_shadow() {
+        let root = scratch("tc_on_path");
+        let tc = empty_toolchain(&root);
+        let tc_lib = root.join("tc/lib/lean");
+        std::fs::create_dir_all(tc_lib.join("Std")).unwrap();
+        let lp = tc_lib.to_str().unwrap().to_string();
+        let reason = gate(false, "import Lean\n", tc, move || Ok(Some(lp)))
+            .expect_err("an empty toolchain still refuses at the import check");
+        assert!(
+            reason.contains("is not a builtin of the resolved toolchain") && !reason.contains("claims"),
+            "the toolchain lib dir must pass the claims check: {reason}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_project_local_lean_module_gates_by_name() {
         let root = scratch("local_lean");
