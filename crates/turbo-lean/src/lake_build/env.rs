@@ -1110,23 +1110,20 @@ fn check_cache_form(map: &HashMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-/// A map proven to be in the cache form, the only thing `put_lake_env` accepts: the one
-/// real constructor is private to this module, whose two persisting tiers call it only on
-/// a map `check_cache_form` has just passed, so no caller can persist a served or
-/// hand-built map (the write side of `CachedLakeEnvRow`'s contract).
+/// A map proven to be in the cache form, the only thing `put_lake_env` accepts: its one
+/// real constructor runs `check_cache_form` itself, in every build, so no caller can
+/// persist a served or hand-built map (the write side of `CachedLakeEnvRow`'s contract).
 pub(crate) struct CacheFormLakeEnv(HashMap<String, String>);
 
 impl CacheFormLakeEnv {
-    /// Wraps a copy of `map`, which the calling tier has just run through
-    /// `check_cache_form`: the shm tier through `validated_lake_env`, the spawn tier
-    /// directly. The check is a pure function of the map, so running it again here could
-    /// never fail; debug builds still re-check, to catch a caller that skipped it.
-    fn already_checked(map: &HashMap<String, String>) -> Self {
-        debug_assert!(
-            check_cache_form(map).is_ok(),
-            "CacheFormLakeEnv minted from a map that skipped check_cache_form"
-        );
-        Self(map.clone())
+    /// Checks `map` and wraps a copy of it: checking and minting are one step. The check
+    /// is a pure pass over a small map, so a tier that already ran it (the shm promote,
+    /// through `validated_lake_env`; the spawn, which checks every spawn whether it
+    /// persists or not) pays a second cheap pass for the guarantee. The SQLite hit, which
+    /// serves without persisting, mints nothing and copies nothing.
+    fn check(map: &HashMap<String, String>) -> Result<Self> {
+        check_cache_form(map)?;
+        Ok(Self(map.clone()))
     }
     /// Test-only: wrap an arbitrary map, for planting deliberately bad rows.
     #[cfg(test)]
@@ -1208,11 +1205,11 @@ fn resolve_env_tiers(
             if !env_map.is_empty() {
                 // Validated before the SQLite copy, so a bad shm file never becomes a row.
                 // The nofollow staging read never follows a symlink planted at the shm name.
-                // The copy is inherent here: it persists while the map serves. The cache-form
-                // check ran once, inside `validated_lake_env`.
-                let promoted = validated_lake_env(env_map).map(|venv| {
-                    let cache_copy = CacheFormLakeEnv::already_checked(&venv.map);
-                    (venv, cache_copy)
+                // The copy is inherent here: it persists while the map serves, and minting it
+                // runs the cache-form check again (`CacheFormLakeEnv::check`).
+                let promoted = validated_lake_env(env_map).and_then(|venv| {
+                    let cache_copy = CacheFormLakeEnv::check(&venv.map)?;
+                    Ok((venv, cache_copy))
                 });
                 match promoted {
                     Ok((mut venv, cache_copy)) => {
@@ -1242,9 +1239,9 @@ fn resolve_env_tiers(
     let spawned = spawn_lake_env_with_pairs(canon_dir)?;
     check_cache_form(&spawned.map)?;
     // Served but never persisted when uncacheable (`SpawnedLakeEnv::cacheable`), so only a
-    // cacheable spawn pays for the copy it persists. The check above is this tier's one.
+    // cacheable spawn pays for the copy it persists, whose mint checks the map again.
     if spawned.cacheable {
-        let cache_copy = CacheFormLakeEnv::already_checked(&spawned.map);
+        let cache_copy = CacheFormLakeEnv::check(&spawned.map)?;
         if let Ok(bytes) = serde_json::to_vec(cache_copy.as_map()) {
             let _ = crate::shm_cache::atomic_write_shm(&shm_env_path, &bytes);
         }
@@ -2151,5 +2148,36 @@ mod slice1b_leanpath_tests {
         drop(cwd_guard);
         let _ = fs::remove_dir_all(&base);
         res
+    }
+}
+
+#[cfg(test)]
+mod cache_form_mint_tests {
+    use super::*;
+
+    /// The cache-form value is minted only by its check, in every build: a map the rule
+    /// refuses yields no `CacheFormLakeEnv`, so it cannot reach `put_lake_env`. Control: a
+    /// map in the cache form mints, and the value carries that map.
+    #[test]
+    fn a_map_the_cache_form_refuses_cannot_be_minted() {
+        let good: HashMap<String, String> = [
+            ("LEAN_PATH", "/cache-form/lib"),
+            ("LEAN_SRC_PATH", "/cache-form/src"),
+            ("LD_LIBRARY_PATH", ""),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let minted = CacheFormLakeEnv::check(&good).expect("control: a cache-form map mints");
+        assert_eq!(minted.as_map(), &good);
+        let mut foreign = good.clone();
+        foreign.insert("FOREIGN_VAR".to_string(), "x".to_string());
+        let mut relative = good.clone();
+        relative.insert("LEAN_PATH".to_string(), "rel/lib".to_string());
+        let mut missing = good.clone();
+        missing.remove("LEAN_SRC_PATH");
+        for (case, map) in [("a foreign key", foreign), ("a relative entry", relative), ("a missing variable", missing)] {
+            assert!(CacheFormLakeEnv::check(&map).is_err(), "{case} must not mint");
+        }
     }
 }
