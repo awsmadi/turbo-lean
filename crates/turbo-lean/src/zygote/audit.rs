@@ -4267,7 +4267,7 @@ fn run_audited_lean_shard_impl(
             // the same module. A run that ended without a verdict still gets the diagnostic
             // status beside its unfinished outcome, and a refusal gets the sorry report.
             let cert_out = run_audit(false)?;
-            match certifying_audit_outcome(Some(&cert_out), mod_names) {
+            match certifying_audit_outcome(&cert_out, mod_names) {
                 Ok(reply) => (reply, AuditCertification::Certified),
                 Err(outcome) => (
                     parse_audit_modules_reply(&run_audit(true)?, mod_names)?,
@@ -4343,15 +4343,12 @@ fn certifying_reply(out: &std::process::Output, mod_names: &[String]) -> Result<
 /// The certifying audit's outcome in `CertifyThenDiagnose`: its reply when it passed with no
 /// sorry reported, else whether it refused or never finished. A reply that says `ok` while
 /// naming sorry use is a refusal, the same belt the other certifying callers apply to a
-/// non-`--allow-sorry` reply: `ok` alone is not proof of no sorry. `cert_out` is `None` when
-/// the auditor did not run at all.
+/// non-`--allow-sorry` reply: `ok` alone is not proof of no sorry. A run that could not start
+/// never reaches here: its error returns from the caller with its budget hint.
 fn certifying_audit_outcome(
-    cert_out: Option<&std::process::Output>,
+    out: &std::process::Output,
     mod_names: &[String],
 ) -> std::result::Result<ZygoteAuditModulesReply, AuditCertification> {
-    let Some(out) = cert_out else {
-        return Err(AuditCertification::Unfinished);
-    };
     match parse_audit_modules_reply(out, mod_names) {
         Ok(reply) if !reply.used_sorry && reply.sorry_decls.is_empty() => Ok(reply),
         Ok(_) => Err(AuditCertification::Refused),
@@ -4500,8 +4497,8 @@ mod audited_shard_certify_gate_tests {
 
     /// The certifying run of `CertifyThenDiagnose`: only a pass that reports no sorry
     /// certifies. A pass that names sorry use is a refusal (`ok` alone is no proof of no
-    /// sorry), a reply with a verdict that rejects is a refusal, and a dead run or one that
-    /// never ran is unfinished.
+    /// sorry), a reply with a verdict that rejects is a refusal, and a dead run is
+    /// unfinished.
     #[cfg(unix)]
     #[test]
     fn the_certifying_run_passes_only_with_no_sorry_reported() {
@@ -4511,23 +4508,22 @@ mod audited_shard_certify_gate_tests {
             stderr: Vec::new(),
         };
         let mods = ["M".to_string()];
-        let outcome = |o: Option<&std::process::Output>| {
+        let outcome = |o: &std::process::Output| {
             certifying_audit_outcome(o, &mods).map(|r| r.audited)
         };
         let pass = r#"{"ok":true,"audited":["M"],"violations":[],"decls":["M.t"]}"#;
         assert_eq!(
-            outcome(Some(&out(0, pass))),
+            outcome(&out(0, pass)),
             Ok(Some(vec!["M".to_string()])),
             "control: a clean pass certifies and its reply is the status"
         );
         let names_sorry = r#"{"ok":true,"audited":["M"],"violations":[],"used_sorry":true}"#;
-        assert_eq!(outcome(Some(&out(0, names_sorry))), Err(AuditCertification::Refused));
+        assert_eq!(outcome(&out(0, names_sorry)), Err(AuditCertification::Refused));
         let lists_sorry = r#"{"ok":true,"audited":["M"],"violations":[],"sorry_decls":["M.t"]}"#;
-        assert_eq!(outcome(Some(&out(0, lists_sorry))), Err(AuditCertification::Refused));
+        assert_eq!(outcome(&out(0, lists_sorry)), Err(AuditCertification::Refused));
         let refused = r#"{"ok":false,"audited":["M"],"violations":["sorryAx"]}"#;
-        assert_eq!(outcome(Some(&out(1, refused))), Err(AuditCertification::Refused));
-        assert_eq!(outcome(Some(&out(137, ""))), Err(AuditCertification::Unfinished));
-        assert_eq!(outcome(None), Err(AuditCertification::Unfinished));
+        assert_eq!(outcome(&out(1, refused)), Err(AuditCertification::Refused));
+        assert_eq!(outcome(&out(137, "")), Err(AuditCertification::Unfinished));
     }
 
     /// The single `Certifying` run passes only with no sorry reported, the rule

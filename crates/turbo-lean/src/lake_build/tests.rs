@@ -2704,8 +2704,13 @@ mod check_ownership {
         std::os::unix::fs::symlink(&decoy, slice)?;
         assert!(slice.exists() && fs::symlink_metadata(slice)?.file_type().is_symlink(), "control: a symlink to a live file");
         // The decoy holds the bytes any writer would produce for this batch, so its bytes
-        // alone cannot show a write through the link; its inode, length and mtime can.
+        // alone cannot show a write through the link; its inode, length and mtime can. The
+        // mtime is backdated first, so a write through the link moves it even when that write
+        // lands within the filesystem's timestamp granularity of the decoy's own write.
+        let backdated = std::time::UNIX_EPOCH + std::time::Duration::from_secs(3600);
+        fs::File::options().write(true).open(&decoy)?.set_modified(backdated)?;
         let decoy_before = fs::symlink_metadata(&decoy)?;
+        assert_eq!(decoy_before.modified()?, backdated, "control: the decoy carries the backdated mtime");
         split_and_audit_with_hashes_cached(&store, &files)?;
         assert!(
             fs::symlink_metadata(slice)?.file_type().is_file(),
