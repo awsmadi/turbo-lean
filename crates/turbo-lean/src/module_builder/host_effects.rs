@@ -1922,9 +1922,12 @@ pub(crate) struct ModuleCompileEnv {
 impl ModuleCompileEnv {
     /// The request-thread resolve: the two search paths through the fallible builder (the
     /// lake-entry rule's named error propagates; the sentinel wrapper would drop it), and
-    /// the stack size through `from_paths`'s one rule. Callers whose search paths come
-    /// from elsewhere (the overlay builders) use `from_paths` with their own products.
-    pub(crate) fn resolve(cfg: &ProjectConfig, is_untrusted: bool) -> Result<Self> {
+    /// the stack size through `from_paths`'s one rule. The trust is the one `cfg` was
+    /// resolved under, read off it, so no caller can pair a config with another trust.
+    /// Callers whose search paths come from elsewhere (the overlay builders) use
+    /// `from_paths` with their own products.
+    pub(crate) fn resolve(cfg: &ProjectConfig) -> Result<Self> {
+        let is_untrusted = cfg.is_untrusted;
         let (lean_path, ld_library_path) = try_build_lean_search_path(cfg, is_untrusted)?;
         Ok(Self::from_paths(lean_path, ld_library_path, is_untrusted))
     }

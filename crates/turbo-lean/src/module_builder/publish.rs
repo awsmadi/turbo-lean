@@ -1014,7 +1014,7 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
     // Propagate the lake-entry rule's named error (the sentinel wrapper would drop it).
     // The incremental caller in pr_verify prints it before falling back to the full
     // rebuild; the snapshot-materialize caller fails its whole step with it.
-    let compile_env = crate::module_builder::ModuleCompileEnv::resolve(cfg, false)?;
+    let compile_env = crate::module_builder::ModuleCompileEnv::resolve(cfg)?;
     for mod_name in dirty_mods {
         let node = dag
             .nodes
@@ -6154,7 +6154,7 @@ fn build_project_modules_native_inner(
     // failure — or none at all, when every module is a CAS hit. ONE request-thread
     // resolve carries all three per-request values down the compile chain
     // (`ModuleCompileEnv`'s doc holds the pool-thread rule and the untrusted stack pin).
-    let compile_env = crate::module_builder::ModuleCompileEnv::resolve(&cfg, is_untrusted)?;
+    let compile_env = crate::module_builder::ModuleCompileEnv::resolve(&cfg)?;
     // From here on, trust is read back off the ENV (`compile_env.is_untrusted()`, the one
     // field the compile chain reads): the SHADOW makes every later use of the name read
     // that value, so the sandbox gate, the job cap and each worker arm key on what the
