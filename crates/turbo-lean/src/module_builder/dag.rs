@@ -9724,17 +9724,36 @@ fn off_revision_remedy(checkout: &Path, rev: &str) -> String {
     )
 }
 
+/// The trusted Git command the guard's two probes ask about the repository at `checkout/.git`:
+/// [`crate::trusted_tools::git`]'s isolation, the repository named directly with `--git-dir`
+/// (so Git never searches for one) and run from `/`. The dependency's own config can name a
+/// promisor remote or a transport, so the probe must not be able to fetch. That isolation
+/// already turns transports off (an empty `GIT_ALLOW_PROTOCOL`, which a repository's
+/// `protocol.<name>.allow` cannot widen, `protocol.allow=never` in `GIT_CONFIG_PARAMETERS`),
+/// lazy fetches (`GIT_NO_LAZY_FETCH`, with older Git used only on a repository that has nothing
+/// to fetch lazily) and replace refs; the variables are set again here so the property holds
+/// in this function whatever that isolation becomes. `GIT_CONFIG_PARAMETERS` is left as built,
+/// since it also neutralizes the repository's filters. `None` when trusted Git cannot be run.
+fn offline_checkout_git(checkout: &Path) -> Option<crate::trusted_tools::GitCommand> {
+    let mut git = crate::trusted_tools::git(checkout).ok()?;
+    git.env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("--git-dir")
+        .arg(checkout.join(".git"))
+        .current_dir("/");
+    Some(git)
+}
+
 /// The commit trusted Git reads at HEAD of the repository at `checkout/.git`, for a HEAD the
 /// no-exec reader ([`read_git_head_sha_no_exec`]) cannot resolve, such as a reftable
 /// repository, a symlinked `.git`, or a symbolic ref that names another. It asks what Lake asks
-/// (`rev-parse --verify HEAD`, `getHeadRevision?` at Lake 4.37), with the same isolation as
-/// [`checkout_lacks_commit`]. `None` when Git gives no commit id.
+/// (`rev-parse --verify HEAD`, `getHeadRevision?` at Lake 4.37), through
+/// [`offline_checkout_git`]. `None` when Git gives no commit id.
 fn checkout_head_by_git(checkout: &Path) -> Option<String> {
-    let mut git = crate::trusted_tools::git(checkout).ok()?;
-    git.arg("--git-dir")
-        .arg(checkout.join(".git"))
-        .args(["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD"])
-        .current_dir("/");
+    let mut git = offline_checkout_git(checkout)?;
+    git.args(["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD"]);
     let out = git.output().ok()?;
     let head = String::from_utf8(out.stdout).ok()?.trim().to_ascii_lowercase();
     (out.status.success() && matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit())).then_some(head)
@@ -9742,19 +9761,15 @@ fn checkout_head_by_git(checkout: &Path) -> Option<String> {
 
 /// Whether trusted Git, asked about the repository at `checkout/.git`, finds no commit `rev`
 /// there: `rev-parse --verify --quiet` exits 1. Any other answer, a failure to run Git or a
-/// repository Git cannot read included, is not "lacks", so the caller fails closed. The probe
-/// runs without transports, lazy fetches or replace refs, as Lake's Git does under
-/// [`apply_offline_lake_git_env`], and names the repository directly, so it never searches
-/// upward.
+/// repository Git cannot read included, is not "lacks", so the caller fails closed. It asks
+/// through [`offline_checkout_git`], so the question cannot start a fetch, and Git looks the
+/// commit up as Lake's Git does under [`apply_offline_lake_git_env`], ignoring replace refs.
 fn checkout_lacks_commit(checkout: &Path, rev: &str) -> bool {
-    let Ok(mut git) = crate::trusted_tools::git(checkout) else {
+    let Some(mut git) = offline_checkout_git(checkout) else {
         return false;
     };
-    git.arg("--git-dir")
-        .arg(checkout.join(".git"))
-        .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
-        .arg(format!("{rev}^{{commit}}"))
-        .current_dir("/");
+    git.args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+        .arg(format!("{rev}^{{commit}}"));
     git.output().is_ok_and(|out| out.status.code() == Some(1))
 }
 
@@ -17229,6 +17244,45 @@ mod tests {
                 && err.contains(&format!("the checkout is at {c1}")),
             "{err}"
         );
+        Ok(())
+    }
+
+    /// The guard's Git probe of a dependency's repository cannot start a fetch: its command
+    /// carries Git's transports off (an empty `GIT_ALLOW_PROTOCOL` and `protocol.allow=never`),
+    /// no lazy fetches and no replace refs, names the repository directly and runs from `/`. A
+    /// property pin, not a red-first proof: the trusted Git isolation beneath it sets the same
+    /// variables.
+    #[test]
+    fn offline_checkout_git_starts_no_fetch() -> Result<()> {
+        let dir = crate::pack::tests::session_fixture_root()
+            .join(format!("offline-probe-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&dir)? else {
+            return Ok(());
+        };
+        let git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
+        if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+            git_guard.set("TURBO_LEAN_GIT", &git_bin);
+        }
+        let cmd = offline_checkout_git(&dir).expect("trusted Git runs");
+        let env = |k: &str| {
+            cmd.get_envs()
+                .find(|(n, _)| *n == k)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(env("GIT_ALLOW_PROTOCOL").as_deref(), Some(""), "no transport is allowed");
+        assert_eq!(env("GIT_NO_LAZY_FETCH").as_deref(), Some("1"), "no lazy fetch");
+        assert_eq!(env("GIT_NO_REPLACE_OBJECTS").as_deref(), Some("1"), "no replace refs");
+        let params = env("GIT_CONFIG_PARAMETERS").unwrap_or_default();
+        assert!(params.contains("'protocol.allow'='never'"), "protocols are off in config too: {params}");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["--git-dir".to_string(), dir.join(".git").display().to_string()], "the repository is named directly");
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/")), "the probe runs from /");
         Ok(())
     }
 
