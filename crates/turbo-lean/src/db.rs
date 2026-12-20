@@ -10037,16 +10037,21 @@ mod tests {
     /// `?2 = 'local_unaudited'` fallback) is a different rule and does not count.
     ///
     /// Every statement is matched by its shape, not its layout (`sql_shape`): a copy written
-    /// across lines, or without spaces around `=` as other statements in this file are, is
-    /// caught as the one-line macro text is. Each span between two `"` is read, whatever the
-    /// quote parity, so a string literal is always one of them (SQL holds no `"`). Planted
-    /// copies in both layouts must be caught, and a planted domain-choice read must not.
+    /// across lines, with `\n` escapes in a one-line literal, with a line continuation, or
+    /// without spaces around `=` as other statements in this file are, is caught as the
+    /// one-line macro text is. Each span between two `"` is read, whatever the quote parity,
+    /// so a string literal is always one of them (SQL holds no `"`). Planted copies in each
+    /// layout must be caught, the escaped one written as its literal reads in source, and a
+    /// planted domain-choice read must not. Not caught: a copy assembled across two literals
+    /// with `concat!`.
     #[test]
     fn the_trusted_row_rule_is_written_once() {
-        // Whitespace runs read as one space, none around `=`, `!`, `<`, `>`, `(`, `)` or `,`,
-        // and a line continuation reads as a space.
+        // Whitespace runs read as one space, none around `=`, `!`, `<`, `>`, `(`, `)` or `,`;
+        // a line continuation and the escapes `\n`, `\t` and `\r`, as they read in source, read
+        // as spaces.
         fn sql_shape(s: &str) -> String {
-            let collapsed = s.replace("\\\n", " ").split_whitespace().collect::<Vec<_>>().join(" ");
+            let unescaped = s.replace("\\\n", " ").replace("\\n", " ").replace("\\t", " ").replace("\\r", " ");
+            let collapsed = unescaped.split_whitespace().collect::<Vec<_>>().join(" ");
             let tight = |c: char| "=!<>(),".contains(c);
             let chars: Vec<char> = collapsed.chars().collect();
             let mut out = String::with_capacity(collapsed.len());
@@ -10090,7 +10095,9 @@ mod tests {
 
         // Must-catch controls, assembled at run time so this text does not count: the upsert
         // rule and the read across lines with no spaces, a status-qualified read across
-        // lines, and a read with a line continuation. Must-not-catch: a domain-choice read.
+        // lines, a read with a line continuation, and a one-line literal with `\n` escapes as
+        // its text reads in source (each escape two characters). Must-not-catch: a
+        // domain-choice read.
         let planted = [
             src,
             "\nconst A: &str = \"ON CONFLICT DO UPDATE WHERE (actions.trust_",
@@ -10104,11 +10111,14 @@ mod tests {
             "\nconst D: &str = \"SELECT 1 FROM act",
             "ions WHERE action_key = ?1 \\\n    AND trust_",
             "domain = 'trusted')\";",
+            "\nconst F: &str = \"SELECT 1 FROM act",
+            "ions\\n    WHERE action_key = ?1\\n    AND trust_",
+            "domain = 'trusted')\";",
         ]
         .concat();
         assert_eq!(count(&planted, &admits), 2, "control: a multi-line upsert copy with no spaces is caught");
-        assert_eq!(count(&planted, &holds), 3, "control: multi-line and continued copies of the read are caught");
-        assert_eq!(reads_by_key(&planted), 4, "control: each planted trusted read by key is caught");
+        assert_eq!(count(&planted, &holds), 4, "control: multi-line, continued and escaped copies of the read are caught");
+        assert_eq!(reads_by_key(&planted), 5, "control: each planted trusted read by key is caught");
         let domain_choice = [
             src,
             "\nconst E: &str = \"SELECT d FROM act",
