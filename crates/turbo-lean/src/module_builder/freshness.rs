@@ -3105,13 +3105,17 @@ fn clean_pinned_git_checkout_in_scope(
         PinScope::Root(pkg) => (pkg, pkg),
         PinScope::SubDir { pkg, .. } => (pkg, None),
     };
+    // The key says whether a package config was given: without one nothing is exempt, so a
+    // verdict computed with a config (even one whose digest is empty) must not serve that call.
+    let pkg_tag = |pkg: Option<&PackageConfig>| match pkg {
+        Some(p) => format!("some:{}", p.config_digest),
+        None => "none".to_string(),
+    };
     let cfg_tag = match scope {
-        PinScope::Root(pkg) => pkg.map(|p| p.config_digest.clone()).unwrap_or_default(),
-        PinScope::SubDir { dir, pkg } => format!(
-            "\0subdir\0{}\0{}",
-            dir.to_string_lossy(),
-            pkg.map(|p| p.config_digest.as_str()).unwrap_or_default()
-        ),
+        PinScope::Root(pkg) => pkg_tag(pkg),
+        PinScope::SubDir { dir, pkg } => {
+            format!("\0subdir\0{}\0{}", dir.to_string_lossy(), pkg_tag(pkg))
+        }
     };
     let window = current_memo_window();
     let key = (
@@ -12128,7 +12132,18 @@ lean_lib Smoke where
 
     #[cfg(unix)]
     fn subdir_pin_verdict(fx: &SubdirPinFixture, sub: &str) -> bool {
-        let (cfg, pkg_root) = subdir_pin_cfg(fx, sub);
+        subdir_pin_verdict_with(fx, sub, |_| {})
+    }
+
+    /// `subdir_pin_verdict` with the workspace config changed by `tweak` first.
+    #[cfg(unix)]
+    fn subdir_pin_verdict_with(
+        fx: &SubdirPinFixture,
+        sub: &str,
+        tweak: impl FnOnce(&mut ProjectConfig),
+    ) -> bool {
+        let (mut cfg, pkg_root) = subdir_pin_cfg(fx, sub);
+        tweak(&mut cfg);
         is_clean_git_pinned_pkg(&cfg, false, "plainlib", "plainlib", &pkg_root)
     }
 
@@ -12309,6 +12324,46 @@ lean_lib Smoke where
         assert!(
             subdir_pin_verdict(&fx, "lean"),
             "a new memo window reads Git again"
+        );
+        Ok(())
+    }
+
+    /// One memo window, two callers: a verdict computed with the package's config (here one whose
+    /// digest is empty) exempts the build dir, so it must not be served to a caller with no config,
+    /// which exempts nothing. Checked for a `subDir` package and for a package at the root of its
+    /// checkout.
+    #[cfg(unix)]
+    #[test]
+    fn pin_memo_tells_no_package_config_from_an_empty_digest() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fx = subdir_pin_fixture("memo_key_subdir", false, false)?;
+        let out = fx.repo.join("lean/.lake/build/lib/lean");
+        fs::create_dir_all(&out)?;
+        fs::write(out.join("PlainLib.olean"), b"artifact")?;
+        assert!(
+            subdir_pin_verdict_with(&fx, "lean", |cfg| cfg.dep_pkgs[0].config_digest.clear()),
+            "control: with the package config the subDir build outputs are exempt"
+        );
+        assert!(
+            !subdir_pin_verdict_with(&fx, "lean", |cfg| cfg.dep_pkgs.clear()),
+            "with no package config the same subDir build outputs make the pin dirty"
+        );
+
+        let root = subdir_pin_fixture("memo_key_root", false, false)?;
+        let out = root.repo.join(".lake/build/lib/lean");
+        fs::create_dir_all(&out)?;
+        fs::write(out.join("Root.olean"), b"artifact")?;
+        let mut pkg = make_test_pkg(root.repo.clone(), Vec::new(), Vec::new());
+        pkg.config_digest.clear();
+        assert!(
+            is_clean_pinned_git_checkout(&root.repo, &root.rev, Some(&pkg)),
+            "control: with the package config the root build outputs are exempt"
+        );
+        assert!(
+            !is_clean_pinned_git_checkout(&root.repo, &root.rev, None),
+            "with no package config the same root build outputs make the pin dirty"
         );
         Ok(())
     }
