@@ -851,12 +851,17 @@ mod check_ownership {
 
         /// The checked read behind every "a valid row exists" assert: the resolvers' row
         /// read (an unreadable row heals to a miss) and then the cache-form check every tier
-        /// serves by (`cache_form_lean_path` runs it). A row the next resolve would heal away
-        /// reads as `None` here, where the store's pure read would call it a hit. Absence
-        /// asserts keep the store's read (`get_lake_env(..).is_miss()`), which no heal can
-        /// satisfy.
+        /// serves by (`cache_form_lean_path` runs it). A row either one rejects reads as
+        /// `None` here, where the store's pure read would call it a hit. It does not run the
+        /// hit's entry validation or the toolchain sanitize, so a row the next resolve
+        /// discards for those (a lib entry that is now a symlink into a non-UTF-8 dir, say)
+        /// still reads `Some`; a test that means "the next resolve serves it" asserts the
+        /// resolve's hit flag too. The key comes from the project as it now is, as in
+        /// `current_key`, never the fixture's snapshot. Absence asserts keep the store's read
+        /// (`get_lake_env(..).is_miss()`), which no heal can satisfy.
         fn read_checked(&self) -> Result<Option<CachedLakeEnvRow>> {
-            let row = read_lake_env_row(&self.store, &self.key, &absolute_project_dir(&self.dir)?)?;
+            let dir = absolute_project_dir(&self.dir)?;
+            let row = read_lake_env_row(&self.store, &LakeEnvKey::for_dir(&dir), &dir)?;
             Ok(row.filter(|r| r.cache_form_lean_path().is_some()))
         }
 
@@ -1546,7 +1551,7 @@ mod check_ownership {
         );
         let row = fx
             .read_checked()?
-            .expect("the fresh resolve must store the raw env, in a form the next read serves");
+            .expect("the fresh resolve must store the raw env, in a form that passes the row read and the cache-form check");
         assert!(
             !std::env::split_paths(&row.cache_form_map()["LEAN_PATH"]).any(|p| p == caller_dir),
             "the stored env must not carry the caller entry: {}",
@@ -1640,8 +1645,10 @@ mod check_ownership {
         assert!(
             fx.read_checked()?.is_some(),
             "a daemon-disabled build must still leave the env row for the store-backed readers, \
-             in a form those readers serve"
+             in a form that passes the row read and the cache-form check"
         );
+        let (_, hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        assert!(hit, "the next resolve serves the row the build left as a hit");
         Ok(())
     }
 
@@ -2008,12 +2015,12 @@ mod check_ownership {
         assert!(!split.deps_degraded());
     }
 
-    /// A split's serde form keeps old rows readable and healthy rows byte-stable: a row an
-    /// older binary wrote with only the flag still reads degraded, a healthy split writes
+    /// A split's serde form keeps old rows readable and adds nothing to healthy rows: a row
+    /// an older binary wrote with only the flag still reads degraded, a healthy split writes
     /// neither the flag nor the reason, and a recorded reason round-trips while the old flag
-    /// is never written.
+    /// is never written. It does not pin a healthy row's whole bytes.
     #[test]
-    fn split_result_serde_keeps_the_legacy_flag_and_the_bytes() -> Result<()> {
+    fn split_result_serde_reads_the_legacy_flag_and_writes_no_degrade_fields_when_healthy() -> Result<()> {
         let src = "import App\ndef x : Nat := 1\n";
         let healthy = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
         let healthy_json = serde_json::to_string(&healthy)?;
@@ -2519,12 +2526,25 @@ mod check_ownership {
         fs::remove_file(slice)?;
         std::os::unix::fs::symlink(&decoy, slice)?;
         assert!(slice.exists() && fs::symlink_metadata(slice)?.file_type().is_symlink(), "control: a symlink to a live file");
+        // The decoy holds the bytes any writer would produce for this batch, so its bytes
+        // alone cannot show a write through the link; its inode, length and mtime can.
+        let decoy_before = fs::symlink_metadata(&decoy)?;
         split_and_audit_with_hashes_cached(&store, &files)?;
         assert!(
             fs::symlink_metadata(slice)?.file_type().is_file(),
             "the symlinked slice name must be replaced by a regular slice"
         );
-        assert_eq!(fs::read(&decoy)?, real, "the file behind the link is untouched");
+        {
+            use std::os::unix::fs::MetadataExt;
+            let decoy_after = fs::symlink_metadata(&decoy)?;
+            assert!(
+                decoy_after.ino() == decoy_before.ino()
+                    && decoy_after.len() == decoy_before.len()
+                    && decoy_after.modified()? == decoy_before.modified()?,
+                "the file behind the link is untouched: no write went through the link"
+            );
+        }
+        assert_eq!(fs::read(&decoy)?, real, "the file behind the link keeps its bytes");
         assert!(usable(slice), "control: the replaced slice parses at the right length");
         assert!(served_without_rewrite(slice)?, "the replaced slice must serve the next batch without a rewrite");
         for (case, bytes) in [("an unparsable slice", b"not json".as_slice()), ("a slice of the wrong length", b"[]".as_slice())] {
