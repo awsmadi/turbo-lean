@@ -3651,8 +3651,9 @@ pub(crate) enum AuditSorryMode {
     /// certifies, and its reply gives the status, so a clean shard (the kind a caller can
     /// store) takes one auditor run. Otherwise the diagnostic audit of the SAME compiled
     /// module gives the status and the sorry report, beside the refusal or the unfinished
-    /// run. A caller whose shard text holds a sorry has nothing to certify and asks for
-    /// `Diagnostic` instead.
+    /// run. A certifying run that times out or fails to start is the audit's own error, as
+    /// in `Certifying`: no rerun spends a second timeout on the same module. A caller whose
+    /// shard text holds a sorry has nothing to certify and asks for `Diagnostic` instead.
     CertifyThenDiagnose,
 }
 
@@ -3670,7 +3671,8 @@ pub(crate) enum AuditCertification {
     /// the two differ only in `--allow-sorry`, so the refusal is sorry use the diagnostic
     /// report may not name.
     Refused,
-    /// A certifying audit ran out of budget, failed to run, or produced no reply.
+    /// A certifying audit ended without a verdict it stands behind: it died, or printed no
+    /// reply. (One that runs out of budget or fails to start is the shard audit's error.)
     Unfinished,
 }
 
@@ -4260,7 +4262,12 @@ fn run_audited_lean_shard_impl(
             AuditCertification::NotAttempted,
         ),
         AuditSorryMode::CertifyThenDiagnose => {
-            match certifying_audit_outcome(run_audit(false).as_ref().ok(), mod_names) {
+            // A certifying run that timed out or failed to start returns its own error, with
+            // its budget hint: a diagnostic rerun would spend a second full audit timeout on
+            // the same module. A run that ended without a verdict still gets the diagnostic
+            // status beside its unfinished outcome, and a refusal gets the sorry report.
+            let cert_out = run_audit(false)?;
+            match certifying_audit_outcome(Some(&cert_out), mod_names) {
                 Ok(reply) => (reply, AuditCertification::Certified),
                 Err(outcome) => (
                     parse_audit_modules_reply(&run_audit(true)?, mod_names)?,
