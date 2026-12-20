@@ -1700,11 +1700,9 @@ pub(crate) fn compute_shard_key_with_args(
     // marker, so it is re-applied with its reason tag, and the store's publish entrance
     // refuses marker-carrying keys. (The fission key concatenates `prefix_env_hash`
     // verbatim, so it needs no such carry.)
-    if super::cache::key_carries_degrade(&shard.prefix_env_hash) {
-        // The guard is this reader's `is_some()`, so under it the read always finds the
-        // marker and the `unwrap_or` is a belt.
-        let reason = super::cache::degrade_reason_in(&shard.prefix_env_hash)
-            .unwrap_or(super::cache::UNKNOWN_DEGRADE_REASON);
+    // One read answers both questions, whether the marker is there and which reason it
+    // carries (`key_carries_degrade` is this reader's `is_some()`).
+    if let Some(reason) = super::cache::degrade_reason_in(&shard.prefix_env_hash) {
         return format!(
             "{}:{reason}:{key}",
             super::cache::INVALID_SEARCH_DIRS_PREFIX
