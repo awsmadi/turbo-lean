@@ -6483,6 +6483,7 @@ theorem ten_hop_vacuous (x : Nat) (h : h9 x) : x = x + 1 := by
                 panic!("parse_config_str silently ignored a typo key in [audit_spec]")
             }
             Err(payload) => {
+                // `&payload` is the `&Box` `panic_message` takes, so its downcasts see the payload.
                 let msg = panic_message(&payload);
                 assert!(
                     msg.contains("reject_identity_stub"),
