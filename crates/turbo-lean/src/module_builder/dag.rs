@@ -9862,8 +9862,12 @@ impl LakeOutputRoot {
     }
 
     /// What the tracked entry `rel`, relative to the tree's top, is in this package's Lake output.
+    /// The package directory is a resolved path and is matched as spelled: on a case-sensitive
+    /// filesystem a directory spelled in another case is another directory. What lies below it
+    /// is read without regard to ASCII case ([`tracked_lake_output`]), as a case-insensitive
+    /// checkout writes it.
     pub(crate) fn classify(&self, rel: &Path, mode: &str) -> Option<TrackedLakeOutput> {
-        tracked_lake_output(strip_prefix_ascii_case(rel, &self.dir)?, mode, &self.output_dirs)
+        tracked_lake_output(rel.strip_prefix(&self.dir).ok()?, mode, &self.output_dirs)
     }
 
     /// The pathspecs, for Git run at the tree's top, under which every entry [`Self::classify`]
@@ -10007,7 +10011,9 @@ fn workspace_lake_output_roots(cfg: &ProjectConfig, physical_root: &Path, top: &
 /// Git can read holds the workspace, and it passes. A Git that cannot answer otherwise (one that
 /// doubts the repository's ownership, a corrupt repository) is refused, since what it tracks is
 /// unknown. Lists are read with literal `icase` pathspecs, as a case-insensitive checkout writes
-/// `.LAKE/Config/...` into the directory Lake reads.
+/// `.LAKE/Config/...` into the directory Lake reads; an entry counts only under a package
+/// directory spelled as resolved ([`LakeOutputRoot::classify`]), so a sibling spelled in another
+/// case is not the workspace's, and each remedy names the path as the index spells it.
 fn ensure_no_tracked_lake_output(cfg: &ProjectConfig) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let root = cfg.root_pkg.pkg_root.as_path();
@@ -10088,10 +10094,8 @@ fn ensure_no_tracked_lake_output(cfg: &ProjectConfig) -> Result<()> {
             let top = run(root, &["rev-parse", "--show-toplevel"])
                 .ok()
                 .filter(|out| out.status.success())
-                .and_then(|out| {
-                    let text = String::from_utf8(out.stdout).ok()?;
-                    fs::canonicalize(text.trim_end_matches(['\n', '\r'])).ok()
-                })
+                // The path as bytes, less the one newline Git ends it with.
+                .and_then(|out| fs::canonicalize(std::ffi::OsStr::from_bytes(out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout))).ok())
                 .ok_or_else(|| refuse("and the workspace's Git cannot name the top of its work tree; fix what Git reports".to_string()))?;
             let (roots, out) = list(&top).map_err(|e| {
                 refuse(format!(
@@ -18722,7 +18726,7 @@ mod tests {
     /// relative to the package directory, so a `.lake` deeper in the package's sources is not
     /// its own. With build output directories, a build product there, a link or submodule at or
     /// under one, and a link at a directory that holds one are output; the package's sources
-    /// beside them are not.
+    /// beside them are not. A rooted package's own directory is matched as spelled.
     #[test]
     fn tracked_lake_output_classifies_each_form() {
         let class_in = |rel: &str, mode: &str, output_dirs: &[PathBuf]| match tracked_lake_output(Path::new(rel), mode, output_dirs) {
@@ -18792,7 +18796,9 @@ mod tests {
             Some(TrackedLakeOutput::CompiledOutput) => "output",
         };
         assert_eq!(rooted("deps/foo/lib/lean/A.olean", "100644"), "output");
-        assert_eq!(rooted("Deps/Foo/.lake/config/0/lakefile.olean", "100644"), "config");
+        // The package directory as resolved; below it, any ASCII case.
+        assert_eq!(rooted("deps/foo/.LAKE/Config/0/lakefile.olean", "100644"), "config");
+        assert_eq!(rooted("Deps/Foo/.lake/config/0/lakefile.olean", "100644"), "none");
         assert_eq!(rooted("deps/foo/A.olean", "100644"), "none");
         assert_eq!(rooted("deps/foo/Foo.lean", "100644"), "none");
         assert_eq!(rooted("deps/foo/lib", "120000"), "link");
@@ -19308,6 +19314,141 @@ mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(err.contains("tracks `.lake/packages/vend/build`, a link or a submodule"), "{err}");
+        Ok(())
+    }
+
+    /// Git names the top of its work tree as bytes ending in one newline, and the workspace check
+    /// reads it the same way: a top whose name ends in `\r`, or holds a byte that is not UTF-8, is
+    /// still the top it lists from. Nothing tracked passes, and tracked output is refused with the
+    /// command to run there. The config is resolved at the fixture's own path and pointed at the
+    /// workspace once it sits under such a top, so the cell reads the check alone.
+    #[test]
+    fn tracked_lake_output_check_reads_the_top_git_names_as_bytes() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("top-bytes")?;
+        fx.apply_env(&env_guard);
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&fx.root)? else {
+            return Ok(());
+        };
+        // Restored on exit, so the Git this cell picks does not reach later tests.
+        let git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
+        if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+            git_guard.set("TURBO_LEAN_GIT", &git_bin);
+        }
+        for name in [b"top\r".as_slice(), b"top\xff".as_slice()] {
+            let shown = String::from_utf8_lossy(name).escape_debug().to_string();
+            clear_p4_h1_in_process_memos_for_test();
+            let mut cfg = resolve_project_config_impl(&fx.proj, false, true)?;
+            let top = fx.root.join(std::ffi::OsStr::from_bytes(name));
+            fs::create_dir(&top)?;
+            let proj = top.join("proj");
+            fs::rename(&fx.proj, &proj)?;
+            cfg.root_pkg.pkg_root = proj.clone();
+            let git_top = |args: &[&str]| -> Result<()> {
+                let out = Command::new(&git_bin)
+                    .arg("-C")
+                    .arg(&top)
+                    .args(["-c", "init.defaultBranch=main"])
+                    .args(args)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .output()?;
+                anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+                Ok(())
+            };
+            git_top(&["init", "-q"])?;
+            ensure_no_tracked_lake_output(&cfg).with_context(|| format!("nothing tracked passes under the top {shown}"))?;
+
+            let output = "proj/.lake/build/lib/lean/Root.olean";
+            let file = top.join(output);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(&file, b"compiled")?;
+            git_top(&["add", "-f", "--", output])?;
+            let err = match ensure_no_tracked_lake_output(&cfg) {
+                Ok(()) => panic!("output tracked under the top {shown} must be refused"),
+                Err(e) => format!("{e:#}"),
+            };
+            let place = shell_word(&top.canonicalize()?.display().to_string()).into_owned();
+            assert!(
+                err.contains(&format!("the workspace's Git tracks `{output}`"))
+                    && err.contains(&format!("git rm --cached -- {output}` in {place}")),
+                "{shown}: {err}"
+            );
+            fs::rename(&proj, &fx.proj)?;
+            fs::remove_dir_all(&top)?;
+        }
+        Ok(())
+    }
+
+    /// From the repository's top, Git's `icase` pathspec matches the workspace's directory in any
+    /// ASCII case, but only the directory spelled as resolved is the workspace's: on a
+    /// case-sensitive filesystem a sibling spelled in another case (`PROJ/` beside `proj/`) is
+    /// another directory, and its tracked Lake output is not blamed on the workspace. A cache the
+    /// workspace itself tracks under `.LAKE/Config` is refused, and the command names it as the
+    /// index spells it.
+    #[test]
+    fn tracked_lake_output_check_matches_the_workspace_directory_as_spelled() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("dir-case")?;
+        fx.apply_env(&env_guard);
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&fx.root)? else {
+            return Ok(());
+        };
+        // Restored on exit, so the Git this cell picks does not reach later tests.
+        let git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
+        if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+            git_guard.set("TURBO_LEAN_GIT", &git_bin);
+        }
+        let git_top = |args: &[&str]| -> Result<()> {
+            let out = Command::new(&git_bin)
+                .arg("-C")
+                .arg(&fx.root)
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(())
+        };
+        let track = |path: &str| -> Result<()> {
+            let file = fx.root.join(path);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(&file, b"compiled")?;
+            git_top(&["add", "-f", "--", path])
+        };
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_impl(&fx.proj, false, true)?;
+        git_top(&["init", "-q"])?;
+        ensure_no_tracked_lake_output(&cfg).context("nothing tracked passes")?;
+
+        // On a case-insensitive filesystem `PROJ` is the workspace's own directory; the sibling
+        // leg needs a filesystem that keeps the two apart.
+        if !fx.root.join("PROJ").exists() {
+            track("PROJ/.lake/build/lib/lean/Root.olean")?;
+            track("PROJ/.LAKE/Config/1/lakefile.olean")?;
+            ensure_no_tracked_lake_output(&cfg).context("a sibling spelled in another case is not the workspace's")?;
+        }
+
+        let cache = "proj/.LAKE/Config/2/lakefile.olean";
+        track(cache)?;
+        let err = match ensure_no_tracked_lake_output(&cfg) {
+            Ok(()) => panic!("a cache the workspace tracks under another case must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        let top = fx.root.canonicalize()?;
+        assert!(
+            err.contains(&format!("the workspace's Git tracks `{cache}`"))
+                && err.contains(&format!("git rm -r --cached -- proj/.LAKE/Config` in {}", top.display())),
+            "{err}"
+        );
         Ok(())
     }
 
