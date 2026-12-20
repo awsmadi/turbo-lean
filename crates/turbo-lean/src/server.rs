@@ -83,6 +83,39 @@ fn materialize_request_body(body: Vec<u8>, shared: Option<&str>) -> Result<(Vec<
     Ok((payload.unwrap_or(body), request_timeout))
 }
 
+/// The inbound policy a request body installs on its handler thread: `Some(map)` replaces
+/// the thread's policy, `None` leaves the process default (the serving process's own env)
+/// in force. An untrusted caller and every `/mcp` request always install one, so neither
+/// can reach the process default; only an authorized trusted caller keeps tags, and only
+/// the request and MCP runtime keys. An explicit `null` reads as absent, the tolerated
+/// nothing-to-send spelling.
+fn inbound_policy_from_body(
+    body: &[u8],
+    caller_authorized_trusted: bool,
+    path: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let mut policy = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("policy_tags").cloned())
+        .filter(|p| !p.is_null())
+        .and_then(|p| {
+            serde_json::from_value::<std::collections::BTreeMap<String, String>>(p)
+                .map_err(|_| crate::zygote::warn_malformed_policy_tags_once("the raw-body peek"))
+                .ok()
+        })
+        .or_else(|| {
+            (!caller_authorized_trusted || path == "/mcp").then(std::collections::BTreeMap::new)
+        })?;
+    policy.retain(|key, _| {
+        crate::zygote::REQUEST_POLICY_KEYS.contains(&key.as_str())
+            || crate::zygote::MCP_RUNTIME_POLICY_KEYS.contains(&key.as_str())
+    });
+    if !caller_authorized_trusted {
+        policy.clear();
+    }
+    Some(policy)
+}
+
 /// Maximum number of header lines accepted per request head.
 const MAX_HEAD_LINES: usize = 256;
 
@@ -520,6 +553,27 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    /// The policy a request body installs: an untrusted caller and every `/mcp` request
+    /// always install one, an authorized trusted caller keeps only the policy keys, and an
+    /// absent, `null` or unparsable body leaves a trusted non-`/mcp` request on the
+    /// process default.
+    #[test]
+    fn inbound_policy_from_body_dispositions() {
+        let key = crate::zygote::REQUEST_POLICY_KEYS[0];
+        let body = |tags: &str| format!(r#"{{"request":{{}},"policy_tags":{tags}}}"#).into_bytes();
+        let empty = std::collections::BTreeMap::<String, String>::new();
+        let tagged = body(&format!(r#"{{"{key}":"A.b","not_a_policy_key":"x"}}"#));
+        let kept = std::collections::BTreeMap::from([(key.to_string(), "A.b".to_string())]);
+        assert_eq!(super::inbound_policy_from_body(&tagged, true, "/eval"), Some(kept.clone()));
+        assert_eq!(super::inbound_policy_from_body(&tagged, true, "/mcp"), Some(kept));
+        assert_eq!(super::inbound_policy_from_body(&tagged, false, "/eval"), Some(empty.clone()));
+        for absent in [br#"{"request":{}}"#.to_vec(), body("null"), b"not-json".to_vec()] {
+            assert_eq!(super::inbound_policy_from_body(&absent, true, "/eval"), None);
+            assert_eq!(super::inbound_policy_from_body(&absent, true, "/mcp"), Some(empty.clone()));
+            assert_eq!(super::inbound_policy_from_body(&absent, false, "/eval"), Some(empty.clone()));
+        }
     }
 
     #[test]
@@ -1064,43 +1118,8 @@ pub fn serve_cas_http_with_auth(
                     return;
                 }
             }
-            if let Some(mut policy) = serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| {
-                    v.get("policy_tags")
-                        .cloned()
-                        .and_then(|p| {
-                            let is_null = p.is_null();
-                            serde_json::from_value::<std::collections::BTreeMap<String, String>>(p)
-                                .map_err(|_| {
-                                    // PRESENT but not a string-to-string map: the empty
-                                    // (untrusted) posture applies below, named once per
-                                    // process. An explicit `null` stays silent — the
-                                    // tolerated nothing-to-send spelling.
-                                    if !is_null {
-                                        crate::zygote::warn_malformed_policy_tags_once(
-                                            "the raw-body peek",
-                                        );
-                                    }
-                                })
-                                .ok()
-                        })
-                        .or_else(|| {
-                            (!caller_authorized_trusted || path == "/mcp")
-                                .then(std::collections::BTreeMap::new)
-                        })
-                })
-            {
-                policy.retain(|key, _| {
-                    crate::zygote::REQUEST_POLICY_KEYS.contains(&key.as_str())
-                        || crate::zygote::MCP_RUNTIME_POLICY_KEYS.contains(&key.as_str())
-                });
-                if !caller_authorized_trusted {
-                    policy.clear();
-                }
+            if let Some(policy) = inbound_policy_from_body(&body, caller_authorized_trusted, path) {
                 crate::zygote::set_inbound_policy(policy);
-            } else if !caller_authorized_trusted || path == "/mcp" {
-                crate::zygote::set_inbound_policy(std::collections::BTreeMap::new());
             }
 
             match (method, path) {
