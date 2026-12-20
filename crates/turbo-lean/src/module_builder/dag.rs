@@ -10054,12 +10054,23 @@ fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, packages_di
         // Lake runs Git in the entry's directory and writes the remote of the repository Git
         // finds there before it compares HEAD with the revision (Lake 4.37,
         // `materializeGitRepo`), so that repository must be the entry's own, wherever its HEAD is.
-        // One exception: a trusted statement snapshot's seeder links a clean dependency to the
-        // worktree's own checkout of it, so that link's repository is the one the worktree's
-        // Lake uses too, and the revision check below still reads it. Only a link the seeder
-        // recorded, still naming what it named then, is exempt.
-        let seeded = crate::module_builder::is_trusted_snapshot_seeded_link(&checkout);
-        if let Some(found) = (!seeded).then(|| entry_repository_outside(packages_dir, &checkout)).flatten() {
+        // A trusted statement snapshot's seeder links a clean dependency to the worktree's own
+        // checkout of it, so for a link the seeder recorded (still naming what it named then)
+        // the repository to place is that checkout's, in the directory that holds it, exactly as
+        // the worktree's own entry is placed; any other link is placed in this packages
+        // directory, where it is always outside its entry.
+        let found = if crate::module_builder::is_trusted_snapshot_seeded_link(&checkout) {
+            match fs::canonicalize(&checkout) {
+                Ok(target) => match target.parent() {
+                    Some(parent) => entry_repository_outside(parent, &target),
+                    None => Some("a repository the gate cannot place".to_string()),
+                },
+                Err(_) => Some("a repository that does not resolve".to_string()),
+            }
+        } else {
+            entry_repository_outside(packages_dir, &checkout)
+        };
+        if let Some(found) = found {
             let _ = c_abi::verify_static_lake_config(true, true, false, false);
             anyhow::bail!(
                 "Lake would run Git for dependency `{}` in {}, whose `.git` names {found}, not a repository inside that directory, and Lake writes the remote of that repository before it compares any revision; make {} hold its own repository, or remove it: fail-closed static Lake config gate",

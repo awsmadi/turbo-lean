@@ -26974,6 +26974,16 @@ end ParityNs
             );
             guard(&seeded).context("the guard must accept the dependency the seeder linked")?;
 
+            // The worktree's checkout keeps its repository elsewhere (a gitfile): the seeded link
+            // is refused, as the worktree's own entry is.
+            let moved = dir.join("dep_repo.git");
+            fs::rename(dep_in_pkgs.join(".git"), &moved)?;
+            fs::write(dep_in_pkgs.join(".git"), format!("gitdir: {}\n", moved.display()))?;
+            refused_as_outside(
+                guard(&seeded),
+                "a seeded link whose checkout keeps its repository elsewhere must be refused",
+            );
+
             // A link with the same target that the seeder did not make is refused.
             let foreign = dir.join("snap_foreign");
             fs::create_dir_all(foreign.join(".lake/packages"))?;
