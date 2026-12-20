@@ -6860,13 +6860,16 @@ fn static_preflight_refuses_bad_lakefile_and_unknown_decl_with_suggestions() {
 /// beside the clean one, and each cell's outcome rule reads what its words say: a degrade
 /// that skipped a clean verify reads skipped_degraded, an uncertified verify reads partial,
 /// a policy verify alone reads (false, not_due), and clean verifies alone read stored. Each
-/// cell gives the facts the arm has (the class counts and its degrade binding) and reads
-/// both the clean word and the outcome from them, the way the arm derives both, so a drift
-/// between the word and the outcome shows in a cell. The degraded cell with no clean verify
-/// pins that the word says "NOT persisted" only when the degrade skipped a clean mint.
+/// cell gives the facts the arm has (the class counts and its degrade binding, with every
+/// clean receipt one the next run's lookup serves) and reads both the clean word and the
+/// outcome from them, the way the arm derives both, so a drift between the word and the
+/// outcome shows in a cell. The degraded cell with no clean verify pins that the word says
+/// "NOT persisted" only when the degrade skipped a clean mint. A clean receipt the lookup
+/// cannot serve has its own cell
+/// (`sharded_modulo_arm_reads_partial_for_a_clean_receipt_with_no_kernel_type_hash`).
 #[test]
 fn sharded_lines_count_every_class_beside_clean_ones() {
-    use super::single_file::{sharded_clean_word, sharded_miss_words};
+    use super::single_file::{sharded_clean_word, sharded_miss_words, sharded_receipts_outcome};
     use ReceiptsPersistence::{NotDue, Partial, SkippedDegraded, Stored};
     const UNCERT: &str = "verified, not certified (the strict check did not finish)";
     let cells: [(usize, usize, usize, bool, &str, String, (bool, ReceiptsPersistence)); 8] = [
@@ -6947,7 +6950,7 @@ fn sharded_lines_count_every_class_beside_clean_ones() {
             "clean={clean} uncertified={uncertified} policy={policy} word={word}"
         );
         assert_eq!(
-            receipts_outcome_by_classes(clean > 0, uncertified > 0, policy > 0, degraded),
+            sharded_receipts_outcome(clean, uncertified, policy, degraded, false),
             want_outcome,
             "clean={clean} uncertified={uncertified} policy={policy} degraded={degraded}"
         );
@@ -7871,6 +7874,141 @@ fn parallel_batch_reads_partial_for_a_receipt_with_no_kernel_type_hash() -> Resu
         publish_parallel_verified(&mut store, toolchain, &[], &every, Vec::new(), None, true)?,
         (false, ReceiptsPersistence::SkippedDegraded),
         "a degrade publishes nothing and reads the skip"
+    );
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The sharded modulo-sorry arm's clean batch as it mints it: each receipt under the kernel
+/// type hash its key's lookup reads, when there is one.
+fn sharded_clean_batch_of(
+    keys: &[String],
+    shards: &[crate::splitter::TheoremShard],
+    kths: &HashMap<String, String>,
+) -> Result<Vec<(String, String, Vec<u8>, i64)>> {
+    keys.iter()
+        .zip(shards)
+        .map(|(k, s)| {
+            let receipt = make_attested_shard_receipt_bytes(
+                s.decl_name(),
+                &s.prefix_env_hash,
+                &s.stmt_hash,
+                &s.proof_hash,
+                db::now_unix(),
+                kths.get(k).map(String::as_str),
+            )?;
+            Ok((k.clone(), s.decl_name().to_string(), receipt, 1))
+        })
+        .collect()
+}
+
+/// The sharded modulo-sorry arm's publish and stored answer, through the helpers the arm
+/// calls, with no toolchain. Its clean receipts all land either way. A clean receipt minted
+/// with no kernel type hash is one the single-file lookup never serves, so the publish
+/// reports it, the arm's answer reads (false, partial) where its classes alone read
+/// (true, stored), and the clean word says "NOT persisted"; the lookup's own test
+/// (`rows_lookup_would_not_serve`) agrees. The control, with a hash for every key, reads
+/// (true, stored) and "cached". The flag moves no state that already claims no store: a
+/// policy verify beside it still reads (false, not_due), an uncertified one (false, partial),
+/// and a degrade, which mints nothing, still reads the skip.
+#[test]
+fn sharded_modulo_arm_reads_partial_for_a_clean_receipt_with_no_kernel_type_hash() -> Result<()> {
+    use super::single_file::{
+        publish_sharded_clean_receipts, sharded_clean_word, sharded_receipts_outcome,
+    };
+    use ReceiptsPersistence::{NotDue, Partial, SkippedDegraded, Stored};
+    // The fixture root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_sharded_modulo_clean_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let split = split_lean_source(
+        "namespace ModClean\ntheorem a : True := True.intro\ntheorem b : True := True.intro\nend ModClean\n",
+        &[],
+    );
+    assert_eq!(split.shards.len(), 2, "fixture: two shards");
+    // Each case writes its own keys, so no case reads a row another one wrote.
+    let keys_of = |case: &str| -> Vec<String> {
+        ["a", "b"].iter().map(|s| format!("mod-clean-{case}-{s}")).collect()
+    };
+    let hashes_of = |keys: &[String]| -> HashMap<String, String> {
+        keys.iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), format!("{}", i + 1).repeat(64)))
+            .collect()
+    };
+    let not_served = |store: &TurboStore, keys: &[String], kths: &HashMap<String, String>| {
+        let rows: Vec<(&str, &str, Option<&str>)> = keys
+            .iter()
+            .zip(&split.shards)
+            .map(|(k, s)| (k.as_str(), s.decl_name(), kths.get(k).map(String::as_str)))
+            .collect();
+        rows_lookup_would_not_serve(store, &rows, false, &dir)
+    };
+    let degraded = false;
+
+    let control = keys_of("control");
+    let every = hashes_of(&control);
+    let batch = sharded_clean_batch_of(&control, &split.shards, &every)?;
+    let left = publish_sharded_clean_receipts(&mut store, toolchain, &batch, &every)?;
+    assert!(!left, "control: every clean receipt carries the hash its lookup reads");
+    assert_eq!(sharded_receipts_outcome(2, 0, 0, degraded, left), (true, Stored));
+    assert_eq!(sharded_clean_word(degraded || left, 2), "cached");
+    for key in &control {
+        assert!(store.has_theorem_shard(key), "control: the clean row landed");
+    }
+    assert_eq!(
+        not_served(&store, &control, &every),
+        0,
+        "control: the lookup's own test serves every row the stored answer claims"
+    );
+
+    let shortfall = keys_of("missing");
+    let mut one_missing = hashes_of(&shortfall);
+    one_missing.remove(&shortfall[1]);
+    let batch = sharded_clean_batch_of(&shortfall, &split.shards, &one_missing)?;
+    let left = publish_sharded_clean_receipts(&mut store, toolchain, &batch, &one_missing)?;
+    assert!(left, "a clean receipt with no kernel type hash is one the lookup never serves");
+    assert_eq!(
+        receipts_outcome_by_classes(true, false, false, degraded),
+        (true, Stored),
+        "fixture: the classes alone read stored"
+    );
+    assert_eq!(
+        sharded_receipts_outcome(2, 0, 0, degraded, left),
+        (false, Partial),
+        "so the arm's answer is not stored"
+    );
+    assert_eq!(sharded_clean_word(degraded || left, 2), "NOT persisted");
+    for key in &shortfall {
+        assert!(store.has_theorem_shard(key), "the row with no hash is still published");
+    }
+    assert_eq!(
+        not_served(&store, &shortfall, &one_missing),
+        1,
+        "the lookup's own test leaves exactly that row unserved"
+    );
+
+    assert_eq!(
+        sharded_receipts_outcome(2, 0, 1, false, true),
+        (false, NotDue),
+        "a policy verify beside it still reads the policy pairing"
+    );
+    assert_eq!(sharded_receipts_outcome(2, 1, 0, false, true), (false, Partial));
+    assert_eq!(sharded_receipts_outcome(2, 0, 0, true, false), (false, SkippedDegraded));
+    assert_eq!(sharded_receipts_outcome(0, 0, 0, false, false), (true, NotDue));
+    assert!(
+        !publish_sharded_clean_receipts(&mut store, toolchain, &[], &every)?,
+        "a degrade mints no clean batch, so its publish reports nothing"
     );
     drop(store);
     let _ = fs::remove_dir_all(&dir);

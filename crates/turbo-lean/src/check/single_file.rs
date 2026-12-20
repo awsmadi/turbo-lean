@@ -67,10 +67,12 @@ pub(super) fn sharded_miss_words(
 }
 
 /// The word the sharded modulo-sorry arm's lines give its CLEAN verifies: the clean class's
-/// own outcome, stored unless the arm's degrade binding skipped the mint. With no clean
-/// verify there was no mint to skip, so the word stays "cached" under a degrade too.
-pub(super) fn sharded_clean_word(degraded: bool, clean_verified: usize) -> &'static str {
-    if degraded && clean_verified > 0 {
+/// own outcome, stored unless it was `withheld`, which the arm reads as its degrade binding
+/// skipping the mint or its publish leaving a clean receipt the next run's lookup cannot
+/// serve ([`publish_sharded_clean_receipts`]). With no clean verify there was nothing to
+/// withhold, so the word stays "cached" under a degrade too.
+pub(super) fn sharded_clean_word(withheld: bool, clean_verified: usize) -> &'static str {
+    if withheld && clean_verified > 0 {
         "NOT persisted"
     } else {
         "cached"
@@ -152,6 +154,53 @@ pub(super) fn publish_parallel_verified(
         store.batch_publish_theorem_shards(toolchain, "trusted", &batch_items)?;
     }
     Ok(super::receipts_outcome_after_publish(true, true, degraded, left_unpublished))
+}
+
+/// The sharded modulo-sorry arm's publish of its clean receipts (none under a degrade, which
+/// mints none) as one batch. Returns whether one of them is a receipt the next run's lookup
+/// cannot serve: that lookup serves a row only under the kernel type hash it reads from
+/// `attested_kths`, so a receipt minted for a key with no entry there is published but never
+/// served. The batch entrance drops only degrade-marked keys, so every other receipt lands or
+/// the publish fails.
+pub(super) fn publish_sharded_clean_receipts(
+    store: &mut TurboStore,
+    toolchain: &str,
+    clean_batch_items: &[(String, String, Vec<u8>, i64)],
+    attested_kths: &HashMap<String, String>,
+) -> Result<bool> {
+    let left_unpublished = clean_batch_items
+        .iter()
+        .any(|(shard_key, ..)| !attested_kths.contains_key(shard_key));
+    if !clean_batch_items.is_empty() {
+        store.batch_publish_theorem_shards(toolchain, "trusted", clean_batch_items)?;
+    }
+    Ok(left_unpublished)
+}
+
+/// The sharded modulo-sorry arm's stored answer: the three-class rule
+/// ([`super::receipts_outcome_by_classes`]), whose `stored` reading (the clean class alone,
+/// on a healthy env) is decided by the after-publish rule
+/// ([`super::receipts_outcome_after_publish`]), so a clean receipt the next run's lookup
+/// cannot serve (`left_unpublished`) turns it into `partial`. Every other state already
+/// claims no store, and stands.
+pub(super) fn sharded_receipts_outcome(
+    clean_verified: usize,
+    uncertified_verified: usize,
+    policy_verified: usize,
+    degraded: bool,
+    left_unpublished: bool,
+) -> (bool, super::ReceiptsPersistence) {
+    match super::receipts_outcome_by_classes(
+        clean_verified > 0,
+        uncertified_verified > 0,
+        policy_verified > 0,
+        degraded,
+    ) {
+        (true, super::ReceiptsPersistence::Stored) => {
+            super::receipts_outcome_after_publish(true, true, degraded, left_unpublished)
+        }
+        outcome => outcome,
+    }
 }
 
 /// Gate the whole-file fresh read's compare on the cached and fresh DEGRADE STATES
@@ -715,9 +764,12 @@ pub(super) fn check_single_file(
                 uncached_shards.len(),
                 "every miss is counted in exactly one class"
             );
-            if !clean_batch_items.is_empty() {
-                store.batch_publish_theorem_shards(toolchain, "trusted", &clean_batch_items)?;
-            }
+            let left_unpublished = publish_sharded_clean_receipts(
+                store,
+                toolchain,
+                &clean_batch_items,
+                &attested_kths,
+            )?;
             // The note reads `partial` for an uncertified verify, which a strict check that
             // fails the same way every time (an import it cannot load, say) repeats on every
             // run; one line names it, so the shortfall is not silent.
@@ -756,23 +808,27 @@ pub(super) fn check_single_file(
             kernel_prov.insert_json_fields(&mut out_json);
             // The facts the mint gates read: each class's count, and the arm's one degrade
             // binding. A skipped clean verify reads skipped with the reason, an uncertified
-            // verify reads `partial`, and a sorry verify reads (false, not_due).
+            // verify reads `partial`, and a sorry verify reads (false, not_due). The publish
+            // adds its own fact: a clean receipt the next run's lookup cannot serve turns
+            // `stored` into `partial`.
             super::note_receipts_state(
                 &mut out_json,
-                super::receipts_outcome_by_classes(
-                    clean_verified > 0,
-                    uncertified_verified > 0,
-                    policy_verified > 0,
+                sharded_receipts_outcome(
+                    clean_verified,
+                    uncertified_verified,
+                    policy_verified,
                     degraded,
+                    left_unpublished,
                 ),
                 super::split_degrade_reason(split),
                 file,
             );
             // The word the human lines give the CLEAN verifies is the clean class's own
-            // outcome (`sharded_clean_word`), read off the same binding as the note above.
-            // Both lines name the uncertified and policy verifies beside them
-            // (`sharded_miss_words`), so their counts match `shard_misses`.
-            let persisted_word = sharded_clean_word(degraded, clean_verified);
+            // outcome (`sharded_clean_word`), read off the same facts as the note above: the
+            // degrade binding and the publish's own. Both lines name the uncertified and
+            // policy verifies beside them (`sharded_miss_words`), so their counts match
+            // `shard_misses`.
+            let persisted_word = sharded_clean_word(degraded || left_unpublished, clean_verified);
             crate::phase_timing::record_active_span_since("elaboration", elab_started);
             if emit_stdout {
                 if json_output {
