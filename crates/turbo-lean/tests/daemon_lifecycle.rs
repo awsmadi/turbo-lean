@@ -826,7 +826,7 @@ fn lean_path_flag_evaluates_past_the_gate_with_no_resolve() {
 /// refuses first ends the build. The entry-never-refuses property is pinned by the
 /// no-config test below, red when `run_build` derives its own dir fatally at the entry.
 #[test]
-fn colon_path_build_fails_on_the_module_entry_rule() {
+fn colon_path_build_fails_on_a_named_separator_refusal() {
     let _serial = LIFECYCLE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
