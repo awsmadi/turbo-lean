@@ -1025,6 +1025,11 @@ pub(crate) fn read_lake_env_row(
     })
 }
 
+/// The text every Lake-env discard warning starts with, whichever tier discards (an
+/// unreadable or invalid SQLite row, an invalid shared-memory copy), so one match finds a
+/// heal of any kind.
+const LAKE_ENV_DISCARD_WARNING: &str = "[turbo-lean] warning: discarding an";
+
 /// The resolvers' ONE warn-and-delete for a row they will not serve: an unreadable one
 /// (`read_lake_env_row`) or a readable one that fails validation (the SQLite tier), with
 /// `adjective` naming which. It compares and deletes exactly the BYTES that were read, so a
@@ -1054,7 +1059,7 @@ fn heal_lake_env_row(
             .to_string(),
     };
     eprintln!(
-        "[turbo-lean] warning: discarding an {adjective} cached Lake env for `{}`: {cause}{drop_note}",
+        "{LAKE_ENV_DISCARD_WARNING} {adjective} cached Lake env for `{}`: {cause}{drop_note}",
         dir.display()
     );
 }
@@ -1222,7 +1227,7 @@ fn resolve_env_tiers(
                     }
                     Err(e) => {
                         eprintln!(
-                            "[turbo-lean] warning: discarding an invalid shared-memory Lake env for `{}`: {e:#}",
+                            "{LAKE_ENV_DISCARD_WARNING} invalid shared-memory Lake env for `{}`: {e:#}",
                             canon_dir.display()
                         );
                         // Accepts the lost-fresh-copy race on purpose: a file has no atomic

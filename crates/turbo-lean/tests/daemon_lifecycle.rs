@@ -434,10 +434,11 @@ fn eval_fails_closed_when_the_project_lake_env_does_not_resolve() {
     );
     // Phase 3's heal must have STUCK: a discard warning in THIS phase means the delete left
     // the row behind (or re-materialized it) and the "heal" re-fires on every resolve — the
-    // permanent-churn shape the compare-and-delete exists to prevent.
+    // permanent-churn shape the compare-and-delete exists to prevent. Matched on the text
+    // every Lake-env discard warning starts with (`LAKE_ENV_DISCARD_WARNING`), so an
+    // unreadable-row heal fails this phase as an invalid-row or shared-memory one does.
     assert!(
-        !log.contains("discarding an invalid cached Lake env")
-            && !log.contains("discarding an invalid shared-memory Lake env"),
+        !log.contains("[turbo-lean] warning: discarding an"),
         "phase 3's discard did not stick — a row is still being healed in phase 4:\n{log}"
     );
 }
