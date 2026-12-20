@@ -9501,8 +9501,13 @@ pub(crate) fn apply_offline_lake_git_env<'a>(cmd: &'a mut Command, packages_dir:
 /// so the guard cannot see one. And Lake's build-cache downloads, which do not go through Git and
 /// bring build outputs, not a config: at Lake 4.37, from three sources (a package's GitHub
 /// release build, a Reservoir build archive, and an artifact cache a package names with
-/// `downloadCacheService`). The Lake materialization query runs under the same environment and
-/// takes the same check, with its own remedy ([`materialize_lake_recipes`]); the other callers of
+/// `downloadCacheService`). And the trusted stock-lake arm's warn-and-run fallback for a config
+/// the static model cannot represent, which runs none of these checks: no production route
+/// reaches it with such a config, since `pr-verify` resolves the head workspace in full and fails
+/// on any resolve error before a statement build, and the base snapshot's seed resolves it again
+/// (`snapshot_import_config`) and fails; a config edited between those resolves and the run is
+/// what remains. The Lake materialization query runs under the same environment and takes the
+/// same check, with its own remedy ([`materialize_lake_recipes`]); the other callers of
 /// [`ensure_lake_may_load_workspace`] keep its narrower answer.
 pub(crate) fn ensure_trusted_stock_lake_may_load_workspace(cfg: &ProjectConfig) -> Result<()> {
     ensure_offline_lake_may_load_workspace(cfg, UNREAD_LAKE_PACKAGE_REMEDY)
@@ -12716,9 +12721,10 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
             for name in &names {
                 let target = format!("@{}/{}", pkg.base_name, name);
                 // The query loads the workspace under `apply_offline_lake_git_env`, as the trusted
-                // stock-lake build does, so it takes that build's check, not only the narrow one:
-                // Lake can check a pinned revision out of a present package directory's own Git
-                // objects, which needs no transport, and load a config the gate never read.
+                // stock-lake build does, so it takes that build's checks, not only the narrow one:
+                // with no transport Lake can still load a config the gate never read, from a
+                // package directory with no config, a checkout it moves to its pinned revision, or
+                // a package override.
                 ensure_offline_lake_may_load_workspace(cfg, LAKE_MATERIALIZATION_REMEDY)?;
                 let mut query_cmd = Command::new(&tools.lake);
                 scrub_untrusted_env(&mut query_cmd);
@@ -16747,6 +16753,31 @@ mod tests {
             "control: the resolve never read the package the `path` require names"
         );
         ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        Ok(())
+    }
+
+    /// `manifest_entry_checkout` takes the nearest `.git` from a package directory upward,
+    /// strictly below the workspace root: a `subDir` package finds its checkout above it, the
+    /// workspace's own `.git` is never taken for a package's, and a missing directory has none.
+    #[test]
+    fn manifest_entry_checkout_stops_below_the_workspace_root() -> Result<()> {
+        let root = Path::new("/tmp").join(format!(
+            "turbo-entry-checkout-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
+        let checkout = root.join(".lake/packages/mono");
+        let sub = checkout.join("pkgs/core");
+        let loose = root.join(".lake/packages/loose");
+        for dir in [&sub, &loose, &checkout.join(".git"), &root.join(".git")] {
+            fs::create_dir_all(dir)?;
+        }
+        assert_eq!(manifest_entry_checkout(&root, &sub), Some(checkout.clone()), "a subDir package finds its checkout");
+        assert_eq!(manifest_entry_checkout(&root, &checkout), Some(checkout.clone()), "a package finds its own checkout");
+        assert_eq!(manifest_entry_checkout(&root, &loose), None, "the workspace's own .git is never a package's");
+        assert_eq!(manifest_entry_checkout(&root, &root.join(".lake/packages/missing")), None, "a missing directory has none");
+        assert_eq!(manifest_entry_checkout(&root, &root), None, "the root is never a package checkout");
         Ok(())
     }
 

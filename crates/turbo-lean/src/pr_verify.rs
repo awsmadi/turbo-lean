@@ -6698,7 +6698,10 @@ fn statement_toolchain_command(
                 // stock lake run. Every unclassified failure stays fatal: I/O, permission,
                 // a malformed manifest, every soundness refusal, the checks above. The test
                 // is `anyhow`'s own downcast, which finds the marker whether it is the error
-                // itself or sits under context a caller added.
+                // itself or sits under context a caller added. This arm runs none of the guard's
+                // checks, and no production route reaches it with such a config: `pr-verify`
+                // resolves the head workspace in full first and fails on any resolve error, and
+                // the base snapshot's seed resolves it again and fails.
                 Err(e)
                     if e.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>()
                         .is_some() =>
@@ -18238,6 +18241,78 @@ root = "Spoof"
             git_head_sha_for_test(&dep)?,
             rev_a,
             "mechanism: Lake moved the checkout back to its manifest revision"
+        );
+        Ok(())
+    }
+
+    /// A flank, not a fix: the trusted stock-lake arm's warn-and-run fallback for a config the
+    /// static model cannot represent (`UnmodeledLakeConfig`) runs none of the guard's checks, and
+    /// no production route reaches it with such a config. This cell pins the two stages that stop
+    /// one first, on a workspace whose imported dependency carries the marker: trusted
+    /// `pr-verify` resolves the head workspace in full and fails, and the base snapshot's seed
+    /// resolve (`snapshot_import_config`) fails on the same workspace.
+    #[test]
+    fn trusted_pr_verify_stops_a_marked_workspace_before_the_stock_lake_fallback() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("marked_workspace_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let tc = include_str!("../../../lean/lean-toolchain");
+        let root = dir.join("app");
+        let dep = root.join(".lake/packages/dep");
+        fs::create_dir_all(&dep)?;
+        fs::write(root.join("lean-toolchain"), tc)?;
+        fs::write(
+            root.join("lakefile.toml"),
+            "name = \"app\"\n[[require]]\nname = \"dep\"\npath = \".lake/packages/dep\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        let manifest = serde_json::json!({
+            "version":"1.1.0", "packagesDir":".lake/packages", "packages":[{
+                "type":"path", "scope":"", "name":"dep", "manifestFile":"lake-manifest.json",
+                "inherited":false, "dir":".lake/packages/dep", "configFile":"lakefile.lean"
+            }]
+        });
+        fs::write(root.join("lake-manifest.json"), manifest.to_string())?;
+        fs::write(root.join("App.lean"), "import Dep\n")?;
+        fs::write(dep.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage dep\nlean_lib Dep\nmacro \"mk\" : command => `(def y := 1)\n",
+        )?;
+        fs::write(dep.join("Dep.lean"), "def d := 1\n")?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let err = crate::module_builder::resolve_project_config(&root)
+            .expect_err("the imported dependency's config must refuse");
+        assert!(
+            err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_some(),
+            "control: the refusal carries the marker the fallback keys on: {err:#}"
+        );
+        assert!(
+            crate::module_builder::snapshot_import_config(&root).is_err(),
+            "the base snapshot's seed resolve refuses the same workspace"
+        );
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let pr_err = run_pr_verify_command(
+            &mut store,
+            true,
+            root.clone(),
+            "HEAD".to_string(),
+            "trusted".to_string(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            1,
+            None,
+        )
+        .expect_err("trusted pr-verify must stop the marked workspace");
+        assert!(
+            format!("{pr_err:#}").contains("PR static Lean option validation failed"),
+            "the full resolve stops it before any statement build: {pr_err:#}"
         );
         Ok(())
     }
