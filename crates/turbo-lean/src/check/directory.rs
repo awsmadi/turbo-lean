@@ -321,6 +321,13 @@ fn confirm_file_kernel_type_hashes(
     project_dir: &Path,
     started: Instant,
 ) -> Result<Vec<String>> {
+    #[cfg(test)]
+    {
+        KERNEL_TYPE_CONFIRMS_FOR_TESTS.with(|n| n.set(n.get() + 1));
+        if KERNEL_TYPE_CONFIRM_FAILS_FOR_TESTS.with(|f| f.get()) {
+            anyhow::bail!("planted failure of the declaration identity confirmation");
+        }
+    }
     anyhow::ensure!(!src.is_empty(), "no source text for `{}`", file.display());
     let refs: Vec<&splitter::TheoremShard> = shards.iter().collect();
     let ids = confirm_file_decl_identities_with_budget(
@@ -339,6 +346,44 @@ fn confirm_file_kernel_type_hashes(
         shards.len()
     );
     Ok(ids.into_iter().map(|id| id.kernel_type_hash).collect())
+}
+
+// Test-only probes of `confirm_file_kernel_type_hashes`, per thread: how many times it was
+// entered, and a switch that makes it fail as an unconfirmable declaration would, so a test
+// can drive the directory's failed-confirmation paths without a Lean input that builds but
+// cannot be confirmed (the probe stubs only theorem proofs and falls back to the full
+// declaration, so a file that builds confirms).
+#[cfg(test)]
+thread_local! {
+    static KERNEL_TYPE_CONFIRMS_FOR_TESTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static KERNEL_TYPE_CONFIRM_FAILS_FOR_TESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Resets the entry count and sets the failure switch for the current thread, and clears
+/// the switch on drop, so a failing assert cannot leave it set for a later step.
+#[cfg(test)]
+pub(super) struct KernelTypeConfirmProbe;
+
+#[cfg(test)]
+impl KernelTypeConfirmProbe {
+    pub(super) fn new(fails: bool) -> Self {
+        KERNEL_TYPE_CONFIRM_FAILS_FOR_TESTS.with(|f| f.set(fails));
+        KERNEL_TYPE_CONFIRMS_FOR_TESTS.with(|n| n.set(0));
+        Self
+    }
+
+    pub(super) fn entries(&self) -> usize {
+        KERNEL_TYPE_CONFIRMS_FOR_TESTS.with(|n| n.get())
+    }
+}
+
+#[cfg(test)]
+impl Drop for KernelTypeConfirmProbe {
+    fn drop(&mut self) {
+        KERNEL_TYPE_CONFIRM_FAILS_FOR_TESTS.with(|f| f.set(false));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

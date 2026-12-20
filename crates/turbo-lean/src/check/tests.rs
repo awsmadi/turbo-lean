@@ -5467,6 +5467,439 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
     test_res
 }
 
+/// The directory's remote cross-file arm end to end, driven through `check_directory`
+/// itself (`run_check_command_inner` on a directory) against a mock remote that records
+/// every request. The fixture is one strictly clean, shardable module of two theorems with
+/// distinct statements, built so the cross-file arm can import its `.olean`. Each run reads
+/// its summary, the items the mock saw, and how many times the directory confirmed
+/// declaration identities:
+/// 1. A first run sends both shards, each with its own confirmed kernel type, and reads
+///    (true, stored) with no `remote_unmirrored`; the remote branch confirmed the file once.
+/// 2. A repeat run serves both attested rows as hits, takes the zero-miss path and sends
+///    nothing; the lookup confirmed the file once and paired each hash with its own shard.
+/// 3. With the second theorem's attested row replaced by one recording another hash, the
+///    lookup serves the first theorem and sends only the second, with the hash the lookup's
+///    own confirmation gave it, and the run reads (true, stored) without confirming again.
+/// 4. With that stale row planted again and the confirmation made to fail, no attested row
+///    serves, both items go with no expected type, and the run reads (false, partial) with
+///    `remote_unmirrored` 2; the failed file is not confirmed a second time.
+/// 5. On a store with no attested rows and the confirmation failing, the remote branch's own
+///    confirmation fails, and the run reads the same partial outcome without failing.
+///
+/// The failure is the directory's test-only switch (`KernelTypeConfirmProbe`), because a
+/// module that builds also confirms: the identity probe stubs only theorem proofs and falls
+/// back to the full declaration. The mock attests each item under its plain decl name. The
+/// test needs a Lean toolchain to build the fixture and confirm identities, and skips without
+/// one, as the remote single-file test above does.
+#[test]
+fn directory_remote_arm_serves_attested_rows_and_sends_expected_kernel_types() -> Result<()> {
+    use super::directory::KernelTypeConfirmProbe;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+
+    // The fixture root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
+    let tmp_dir = fixture_root.join(format!(
+        "turbo_dir_remote_attested_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Mathlib"))?;
+    fs::create_dir_all(proj.join("Mods"))?;
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"dir_att_pkg\"\ndefaultTargets = [\"Mathlib\", \"Mods\"]\n\n[[lean_lib]]\nname = \"Mathlib\"\nglobs = [\"Mathlib.+\"]\n\n[[lean_lib]]\nname = \"Mods\"\nglobs = [\"Mods.+\"]\n",
+    )?;
+    fs::write(proj.join("Mathlib/Dummy.lean"), "def dummyMath : Nat := 1\n")?;
+    let src = "import Mathlib.Dummy\nnamespace DirAtt\ntheorem thm1 : 2 + 2 = 4 := rfl\ntheorem thm2 : 3 + 3 = 6 := rfl\nend DirAtt\n";
+    let mod_file = proj.join("Mods/A.lean");
+    fs::write(&mod_file, src)?;
+    let mods_dir = proj.join("Mods");
+
+    let store_root = tmp_dir.join("store");
+    let fresh_root = tmp_dir.join("fresh_store");
+    let mut store = TurboStore::open(Some(&store_root))?;
+    let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
+    else {
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    }
+    crate::module_builder::reset_lake_inputs_tag_memo();
+    crate::lake_build::run_build_command(
+        &mut store,
+        false,
+        Vec::new(),
+        proj.clone(),
+        "trusted".to_string(),
+        0,
+        false,
+    )?;
+    assert!(
+        proj.join(".lake/build/lib/lean/Mods/A.olean").is_file(),
+        "fixture: the build left the module's .olean"
+    );
+
+    // The kernel types the remote attests, from the same confirmation call the directory
+    // makes, and the names the arm puts on the wire (rooted) and in its read-back.
+    let canon_proj = proj.canonicalize().unwrap_or_else(|_| proj.clone());
+    let canon_file = mod_file.canonicalize().unwrap_or_else(|_| mod_file.clone());
+    let local_lean_path = resolve_remote_lean_path(&canon_proj, None);
+    let dep_hashes = compute_imported_olean_interface_hashes(
+        src,
+        &canon_proj,
+        (!local_lean_path.is_empty()).then_some(local_lean_path.as_str()),
+    );
+    let split = split_lean_source(src, &dep_hashes);
+    assert_eq!(split.shards.len(), 2, "fixture: two theorem shards");
+    assert!(
+        split.eligible_for_sharding && split.hygiene.is_clean_for_certification(),
+        "fixture: a strictly clean module that is eligible for sharding"
+    );
+    let shard_refs: Vec<&splitter::TheoremShard> = split.shards.iter().collect();
+    let kths: Vec<String> = confirm_file_decl_identities_with_budget(
+        src,
+        &shard_refs,
+        &canon_proj,
+        &canon_file,
+        false,
+        None,
+    )?
+    .into_iter()
+    .map(|id| id.kernel_type_hash)
+    .collect();
+    assert_eq!(kths.len(), 2);
+    assert_ne!(
+        kths[0], kths[1],
+        "fixture: distinct statements, so a hash paired with the wrong shard is caught"
+    );
+    let rooted: Vec<String> = split.shards.iter().map(|s| s.rooted_name()).collect();
+    let decls: Vec<String> = split.shards.iter().map(|s| s.decl_name().to_string()).collect();
+    // The cross-file arm's preconditions, so a route that never opens reads as a fixture
+    // failure here rather than as a wrong summary below.
+    assert!(
+        crate::lake_build::load_verified_project_manifest(&canon_proj).is_some(),
+        "fixture: the build left a verified source manifest"
+    );
+    assert!(
+        crate::lake_build::resolve_replayed_prebuilt_module_import(&store, &canon_proj, &canon_file)
+            .is_some(),
+        "fixture: the module's .olean is replayed in this store"
+    );
+    let names: HashSet<String> = rooted.iter().cloned().collect();
+    assert!(
+        splitter::can_use_fast_olean_import(src, &names),
+        "fixture: the module's theorems can be checked by importing its .olean"
+    );
+    drop(store);
+
+    let copy_dir_recursive = |from: &Path, to: &Path| -> Result<()> {
+        let mut stack = vec![(from.to_path_buf(), to.to_path_buf())];
+        while let Some((src_d, dst_d)) = stack.pop() {
+            fs::create_dir_all(&dst_d)?;
+            for ent in fs::read_dir(&src_d)? {
+                let ent = ent?;
+                let p = ent.path();
+                let target = dst_d.join(ent.file_name());
+                if p.is_dir() {
+                    stack.push((p, target));
+                } else if p.is_file() {
+                    fs::copy(&p, &target)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    // A copy taken before any check: no attested rows, the build's replay records kept.
+    copy_dir_recursive(&store_root, &fresh_root)?;
+
+    // The mock remote: it records each request body and answers with the next queued body,
+    // or with a 500 when none is queued. The request is read in full before the reply.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let remote_url = format!("http://{}", listener.local_addr()?);
+    let replies: Arc<Mutex<std::collections::VecDeque<String>>> =
+        Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let replies_bg = Arc::clone(&replies);
+    let requests_bg = Arc::clone(&requests);
+    let stop_bg = Arc::clone(&stop);
+    let server_handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let body_start = loop {
+                        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head =
+                                String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                            let body_len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if request.len() >= end + 4 + body_len {
+                                break Some(end + 4);
+                            }
+                        }
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => request.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    if let Some(start) = body_start {
+                        requests_bg
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(String::from_utf8_lossy(&request[start..]).into_owned());
+                    }
+                    let queued = replies_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop_front();
+                    let (status, body) = match queued {
+                        Some(body) => ("200 OK", body),
+                        None => ("500 Internal Server Error", "unexpected request".to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // An ok reply attesting the given shards, each under its plain decl name.
+    let ok_reply = |attested: &[usize]| -> String {
+        let types: serde_json::Map<String, serde_json::Value> = attested
+            .iter()
+            .map(|&i| (decls[i].clone(), serde_json::Value::String(kths[i].clone())))
+            .collect();
+        serde_json::json!({
+            "ok": true,
+            "verified_count": attested.len(),
+            "cache_hits": 0,
+            "elapsed_ms": 1.0,
+            "exit_code": 0,
+            "stdout": "",
+            "stderr": "",
+            "error": null,
+            "verified_decl_types": types
+        })
+        .to_string()
+    };
+    let queue_reply = |body: String| {
+        replies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(body)
+    };
+    let request_count = || requests.lock().unwrap_or_else(|e| e.into_inner()).len();
+    // The (decl name, shard key, expected kernel type) of each item of the `n`th request.
+    let sent_items = |n: usize| -> Vec<(String, String, Option<String>)> {
+        let bodies = requests.lock().unwrap_or_else(|e| e.into_inner());
+        let req: serde_json::Value =
+            serde_json::from_str(&bodies[n]).expect("the mock saw a JSON request");
+        req["items"]
+            .as_array()
+            .expect("the request carries items")
+            .iter()
+            .map(|item| {
+                (
+                    item["decl_name"].as_str().unwrap_or_default().to_string(),
+                    item["shard_key"].as_str().unwrap_or_default().to_string(),
+                    item["expected_kernel_type_hash"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    };
+    let check = |store: &mut TurboStore| -> Result<serde_json::Value> {
+        run_check_command_inner(
+            store,
+            true,
+            true,
+            false,
+            false,
+            mods_dir.clone(),
+            None,
+            proj.clone(),
+            Some(2),
+            false,
+            Some(remote_url.clone()),
+            false,
+        )
+    };
+    // Replaces a shard's attested row with one recording another kernel type hash.
+    let stale_kth = "0".repeat(64);
+    let plant_stale = |store: &mut TurboStore, shard_key: &str, idx: usize| -> Result<()> {
+        let attested_key = pack::client_attested_receipt_key(shard_key);
+        let receipt = make_attested_shard_receipt_bytes(
+            &decls[idx],
+            "",
+            "",
+            "",
+            db::now_unix(),
+            Some(&stale_kth),
+        )?;
+        store.put_theorem_shard(toolchain, &attested_key, &decls[idx], &receipt, 1)?;
+        assert!(
+            super::directory::attested_row_serves(store, &attested_key, &decls[idx], &stale_kth),
+            "fixture: the planted row is in place"
+        );
+        assert!(
+            !super::directory::attested_row_serves(store, &attested_key, &decls[idx], &kths[idx]),
+            "fixture: the planted row replaced the one that served"
+        );
+        Ok(())
+    };
+
+    let test_res = (|| -> Result<()> {
+        let mut store = TurboStore::open(Some(&store_root))?;
+
+        // 1) The first run goes remote with both expected kernel types and stores.
+        let probe = KernelTypeConfirmProbe::new(false);
+        queue_reply(ok_reply(&[0, 1]));
+        let first = check(&mut store)?;
+        assert_eq!(first["mode"], "remote_cross_file_coalesced_shards", "{first}");
+        assert_eq!(first["shard_hits"], 0, "{first}");
+        assert_eq!(first["shard_misses"], 2, "{first}");
+        assert_receipts_fields(&first, true, "stored");
+        assert!(first.get("remote_unmirrored").is_none(), "{first}");
+        assert_eq!(probe.entries(), 1, "the remote branch confirms the file once");
+        drop(probe);
+        assert_eq!(request_count(), 1);
+        let sent = sent_items(0);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let sent_types: HashSet<(String, Option<String>)> =
+            sent.iter().map(|(d, _, kth)| (d.clone(), kth.clone())).collect();
+        let want_types: HashSet<(String, Option<String>)> = rooted
+            .iter()
+            .cloned()
+            .zip(kths.iter().cloned().map(Some))
+            .collect();
+        assert_eq!(sent_types, want_types, "each item carries its own shard's kernel type");
+        let thm2_key = sent
+            .iter()
+            .find(|(d, _, _)| *d == rooted[1])
+            .map(|(_, k, _)| k.clone())
+            .expect("the second theorem was sent");
+
+        // 2) A repeat run serves both attested rows and sends nothing.
+        let probe = KernelTypeConfirmProbe::new(false);
+        let second = check(&mut store)?;
+        assert_eq!(second["status"], "all_shards_cached", "{second}");
+        assert_eq!(second["shard_hits"], 2, "{second}");
+        assert_eq!(second["shard_misses"], 0, "{second}");
+        assert_receipts_fields(&second, true, "not_due");
+        assert_eq!(probe.entries(), 1, "the lookup confirms the file once");
+        drop(probe);
+        assert_eq!(request_count(), 1, "a run whose shards all hit sends nothing");
+
+        // 3) A stale row for the second theorem: only it goes, with the lookup's hash.
+        plant_stale(&mut store, &thm2_key, 1)?;
+        let probe = KernelTypeConfirmProbe::new(false);
+        queue_reply(ok_reply(&[1]));
+        let third = check(&mut store)?;
+        assert_eq!(third["mode"], "remote_cross_file_coalesced_shards", "{third}");
+        assert_eq!(third["shard_hits"], 1, "{third}");
+        assert_eq!(third["shard_misses"], 1, "{third}");
+        assert_receipts_fields(&third, true, "stored");
+        assert!(third.get("remote_unmirrored").is_none(), "{third}");
+        assert_eq!(
+            probe.entries(),
+            1,
+            "the lookup's confirmation also gives the request its expected type"
+        );
+        drop(probe);
+        assert_eq!(request_count(), 2);
+        assert_eq!(
+            sent_items(1),
+            vec![(rooted[1].clone(), thm2_key.clone(), Some(kths[1].clone()))]
+        );
+
+        // 4) The lookup's confirmation fails: nothing attested serves, and the file is not
+        //    confirmed again before the request.
+        plant_stale(&mut store, &thm2_key, 1)?;
+        let probe = KernelTypeConfirmProbe::new(true);
+        queue_reply(ok_reply(&[0, 1]));
+        let fourth = check(&mut store)?;
+        assert_eq!(fourth["mode"], "remote_cross_file_coalesced_shards", "{fourth}");
+        assert_eq!(fourth["shard_hits"], 0, "{fourth}");
+        assert_eq!(fourth["shard_misses"], 2, "{fourth}");
+        assert_receipts_fields(&fourth, false, "partial");
+        assert_eq!(fourth["remote_unmirrored"], 2, "{fourth}");
+        assert_eq!(
+            probe.entries(),
+            1,
+            "a file whose confirmation failed in the lookup is not confirmed again"
+        );
+        drop(probe);
+        assert_eq!(request_count(), 3);
+        let sent = sent_items(2);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.iter().all(|(_, _, kth)| kth.is_none()), "{sent:?}");
+        drop(store);
+
+        // 5) No attested rows and a failing confirmation: the remote branch's own
+        //    confirmation fails, and the run still verifies.
+        let mut fresh = TurboStore::open(Some(&fresh_root))?;
+        assert!(
+            crate::lake_build::resolve_replayed_prebuilt_module_import(
+                &fresh,
+                &canon_proj,
+                &canon_file
+            )
+            .is_some(),
+            "fixture: the copy keeps the build's replay records"
+        );
+        let probe = KernelTypeConfirmProbe::new(true);
+        queue_reply(ok_reply(&[0, 1]));
+        let fifth = check(&mut fresh)?;
+        assert_eq!(fifth["mode"], "remote_cross_file_coalesced_shards", "{fifth}");
+        assert_eq!(fifth["shard_misses"], 2, "{fifth}");
+        assert_receipts_fields(&fifth, false, "partial");
+        assert_eq!(fifth["remote_unmirrored"], 2, "{fifth}");
+        assert_eq!(probe.entries(), 1, "the remote branch confirms the file once");
+        drop(probe);
+        assert_eq!(request_count(), 4);
+        let sent = sent_items(3);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.iter().all(|(_, _, kth)| kth.is_none()), "{sent:?}");
+        Ok(())
+    })();
+
+    stop.store(true, Ordering::Release);
+    let _ = server_handle.join();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    test_res
+}
+
 /// A one-reply HTTP server on loopback: it answers the first request with `body` and
 /// reports how many requests it served. The accept loop is nonblocking with a deadline
 /// (the scripted mock's shape above), so a caller that never sends a request makes the
