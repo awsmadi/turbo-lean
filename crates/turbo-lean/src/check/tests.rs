@@ -6260,32 +6260,36 @@ fn remote_for_kernel_drops_the_remote_before_any_arm() {
 }
 
 /// The `--allow-sorry` decl arm's two gates, pinned as predicates (the integration cell
-/// below exercises the wiring only where Lean is installed): the strict check runs first
-/// only for a shard that could be stored, and the modulo run after a strict refusal starts
-/// a budget of its own instead of spending what the strict run left.
+/// below exercises the wiring only where Lean is installed). The modulo run goes first, and
+/// the strict check follows only when it could certify: a shard that could be stored, whose
+/// modulo run passed with no sorry reported. A modulo failure or a reported sorry ends the
+/// check after one run. The strict check that follows starts a budget of its own, so the
+/// modulo run cannot leave it too little: a strict check that ran out of a spent budget
+/// would read as unfinished and leave a decl uncertified that its own budget could certify.
 #[test]
-fn allow_sorry_decl_arm_runs_strict_only_when_storable_and_rebudgets_after_a_refusal() {
-    use super::single_decl::{decl_strict_first_runs, modulo_budget_ms};
-    assert!(decl_strict_first_runs(false, true), "control: a storable shard runs strict first");
-    assert!(!decl_strict_first_runs(true, true), "a sorry in the text: never stored");
-    assert!(!decl_strict_first_runs(false, false), "a file not clean for certification: never stored");
-    assert!(!decl_strict_first_runs(true, false));
+fn allow_sorry_decl_arm_runs_strict_only_after_a_clean_modulo_pass_with_its_own_budget() {
+    use super::single_decl::{decl_strict_check_due, followup_run_budget_ms};
+    assert!(decl_strict_check_due(false, true, true), "control: a storable shard whose modulo run passed clean");
+    assert!(!decl_strict_check_due(false, true, false), "a modulo failure or a reported sorry: one run");
+    assert!(!decl_strict_check_due(true, true, true), "a sorry in the text: never stored");
+    assert!(!decl_strict_check_due(false, false, true), "a file not clean for certification: never stored");
+    assert!(!decl_strict_check_due(true, false, false));
 
     let budget_ms = 10_000;
     let long_ago = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(60))
         .expect("the clock reaches a minute back");
     assert_eq!(
-        modulo_budget_ms(Some(budget_ms), false, long_ago),
+        crate::zygote::remaining_timeout_ms(Some(budget_ms), long_ago),
         0,
-        "control: a run past its budget has nothing left for a modulo run on the same budget"
+        "control: a run past its budget has nothing left on that budget"
     );
     // The fresh budget starts inside the call, so a scheduling pause between that start and
     // its read can take a few ms off it; half the budget is far from both answers.
-    let fresh = modulo_budget_ms(Some(budget_ms), true, long_ago);
+    let fresh = followup_run_budget_ms(Some(budget_ms));
     assert!(
         fresh > budget_ms / 2 && fresh <= budget_ms,
-        "after a strict refusal the modulo run gets a budget of its own: {fresh}"
+        "the strict check after the modulo run gets a budget of its own: {fresh}"
     );
 }
 
@@ -6311,8 +6315,12 @@ fn allow_sorry_decl_status_claims_theorem_verified_only_after_a_strict_check() {
 /// skips the auxiliary `loopF._unsafe_rec`, while the opaque `loopF` is clean), but the
 /// strict check refuses it. Nothing may be stored, and the status may not read
 /// `theorem_verified`: the two checks differ only in `--allow-sorry`, so the refusal is sorry
-/// in the closure, attributed to the target because no reply names it. A clean decl in
-/// another file is the control that this test can see a store and a clean status at all.
+/// in the closure, attributed to the target because no reply names it. That hidden-sorry
+/// case takes two runs under either order of the checks: only the strict check can see it.
+/// A decl that reaches the imported sorry'd lemma directly reads the same outcomes whichever
+/// check runs first (the modulo run goes first, so when it reports the sorry the check ends
+/// there). A clean decl in another file is the control that this test can see a store and a
+/// clean status at all. The outcomes match the strict-first order this arm had before.
 #[test]
 fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
     let fixture_root = session_fixture_root();
@@ -6345,6 +6353,12 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
     )?;
     let clean_file = proj.join("Mod/Clean.lean");
     fs::write(&clean_file, "theorem clean_thm : 2 + 2 = 4 := rfl\n")?;
+    // A decl whose own text is clean but whose closure reaches the imported sorry'd lemma.
+    let uses_bad_file = proj.join("Mod/UsesBad.lean");
+    fs::write(
+        &uses_bad_file,
+        "import Dep.Helper\ntheorem uses_bad : helperBad 0 = helperBad 0 := rfl\n",
+    )?;
     // A clean decl in a file that is not clean for certification (a sibling holds a
     // sorry): it gets no strict check, so its sorry is unaudited.
     let sibling_file = proj.join("Mod/Sibling.lean");
@@ -6425,6 +6439,12 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
             "the strict check reached its verdict, so the miss is policy, not uncertified: {looped}"
         );
         let looped_key = looped["shard_key"].as_str().context("shard_key")?.to_string();
+        let uses_bad = check(&uses_bad_file, "uses_bad")?;
+        assert_eq!(uses_bad["status"], "verified_modulo_sorry", "{uses_bad}");
+        assert_eq!(uses_bad["used_sorry"], true, "the closure's sorry is reported: {uses_bad}");
+        assert_eq!(uses_bad["sorry_unaudited"], false, "a found sorry is not unaudited: {uses_bad}");
+        assert_eq!(uses_bad["receipts_persisted"], false, "a decl whose closure holds sorry is never stored: {uses_bad}");
+        assert_eq!(uses_bad["receipts_persistence"], "not_due", "{uses_bad}");
         let sibling = check(&sibling_file, "sibling_ok")?;
         assert_eq!(
             sibling["status"], "verified_modulo_sorry",

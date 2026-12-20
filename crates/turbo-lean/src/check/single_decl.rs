@@ -3861,12 +3861,22 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     out
 }
 
-/// Whether an `--allow-sorry` decl check runs the strict check before the modulo one: only
-/// for a shard that could be stored, with no sorry in its text in a file clean for
-/// certification. Any other shard is never stored on any verdict, so a strict run would
-/// spend its budget for nothing.
-pub(super) fn decl_strict_first_runs(shard_has_sorry: bool, clean_for_certification: bool) -> bool {
+/// Whether an `--allow-sorry` decl shard could be stored at all: no sorry in its text, in a
+/// file clean for certification. Any other shard is never stored on any verdict.
+fn decl_could_be_stored(shard_has_sorry: bool, clean_for_certification: bool) -> bool {
     !shard_has_sorry && clean_for_certification
+}
+
+/// Whether an `--allow-sorry` decl check runs the strict check after its modulo run: only
+/// when the strict verdict could change the outcome, for a shard that could be stored whose
+/// modulo run passed with no sorry reported. A modulo failure is the check's failure and a
+/// reported sorry is the status, so either ends the check after one run.
+pub(super) fn decl_strict_check_due(
+    shard_has_sorry: bool,
+    clean_for_certification: bool,
+    modulo_passed_without_sorry: bool,
+) -> bool {
+    decl_could_be_stored(shard_has_sorry, clean_for_certification) && modulo_passed_without_sorry
 }
 
 /// The `--allow-sorry` decl arm's status, and whether its sorry is unaudited. Only a
@@ -3887,22 +3897,13 @@ pub(super) fn allow_sorry_decl_status(used_sorry: bool, certified: bool) -> (&'s
     (status, sorry_unaudited)
 }
 
-/// The budget of the modulo-sorry run that follows the strict one. After a strict refusal
-/// at its verdict the modulo run is a second request with its own budget, so a strict
-/// check that used most of the run's budget cannot leave the status run too little. Any
-/// other modulo run (the only run, or one after a strict check that did not finish) spends
-/// what is left of the budget started at `run_started`.
-pub(super) fn modulo_budget_ms(
-    timeout_ms: Option<u64>,
-    strict_refused: bool,
-    run_started: Instant,
-) -> u64 {
-    let started = if strict_refused {
-        Instant::now()
-    } else {
-        run_started
-    };
-    crate::zygote::remaining_timeout_ms(timeout_ms, started)
+/// The budget of the strict check that follows the modulo run: a second request with a
+/// budget of its own, counted from its own start. A strict check left with what the modulo
+/// run did not spend would time out on a spent budget and leave a decl uncertified that its
+/// own budget could certify. (Under an explicit request timeout a spent budget is `0`, which
+/// the zygote reads as a deadline already past, not as no limit.)
+pub(super) fn followup_run_budget_ms(timeout_ms: Option<u64>) -> u64 {
+    crate::zygote::remaining_timeout_ms(timeout_ms, Instant::now())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4312,18 +4313,56 @@ pub(super) fn check_single_decl(
         // pass that reports no sorry is not equivalent to a strict pass, because the worker
         // forgives some sorry without recording it (a prefix run's own sorry list is dropped,
         // and the final run re-collects prefix sorry by name only, skipping auxiliary names
-        // such as a partial def's `_unsafe_rec`). So a shard that could be stored (no sorry in
-        // its text, a file clean for certification) runs the strict check first and is stored
-        // only when it passes. Otherwise the modulo run gives the status and nothing is
-        // stored: `uncertified` when the strict check never reached a verdict (crashed, timed
-        // out or failed its import), policy otherwise. A shard that could never be stored
-        // keeps the single modulo run.
-        let strict_first = decl_strict_first_runs(
+        // such as a partial def's `_unsafe_rec`). The modulo run goes first, on the run's
+        // budget, and gives the status. A failure ends the check there, with that run's
+        // errors and hotspots, and so does a reported sorry (the status, never stored). Only a
+        // shard that could be stored and whose modulo run passed with no sorry reported runs
+        // the strict check, on a budget of its own: a pass stores it; a refusal at its verdict
+        // is sorry in the closure; a strict check that never reached a verdict (crashed,
+        // timed out or failed its import) leaves it `uncertified`. The outcomes match the
+        // strict-first order this arm had, without its second run on every reported sorry.
+        let could_store = decl_could_be_stored(
             shard_has_sorry,
             split.hygiene.is_clean_for_certification(),
         );
+        let modulo_reply = crate::zygote::eval_with_zygote_pool_for_targets_modulo_sorry(
+            store,
+            toolchain,
+            &local_lean_path,
+            &env_vars,
+            Path::new(&lean_bin),
+            &full_shard_src,
+            &stub_targets,
+            Some(crate::zygote::remaining_timeout_ms(None, *t0)),
+            &file_lean_args,
+            true,
+        )
+        .with_context(|| {
+            format!(
+                "Zygote check failed for `{}` in {} (lines {}..={})",
+                target_decl,
+                file.display(),
+                shard.start_line,
+                shard.end_line
+            )
+        })?;
+        let reply_passed = |r: &crate::zygote::ZygoteEvalReply| {
+            let c_abi_sound = unsafe {
+                crate::splitter::turbo_spec_is_sound_decl_summary(0, 0, 0, if r.ok { 0 } else { 1 })
+                    != 0
+            };
+            r.import_ok && r.ok && !r.crashed && !r.timed_out && c_abi_sound
+        };
+        let modulo_passed_without_sorry = reply_passed(&modulo_reply)
+            && !modulo_reply.used_sorry
+            && modulo_reply.sorry_decls.is_empty();
+        let strict_ran = decl_strict_check_due(
+            shard_has_sorry,
+            split.hygiene.is_clean_for_certification(),
+            modulo_passed_without_sorry,
+        );
         let mut strict_unfinished = false;
-        let strict_pass_reply = if !strict_first {
+        let strict_pass_reply = if !strict_ran {
             None
         } else {
             let strict_reply = crate::zygote::eval_with_zygote_pool_for_targets(
@@ -4334,7 +4373,7 @@ pub(super) fn check_single_decl(
                 Path::new(&lean_bin),
                 &full_shard_src,
                 &stub_targets,
-                Some(crate::zygote::remaining_timeout_ms(None, *t0)),
+                Some(followup_run_budget_ms(None)),
                 &file_lean_args,
             )
             .with_context(|| {
@@ -4347,57 +4386,16 @@ pub(super) fn check_single_decl(
                 )
             })?;
             strict_unfinished = super::single_file::strict_reply_unfinished(&strict_reply);
-            let strict_c_abi_sound = unsafe {
-                crate::splitter::turbo_spec_is_sound_decl_summary(
-                    0,
-                    0,
-                    0,
-                    if strict_reply.ok { 0 } else { 1 },
-                ) != 0
-            };
-            (strict_reply.import_ok
-                && strict_reply.ok
-                && !strict_reply.crashed
-                && !strict_reply.timed_out
-                && strict_c_abi_sound)
-                .then_some(strict_reply)
+            reply_passed(&strict_reply).then_some(strict_reply)
         };
         let strict_certified = strict_pass_reply.is_some();
-        // The two runs differ only in `--allow-sorry`, so a strict refusal at its verdict that
-        // the modulo run then passes is sorry in the closure, whether or not the modulo reply
-        // names it.
-        let strict_refused = strict_first && !strict_certified && !strict_unfinished;
+        // The two runs differ only in `--allow-sorry`, so a strict refusal at its verdict after
+        // a modulo pass is sorry in the closure, whether or not the modulo reply names it.
+        let strict_refused = strict_ran && !strict_certified && !strict_unfinished;
 
         // A strict pass is the reply of record; otherwise the modulo run answers.
-        let reply = match strict_pass_reply {
-            Some(strict_reply) => strict_reply,
-            None => crate::zygote::eval_with_zygote_pool_for_targets_modulo_sorry(
-                store,
-                toolchain,
-                &local_lean_path,
-                &env_vars,
-                Path::new(&lean_bin),
-                &full_shard_src,
-                &stub_targets,
-                Some(modulo_budget_ms(None, strict_refused, *t0)),
-                &file_lean_args,
-                true,
-            )
-            .with_context(|| {
-                format!(
-                    "Zygote check failed for `{}` in {} (lines {}..={})",
-                    target_decl,
-                    file.display(),
-                    shard.start_line,
-                    shard.end_line
-                )
-            })?,
-        };
-        let c_abi_sound = unsafe {
-            crate::splitter::turbo_spec_is_sound_decl_summary(0, 0, 0, if reply.ok { 0 } else { 1 })
-                != 0
-        };
-        if reply.import_ok && reply.ok && !reply.crashed && !reply.timed_out && c_abi_sound {
+        let reply = strict_pass_reply.unwrap_or(modulo_reply);
+        if reply_passed(&reply) {
             crate::zygote::verify_attested_decl_types(&reply.decl_types, &expected_type_pair)?;
             verified_via_zygote = true;
             zygote_env_cache_hit = reply.env_cache_hit;
@@ -4456,8 +4454,10 @@ pub(super) fn check_single_decl(
             // A shard that could be stored runs the certifying audit first (no `--allow-sorry`)
             // and the diagnostic audit of the same compiled module only when that does not
             // pass; only a certifying pass may back a receipt. Any other shard takes the one
-            // diagnostic audit.
-            let audit_mode = if strict_first {
+            // diagnostic audit. The fallback runs only after the modulo run failed its import,
+            // so no strict check ran before it, and it spends the run's budget as the modulo
+            // run did.
+            let audit_mode = if could_store {
                 crate::zygote::AuditSorryMode::CertifyThenDiagnose
             } else {
                 crate::zygote::AuditSorryMode::Diagnostic
