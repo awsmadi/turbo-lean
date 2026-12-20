@@ -6638,18 +6638,29 @@ pub(crate) fn probe_lean_ro_bwrap_command(
 /// Once per (project, cause): the TRUSTED stock-`lake` statement build proceeding over a
 /// workspace config the static gate cannot model — the refused-dep integrity check needs
 /// the model, so it cannot run, and the next reader of a surprising statement verdict
-/// needs the cause on record.
-fn warn_stock_lake_unmodeled_config_once(project: &Path, e: &anyhow::Error) {
+/// needs the cause on record. `config_unread`: the root config could not be read either, so
+/// the Git ceiling came from Lake's default packages directory and the manifest's.
+fn warn_stock_lake_unmodeled_config_once(project: &Path, e: &anyhow::Error, config_unread: bool) {
     static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
     if WARNED.first_time(
         format!("{:?}\u{0}{e:#}", project.as_os_str()),
         "stock-lake-unmodeled-config",
     ) {
-        eprintln!(
-            "[turbo-lean] warning: kernel statement `lake` for `{}` runs without the static workspace model (the refused-dep check cannot run): {e:#}",
-            project.display()
-        );
+        eprintln!("{}", stock_lake_unmodeled_config_warning(project, e, config_unread));
     }
+}
+
+/// The text of [`warn_stock_lake_unmodeled_config_once`].
+fn stock_lake_unmodeled_config_warning(project: &Path, e: &anyhow::Error, config_unread: bool) -> String {
+    let ceiling = if config_unread {
+        "; the root config could not be read either, so Git's repository search is bounded at Lake's default packages directory and the manifest's, not at the directory the config names"
+    } else {
+        ""
+    };
+    format!(
+        "[turbo-lean] warning: kernel statement `lake` for `{}` runs without the static workspace model (the refused-dep check cannot run): {e:#}{ceiling}",
+        project.display()
+    )
 }
 
 fn statement_toolchain_command(
@@ -6686,6 +6697,8 @@ fn statement_toolchain_command(
         // Lake's packages directories, which bound the repository search of every Git process
         // Lake starts (`apply_offline_lake_git_env`): the root config's and the manifest's, from
         // the resolved root, else from the root config, else from Lake's default directory.
+        // Both arms take them from the same base, the project's canonical directory, which is
+        // the resolved root's.
         let mut packages_dirs = Vec::new();
         if tool == "lake" {
             match crate::module_builder::resolve_project_config(project) {
@@ -6703,21 +6716,25 @@ fn statement_toolchain_command(
                 // a malformed manifest, every soundness refusal, the checks above. The test
                 // is `anyhow`'s own downcast, which finds the marker whether it is the error
                 // itself or sits under context a caller added. This arm runs none of the guard's
-                // checks, and no production route reaches it with such a config: `pr-verify`
-                // resolves the head workspace in full first and fails on any resolve error, and
-                // the base snapshot's seed resolves it again and fails. When the root config
-                // cannot be read either, the ceiling names Lake's default packages directory and
-                // the manifest's, which need not be where the config would keep packages; that
-                // too is a case no production route reaches.
+                // checks. Its one production caller is `pr-verify`'s statement build (`ci-verify`
+                // builds no statement with stock Lake), and no `pr-verify` route reaches it with
+                // such a config: `pr-verify` resolves the head workspace in full first and fails
+                // on any resolve error, and the base snapshot's seed resolves it again and fails
+                // (`trusted_pr_verify_stops_a_marked_workspace_before_the_stock_lake_fallback`).
+                // When the root config cannot be read either, the ceiling names Lake's default
+                // packages directory and the manifest's, which need not be where the config would
+                // keep packages, and the warning says so.
                 Err(e)
                     if e.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>()
                         .is_some() =>
                 {
-                    warn_stock_lake_unmodeled_config_once(project, &e);
-                    let config_dir = crate::module_builder::resolve_package_config(project, true)
-                        .map(|pkg| pkg.packages_dir)
-                        .unwrap_or_else(|_| PathBuf::from(".lake/packages"));
-                    packages_dirs = crate::module_builder::offline_lake_packages_dirs(project, &config_dir);
+                    let base = crate::module_builder::canonicalize_dir_cached(project)
+                        .unwrap_or_else(|| project.to_path_buf());
+                    let config_dir = crate::module_builder::resolve_package_config(&base, true)
+                        .map(|pkg| pkg.packages_dir);
+                    warn_stock_lake_unmodeled_config_once(project, &e, config_dir.is_err());
+                    let config_dir = config_dir.unwrap_or_else(|_| PathBuf::from(".lake/packages"));
+                    packages_dirs = crate::module_builder::offline_lake_packages_dirs(&base, &config_dir);
                 }
                 Err(e) => {
                     return Err(e.context(
@@ -18270,6 +18287,9 @@ root = "Spoof"
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Set, the strict toolchain switch fails the resolve at the toolchain, before the
+        // lakefile model runs, so the stage would fail for another reason than the marker.
+        let _strict = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_STRICT_TOOLCHAIN");
         let dir = fixture_root.join(format!("marked_workspace_{}", pack::next_tmp_id()));
         let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
         let tc = include_str!("../../../lean/lean-toolchain");
@@ -18325,9 +18345,75 @@ root = "Spoof"
             None,
         )
         .expect_err("trusted pr-verify must stop the marked workspace");
+        // The stage's context alone would match any failure of that resolve; the marker, read
+        // with the downcast the fallback arm uses, says it stopped for this config.
         assert!(
-            format!("{pr_err:#}").contains("PR static Lean option validation failed"),
-            "the full resolve stops it before any statement build: {pr_err:#}"
+            format!("{pr_err:#}").contains("PR static Lean option validation failed")
+                && pr_err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_some(),
+            "the full resolve stops it, on the marker, before any statement build: {pr_err:#}"
+        );
+        Ok(())
+    }
+
+    /// The trusted stock-lake command's fallback arm, for a config the static model cannot
+    /// represent whose root config cannot be read either, bounds Git's repository search at
+    /// Lake's default packages directory and the manifest's, built from the same base as the
+    /// resolved arm, the project's canonical directory, however the project path is spelled
+    /// (here through `..`). The resolved arm's pair is pinned by
+    /// `trusted_stock_lake_command_bounds_git_at_the_manifests_packages_directory`. The warning
+    /// names where that ceiling came from.
+    #[test]
+    fn trusted_stock_lake_fallback_bounds_git_from_the_resolved_root() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _strict = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_STRICT_TOOLCHAIN");
+        let dir = fixture_root.join(format!("fallback_ceiling_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let root = dir.join("app");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(dir.join("side"))?;
+        fs::write(root.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+        fs::write(root.join("lakefile.toml"), "name = \"app\"\nzzz_unknown_key = 1\n")?;
+        fs::write(
+            root.join("lake-manifest.json"),
+            r#"{"version": "1.1.0", "packagesDir": "vendor/pkgs", "packages": []}"#,
+        )?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let err = crate::module_builder::resolve_project_config(&root)
+            .expect_err("control: the unknown key refuses the resolve");
+        assert!(
+            err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_some(),
+            "control: the refusal carries the marker the fallback keys on: {err:#}"
+        );
+        assert!(
+            crate::module_builder::resolve_package_config(&root, true).is_err(),
+            "premise: the root config cannot be read either"
+        );
+        let warning = stock_lake_unmodeled_config_warning(&root, &err, true);
+        assert!(warning.contains("default packages directory and the manifest's"), "{warning}");
+        assert!(
+            !stock_lake_unmodeled_config_warning(&root, &err, false).contains("default packages directory"),
+            "control: a readable root config names no default"
+        );
+        if !crate::pack::tests::skip_unless_toolchain(&root) {
+            return Ok(());
+        }
+        let spelled = dir.join("side").join("..").join("app");
+        let command = statement_toolchain_command(&spelled, false, "lake", None, &[])?;
+        let ceiling = command
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_CEILING_DIRECTORIES")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let canon = root.canonicalize()?;
+        let wanted = [canon.join(".lake/packages"), canon.join("vendor/pkgs")].map(|p| p.display().to_string());
+        let entries: Vec<&str> = ceiling.split(':').collect();
+        assert!(
+            entries.len() >= 2 && entries[..2] == [wanted[0].as_str(), wanted[1].as_str()],
+            "the ceiling names both directories from the canonical root: {ceiling}"
         );
         Ok(())
     }

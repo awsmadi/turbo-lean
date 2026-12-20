@@ -9614,11 +9614,12 @@ pub(crate) fn offline_lake_packages_dirs(root: &Path, config_packages_dir: &Path
 /// bring build outputs, not a config: at Lake 4.37, from three sources (a package's GitHub
 /// release build, a Reservoir build archive, and an artifact cache a package names with
 /// `downloadCacheService`). And the trusted stock-lake arm's warn-and-run fallback for a config
-/// the static model cannot represent, which runs none of these checks: no production route
-/// reaches it with such a config, since `pr-verify` resolves the head workspace in full and fails
-/// on any resolve error before a statement build, and the base snapshot's seed resolves it again
-/// (`snapshot_import_config`) and fails; a config edited between those resolves and the run is
-/// what remains. The Lake materialization query runs under the same environment and takes the
+/// the static model cannot represent, which runs none of these checks. Its one production caller
+/// is `pr-verify`'s statement build (`ci-verify` builds no statement with stock Lake), and no
+/// `pr-verify` route reaches it with such a config, since `pr-verify` resolves the head workspace
+/// in full and fails on any resolve error before a statement build, and the base snapshot's seed
+/// resolves it again (`snapshot_import_config`) and fails; a config edited between those resolves
+/// and the run is what remains. The Lake materialization query runs under the same environment and takes the
 /// same check, with its own remedy ([`materialize_lake_recipes`]); the other callers of
 /// [`ensure_lake_may_load_workspace`] keep its narrower answer.
 pub(crate) fn ensure_trusted_stock_lake_may_load_workspace(cfg: &ProjectConfig) -> Result<()> {
