@@ -946,11 +946,13 @@ pub(crate) fn checked_toolchain_search_entries(
 /// unscoped daemon, or a request that carried no cwd. A scope that carries an empty or
 /// relative cwd is a bad scope, not an absent base, so it is its own `Err` naming the value;
 /// the `/mcp` entrance checks absoluteness before it scopes a request, so that arm is a
-/// belt. An unreadable process cwd is an `Err` too. Callers pick their own disposition:
-/// the strict sites propagate an `Err` and fail closed when a relative input meets no base
-/// (the hash resolver, the project-dir rule, the serving anchor), the tolerant readers fold
-/// both shapes to no base and need one only for a relative entry, and the two MCP launch
-/// sites name their own fallbacks.
+/// belt. An unreadable process cwd is an `Err` too. Callers pick their own disposition. The
+/// strict sites read the base only for a relative input, and fail closed when that input
+/// meets no base or a bad one: the hash resolver, the project-dir rule, the serving anchor,
+/// and the build's relative-prefix plan. An absolute input never reads it. The zygote
+/// dispatch and audit read it up front, into a cache key and a request base, so a bad scope
+/// fails them whatever the entries. The tolerant readers fold both shapes to no base and
+/// need one only for a relative entry. The two MCP launch sites name their own fallbacks.
 pub(crate) fn default_lean_path_anchor_cwd() -> Result<Option<PathBuf>> {
     caller_env(
         |s| match &s.caller_cwd {
@@ -1010,6 +1012,30 @@ mod anchor_base_tests {
                 "{msg}"
             );
         }
+    }
+
+    /// The serving anchor reads the base only for a relative entry: under a scope whose cwd
+    /// is relative, an absolute entry still anchors, while a relative one fails closed
+    /// naming the bad scope.
+    #[test]
+    fn an_absolute_entry_anchors_under_a_bad_scope() {
+        let _s = ScopedCallerEnvGuard::new(ScopedCallerEnv {
+            lean_path: None,
+            ld_library_path: None,
+            lean_stack_size_kb: None,
+            caller_cwd: Some(PathBuf::from("rel/caller")),
+        });
+        assert_eq!(
+            anchor_lean_path_entry(PathBuf::from("/abs/entry")).ok(),
+            Some(PathBuf::from("/abs/entry")),
+            "an absolute entry needs no base, so a bad scope must not fail it"
+        );
+        let msg = format!(
+            "{:#}",
+            anchor_lean_path_entry(PathBuf::from("rel/entry"))
+                .expect_err("a relative entry under a bad scope must fail closed")
+        );
+        assert!(msg.contains("not an absolute path"), "{msg}");
     }
 }
 
@@ -1504,7 +1530,13 @@ pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Pat
     Ok(norm)
 }
 
+/// `anchor_lean_path_entry_with_base` against the request's anchor base, read only for a
+/// relative entry: an absolute entry needs no base, so a bad scoped cwd or an unreadable
+/// process cwd cannot fail it.
 pub(crate) fn anchor_lean_path_entry(p: PathBuf) -> Result<PathBuf> {
+    if p.is_absolute() {
+        return anchor_lean_path_entry_with_base(p, None);
+    }
     anchor_lean_path_entry_with_base(p, default_lean_path_anchor_cwd()?.as_deref())
 }
 

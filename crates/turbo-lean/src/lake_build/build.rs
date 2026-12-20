@@ -2107,11 +2107,15 @@ impl BuildCoverage {
         crate::module_builder::ensure_caller_lean_path_utf8()?;
         let mut prefixes = Vec::new();
         let Some(raw) = crate::module_builder::raw_caller_lean_path_os() else { return Ok(prefixes) };
+        // The base is read only when a relative entry needs it, so an all-absolute value
+        // never fails on a base it does not use.
+        let relative: Vec<PathBuf> = crate::module_builder::split_lean_path_entries(&raw).filter(|p| p.is_relative()).collect();
+        if relative.is_empty() { return Ok(prefixes) }
         let base = crate::module_builder::default_lean_path_anchor_cwd()?.ok_or_else(|| anyhow::anyhow!("relative LEAN_PATH requires a valid absolute caller cwd"))?;
         let resolve = |p: &Path| -> Result<Option<PathBuf>> {
             match p.canonicalize() { Ok(path) => Ok(Some(path)), Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None), Err(e) => Err(e.into()) }
         };
-        for dir in crate::module_builder::split_lean_path_entries(&raw).filter(|p| p.is_relative()) {
+        for dir in relative {
             let caller = resolve(&base.join(&dir))?;
             for pkg in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs) {
                 anyhow::ensure!(resolve(&pkg.pkg_root.join(&dir))? == caller, "inconsistent LEAN_PATH prefix {} for package {}", dir.display(), pkg.name);
@@ -3295,4 +3299,53 @@ fn sourceless_root_lib_lean_oleans_fail_closed_for_toolchain_and_dep_pkgs() -> R
     match prev { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }
     let _ = fs::remove_dir_all(&dir);
     res
+}
+
+/// The build plan's relative-prefix read takes the anchor base only when a relative entry
+/// needs it: under a scope whose cwd is relative, an all-absolute caller value plans with no
+/// prefixes, while a relative entry still fails closed.
+#[cfg(test)]
+#[test]
+fn relative_prefixes_read_the_base_only_for_a_relative_entry() -> Result<()> {
+    use crate::module_builder::{resolve_project_config, ScopedCallerEnv, ScopedCallerEnvGuard};
+    // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+    let fixture_root = crate::pack::tests::session_fixture_root();
+    let dir = fixture_root.join(format!("relpfx-{}", crate::pack::next_tmp_id()));
+    fs::create_dir_all(dir.join("abs-entry"))?;
+    let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+    fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+    fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+    fs::write(dir.join("App.lean"), "def appValue : Nat := 1\n")?;
+    let dir = dir.canonicalize()?;
+    let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+    let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+    if !crate::pack::tests::skip_unless_toolchain(&dir) {
+        return Ok(());
+    }
+    let cfg = resolve_project_config(&dir)?;
+    let scope = |lean_path: String| {
+        ScopedCallerEnvGuard::new(ScopedCallerEnv {
+            lean_path: Some(lean_path),
+            ld_library_path: None,
+            lean_stack_size_kb: None,
+            caller_cwd: Some(PathBuf::from("rel/caller")),
+        })
+    };
+    {
+        let _s = scope(dir.join("abs-entry").display().to_string());
+        assert_eq!(
+            BuildCoverage::relative_prefixes(&cfg)?,
+            Vec::new(),
+            "an all-absolute caller value needs no base, so a bad scope must not fail the plan"
+        );
+    }
+    let _s = scope("rel-entry".to_string());
+    let msg = format!(
+        "{:#}",
+        BuildCoverage::relative_prefixes(&cfg)
+            .expect_err("a relative caller entry under a bad scope must fail closed")
+    );
+    assert!(msg.contains("absolute"), "{msg}");
+    Ok(())
 }
