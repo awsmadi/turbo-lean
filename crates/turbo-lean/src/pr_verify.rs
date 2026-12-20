@@ -6448,7 +6448,8 @@ fn warn_probe_sandbox_downgrade_once(project: &Path, cause: &str) {
 /// static project config resolution is unavailable; when false, returns `Ok(None)` (the
 /// trusted caller falls back to DAC `0o400`/`0o500` isolation) when `bwrap` is unavailable
 /// on the host or the project config did not resolve, each downgrade said once (the host
-/// fact per process, the config failure per (project, cause)). A search-path failure (a
+/// fact per process on Linux, the one host bwrap runs on; the config failure per (project,
+/// cause)). A search-path failure (a
 /// `:`-carrying or non-UTF-8 lib dir) propagates either way: DAC isolation would run
 /// against the same broken path.
 pub(crate) fn probe_lean_ro_bwrap_command(
@@ -6465,13 +6466,17 @@ pub(crate) fn probe_lean_ro_bwrap_command(
                 "Declaration-identity probe requires a working bubblewrap (`bwrap`) sandbox: fail-closed sandbox gate"
             );
         }
-        // A host-level cause, said once per process rather than once per project.
-        static BWRAP_ABSENT_WARNED: std::sync::Once = std::sync::Once::new();
-        BWRAP_ABSENT_WARNED.call_once(|| {
-            eprintln!(
-                "[turbo-lean] warning: declaration-identity probes run WITHOUT the bwrap sandbox (DAC isolation only): bubblewrap (`bwrap`) is unavailable on this host"
-            );
-        });
+        // A host-level cause, said once per process rather than once per project, and on
+        // Linux only: bubblewrap exists on no other host, so there DAC isolation is the
+        // probe's posture, not a downgrade.
+        if cfg!(target_os = "linux") {
+            static BWRAP_ABSENT_WARNED: std::sync::Once = std::sync::Once::new();
+            BWRAP_ABSENT_WARNED.call_once(|| {
+                eprintln!(
+                    "[turbo-lean] warning: declaration-identity probes run WITHOUT the bwrap sandbox (DAC isolation only): bubblewrap (`bwrap`) is unavailable on this host"
+                );
+            });
+        }
         return Ok(None);
     };
     // The probe env's two halves split by cause: a config-resolve failure may downgrade to
