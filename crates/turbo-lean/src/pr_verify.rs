@@ -9941,18 +9941,20 @@ enum ConLecheClosure<'a> {
     Bound(&'a crate::zygote::ClosureSnapshot),
 }
 
-/// Run `batch` through `run`. When the run is refused only because two roots of
-/// the batch store different constants of one name
+/// Run `batch` through `run`. When the run is refused because two modules of the
+/// closure it loaded store different constants of one name
 /// ([`crate::kernel::is_con_leche_duplicate_constant_rejection`]), run alone each
 /// root of the batch that is in `cover` instead (a cover of the whole root set,
-/// [`con_leche_retry_cover`], computed only on that refusal). That refusal is a
-/// fact about the grouping, not about any root, so the roots are checked again
-/// apart. A con-leche run with no `--constant` checks every constant of its
-/// roots' closures, so a root left out lies inside the closure of a cover root
-/// and is checked by that root's run, here or in its own batch: every root is
-/// checked alone or inside a covering run. A clash inside one closure, or any
-/// other rejection, still fails, and a cover root refused on its own fails the
-/// roots it covers with it. Every run must be accepted; the first downgrade a
+/// [`con_leche_retry_cover`], computed only on that refusal). Such a refusal may
+/// be a fact about the grouping alone, two roots' separate closures meeting in
+/// one run, so the roots are checked again apart; a clash inside one root's
+/// closure fails again there. If the retry cannot be set up, the error carries
+/// the refusal it was answering. A con-leche run with no `--constant` checks
+/// every constant of its roots' closures, so a root left out lies inside the
+/// closure of a cover root and is checked by that root's run, here or in its own
+/// batch: every root is checked alone or inside a covering run. Any other
+/// rejection still fails, and a cover root refused on its own fails the roots it
+/// covers with it. Every run must be accepted; the first downgrade a
 /// run reports is returned, as [`verify_root_partition`] does. A one-root batch,
 /// or any other error, passes through unchanged.
 fn verify_con_leche_batch_or_each_root<T>(
@@ -9962,10 +9964,14 @@ fn verify_con_leche_batch_or_each_root<T>(
 ) -> Result<Option<T>> {
     match run(batch) {
         Err(err) if batch.len() > 1 && crate::kernel::is_con_leche_duplicate_constant_rejection(&err) => {
-            let cover = cover()?;
+            let cover = cover().map_err(|setup| {
+                setup.context(format!(
+                    "could not set up the per-root retry of a batch con-leche refused: {err:#}"
+                ))
+            })?;
             let alone: Vec<&String> = batch.iter().filter(|root| cover.contains(*root)).collect();
             eprintln!(
-                "[turbo-lean] con-leche refused a batch of {} roots only for a name two of them both declare; checking on its own each of the {} whose closures cover the rest: {alone:?}",
+                "[turbo-lean] con-leche refused a batch of {} roots for a name two modules of its closure both declare, which may be two roots' separate closures meeting; checking on its own each of the {} whose closures cover the rest (a clash inside one closure fails again there): {alone:?}",
                 batch.len(),
                 alone.len()
             );
@@ -27400,8 +27406,9 @@ end ParityNs
     /// over its whole closure. The retry now runs only the cover, the roots no other root's
     /// closure contains: here the two heads no head imports. The third head and every dependency
     /// lie inside a cover root's closure, and so does a root of another batch, which its own
-    /// batch's retry then leaves out. A cover root refused on its own still fails loud, the
-    /// cover falls back to every root when the graph it reads has a cycle, and a ci-verify set
+    /// batch's retry then leaves out. A cover root refused on its own still fails loud, a retry
+    /// that cannot be set up keeps the refusal it answers, the cover falls back to every root
+    /// when the graph it reads has a cycle, and a ci-verify set
     /// whose modules import one another is not its own cover. The runner stands in for
     /// con-leche and counts its runs.
     #[test]
@@ -27487,6 +27494,13 @@ end ParityNs
             .unwrap_err();
             assert!(format!("{err:#}").contains(CON_LECHE_DUPLICATE_CONSTANT_TEXT), "{err:#}");
             assert_eq!(*calls.borrow(), vec![roots.clone(), names(&["Head.A"])]);
+
+            // A retry that cannot be set up keeps the refusal it was answering.
+            let setup_fails = || -> Result<BTreeSet<String>> { anyhow::bail!("planted header read failure") };
+            let err = verify_con_leche_batch_or_each_root(&roots, setup_fails, con_leche).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("planted header read failure"), "{msg}");
+            assert!(msg.contains(CON_LECHE_DUPLICATE_CONSTANT_TEXT), "the refusal is kept: {msg}");
 
             // A dependency batch refused for the name runs nothing more: its roots lie inside the
             // heads' closures, and the heads' own batch checks them.
