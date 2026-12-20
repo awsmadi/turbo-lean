@@ -18332,6 +18332,51 @@ root = "Spoof"
         Ok(())
     }
 
+    /// The trusted stock-lake command bounds Git's repository search at both packages
+    /// directories when the manifest names one the root config does not: Lake materializes the
+    /// manifest's entries under the manifest's `packagesDir`, and the resolve accepts the pair.
+    /// With the config's directory alone, a package directory with no repository under the
+    /// manifest's would reach the workspace's repository above it.
+    #[test]
+    fn trusted_stock_lake_command_bounds_git_at_the_manifests_packages_directory() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("divergent_packages_dir_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let root = dir.join("app");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+        fs::write(root.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(
+            root.join("lake-manifest.json"),
+            r#"{"version": "1.1.0", "packagesDir": "vendor/pkgs", "packages": []}"#,
+        )?;
+        fs::write(root.join("App.lean"), "def a := 1\n")?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let cfg = crate::module_builder::resolve_project_config(&root)?;
+        assert_eq!(
+            cfg.root_pkg.packages_dir,
+            Path::new(".lake/packages"),
+            "premise: the root config keeps Lake's default packages directory"
+        );
+        let command = statement_toolchain_command(&root, false, "lake", None, &[])?;
+        let ceiling = command
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_CEILING_DIRECTORIES")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let entries: Vec<&str> = ceiling.split(':').collect();
+        let pkg_root = cfg.root_pkg.pkg_root.clone();
+        for wanted in [pkg_root.join(".lake/packages"), pkg_root.join("vendor/pkgs")] {
+            let wanted = wanted.to_string_lossy().into_owned();
+            assert!(entries.contains(&wanted.as_str()), "the ceiling names {wanted}: {ceiling}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn kernel_policy_is_resolved_at_base_and_never_admits_forbidden_axioms() -> Result<()> {
         let _env_guard = crate::pack::tests::env_test_lock()

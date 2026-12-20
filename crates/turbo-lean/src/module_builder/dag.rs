@@ -9460,13 +9460,16 @@ fn lake_materialization_fetch_hint(output: &str) -> Option<String> {
 /// (before any ceiling the process already sets), so Git started in a package directory with no
 /// repository of its own finds none, instead of reaching a repository above it: the workspace's
 /// own, whose objects a change to the workspace can supply. A package's own repository, and the
-/// workspace's at its root, are found as before. A directory whose path holds `:`, the list's
-/// separator, cannot be named in it and is left out; the guard's checks still cover packages
-/// there. The Lake materialization query and the trusted stock-lake build both run under it.
+/// workspace's at its root, are found as before. Each directory is named by its absolute path,
+/// resolved against this process's working directory, since Git ignores a relative entry. A
+/// directory whose path holds `:`, the list's separator, cannot be named in it and is left out,
+/// and so is one with no absolute form; the guard's checks still cover packages there. The Lake
+/// materialization query and the trusted stock-lake build both run under it.
 pub(crate) fn apply_offline_lake_git_env<'a>(cmd: &'a mut Command, packages_dirs: &[PathBuf]) -> &'a mut Command {
     let inherited = std::env::var_os("GIT_CEILING_DIRECTORIES").filter(|v| !v.is_empty());
     let mut ceiling = std::ffi::OsString::new();
-    let nameable = packages_dirs.iter().map(|d| d.as_os_str()).filter(|d| !d.as_encoded_bytes().contains(&b':'));
+    let absolute: Vec<PathBuf> = packages_dirs.iter().filter_map(|d| std::path::absolute(d).ok()).collect();
+    let nameable = absolute.iter().map(|d| d.as_os_str()).filter(|d| !d.as_encoded_bytes().contains(&b':'));
     for entry in nameable.chain(inherited.as_deref()) {
         if !ceiling.is_empty() {
             ceiling.push(":");
@@ -17058,14 +17061,16 @@ mod tests {
     }
 
     /// `apply_offline_lake_git_env` names every packages directory it can in Git's ceiling list,
-    /// before any ceiling the process sets, and leaves out one whose path holds `:`, the list's
-    /// separator, rather than name two wrong directories.
+    /// before any ceiling the process sets, each by its absolute path (Git ignores a relative
+    /// entry, so a relative workspace would otherwise get no ceiling), and leaves out one whose
+    /// path holds `:`, the list's separator, rather than name two wrong directories.
     #[test]
     fn offline_lake_git_env_names_each_packages_directory_once() {
         let dirs = [
             PathBuf::from("/w/a/.lake/packages"),
             PathBuf::from("/w/a/pkgs"),
             PathBuf::from("/w/b:c/.lake/packages"),
+            PathBuf::from("rel/ws/.lake/packages"),
         ];
         let mut cmd = Command::new("git");
         apply_offline_lake_git_env(&mut cmd, &dirs);
@@ -17075,8 +17080,10 @@ mod tests {
             .and_then(|(_, v)| v)
             .map(|v| v.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let relative = std::path::absolute("rel/ws/.lake/packages").expect("the test's working directory");
+        let relative = relative.to_string_lossy();
         let entries: Vec<&str> = ceiling.split(':').collect();
-        assert_eq!(&entries[..2], ["/w/a/.lake/packages", "/w/a/pkgs"], "{ceiling}");
+        assert_eq!(&entries[..3], ["/w/a/.lake/packages", "/w/a/pkgs", &*relative], "{ceiling}");
         assert!(!ceiling.contains("/w/b"), "a directory holding `:` is left out: {ceiling}");
     }
 
