@@ -5426,7 +5426,7 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
         assert_eq!(second_file_val["status"], "all_shards_cached");
         assert_eq!(second_file_val["shard_hits"], 2);
         assert_eq!(second_file_val["shard_misses"], 0);
-        // Every shard hit: nothing owed (this arm used to emit no persistence field).
+        // Every shard hit: nothing owed, and the arm still reports its persistence field.
         assert_receipts_fields(&second_file_val, true, "not_due");
 
         // A warm hit answers before the remote search path is derived: with that

@@ -17292,8 +17292,8 @@ mod tests {
         Ok(())
     }
 
-    /// One call over more roots than the old 64-entry bound keeps every root it walked, so the
-    /// next call over the same roots walks none of them again.
+    /// The memo keeps every root a call walked, however many the call names (70 here), so
+    /// the next call over the same roots walks none of them again.
     #[test]
     fn source_imports_memo_keeps_a_call_over_many_roots() -> Result<()> {
         let base = TempDirGuard(std::env::temp_dir().join(format!("tl-srcimp-many-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
