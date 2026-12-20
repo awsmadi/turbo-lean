@@ -9556,7 +9556,8 @@ pub(crate) fn ensure_trusted_stock_lake_may_load_workspace(cfg: &ProjectConfig) 
 pub(crate) const LAKE_PACKAGE_OVERRIDES_FILE: &str = ".lake/package-overrides.json";
 
 /// [`ensure_trusted_stock_lake_may_load_workspace`]'s check, naming `remedy` in its refusals of a
-/// package directory with no config and of a checkout off its manifest revision.
+/// package directory with no config and of a manifest it cannot place; a checkout off its
+/// manifest revision names its own remedy ([`off_revision_remedy`]).
 fn ensure_offline_lake_may_load_workspace(cfg: &ProjectConfig, remedy: &str) -> Result<()> {
     ensure_lake_may_load_workspace(cfg)?;
     let roots: HashSet<&Path> = cfg.dep_pkgs.iter().map(|p| p.pkg_root.as_path()).collect();
@@ -9609,6 +9610,12 @@ fn manifest_entry_checkout(packages_dir: &Path, dir: &Path) -> Option<PathBuf> {
 /// revision is refused outright. The guard cannot tell a stale entry from one a `require`
 /// reaches, since the resolve keeps no list of `require`s, so a stale entry whose repository
 /// holds its pinned commit at another HEAD is refused as well.
+///
+/// The check runs, by design, wherever turbo-lean runs Lake offline: the trusted stock-lake build
+/// and the Lake materialization query of an ordinary trusted resolve. So a checkout that holds a
+/// new pin but sits at an old one (two branches, both fetched) is refused on both, where Lake
+/// would move it; the refusal names checking the commit out ([`off_revision_remedy`]), not the
+/// arm's `remedy`, which names a fetch.
 fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, remedy: &str) -> Result<()> {
     let root = cfg.root_pkg.pkg_root.as_path();
     let mut git_entries = cfg.manifest_packages.iter().filter(|mp| mp.pkg_type == "git").peekable();
@@ -9666,14 +9673,26 @@ fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, remedy: &st
                 "`{rev}`, which its manifest entry names instead of a commit id, so the gate cannot tell which tree Lake would load; record the commit id in lake-manifest.json"
             ),
             Some(head) => format!(
-                "its manifest revision {rev}, a tree the gate never read: the checkout is at {head}; check out {rev} there or record {head} in lake-manifest.json, or {remedy}"
+                "its manifest revision {rev}, a tree the gate never read: the checkout is at {head}; {}, or record {head} in lake-manifest.json",
+                off_revision_remedy(&checkout, rev)
             ),
             None => format!(
-                "its manifest revision {rev}, and the gate cannot read which commit the checkout is at; check out {rev} there, or {remedy}"
+                "its manifest revision {rev}, and the gate cannot read which commit the checkout is at; {}",
+                off_revision_remedy(&checkout, rev)
             ),
         }));
     }
     Ok(())
+}
+
+/// What the off-revision refusal names to do. The repository holds the pinned commit, so a
+/// fetch would not help: checking the commit out would, or letting Lake move the checkout
+/// itself outside turbo-lean. Both arms that run Lake offline name it.
+fn off_revision_remedy(checkout: &Path, rev: &str) -> String {
+    format!(
+        "run `git -C {} checkout --detach {rev}`, or run `lake` outside turbo-lean, which moves the checkout itself",
+        checkout.display()
+    )
 }
 
 /// The commit trusted Git reads at HEAD of the repository at `checkout/.git`, for a HEAD the
@@ -16639,6 +16658,80 @@ mod tests {
         Ok(())
     }
 
+    /// The branch-switch shape on an ordinary trusted resolve: two branches pin different
+    /// revisions of a dependency, both fetched, and its checkout holds the new pin but sits at
+    /// the old one. The Lake materialization query runs the revision check, by design, and refuses
+    /// before Lake would move the checkout. The commit is present, so the refusal names checking
+    /// it out, not a fetch. Control: at its pin the query runs.
+    #[test]
+    fn lake_materialization_names_the_checkout_for_a_repository_off_its_pin() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("branch-switch")?;
+        fx.apply_env(&env_guard);
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&fx.proj)? else {
+            return Ok(());
+        };
+        let git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
+        if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+            git_guard.set("TURBO_LEAN_GIT", &git_bin);
+        }
+        let git = |args: &[&str]| -> Result<String> {
+            let out = Command::new(&git_bin)
+                .arg("-C")
+                .arg(&fx.otherdep_dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"])
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        git(&["init", "-q"])?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-q", "-m", "old pin"])?;
+        let old = git(&["rev-parse", "HEAD"])?;
+        fs::write(fx.otherdep_dir.join("Extra.lean"), "def e := 1\n")?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-q", "-m", "new pin"])?;
+        let new = git(&["rev-parse", "HEAD"])?;
+        git(&["checkout", "-q", "--detach", &old])?;
+        let entry = |name: &str, rev: &str| {
+            serde_json::json!({
+                "type": "git", "name": name, "url": format!("https://example.invalid/{name}.git"),
+                "rev": rev, "inherited": false
+            })
+        };
+        let manifest = serde_json::json!({
+            "version": "1.1.0", "packagesDir": ".lake/packages",
+            "packages": [entry("recip", &"1".repeat(40)), entry("otherdep", &new)]
+        });
+        fs::write(fx.proj.join("lake-manifest.json"), manifest.to_string())?;
+        clear_p4_h1_in_process_memos_for_test();
+        let err = match resolve_project_config_with_trust(&fx.proj, false) {
+            Ok(_) => panic!("the materialization query must refuse a checkout off its pin"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("`otherdep`")
+                && err.contains(&format!("its manifest revision {new}"))
+                && err.contains(&format!("the checkout is at {old}"))
+                && err.contains(&format!("checkout --detach {new}"))
+                && !err.contains(LAKE_MATERIALIZATION_REMEDY),
+            "{err}"
+        );
+        assert_eq!(fx.lake_calls(), 0, "the refusal comes before Lake runs");
+        git(&["checkout", "-q", "--detach", &new])?;
+        clear_p4_h1_in_process_memos_for_test();
+        resolve_project_config_with_trust(&fx.proj, false)?;
+        assert_eq!(fx.lake_calls(), 1, "control: at its pin the query runs");
+        Ok(())
+    }
+
     /// Lake compares a present Git checkout's HEAD with its manifest revision and, when they
     /// differ and the checkout holds the pinned commit, checks that commit out with no transport,
     /// over the tree the resolve read. The trusted stock-lake guard refuses such a checkout and
@@ -16678,7 +16771,8 @@ mod tests {
                 && err.contains(&format!("its manifest revision {pinned}"))
                 && err.contains(&format!("the checkout is at {drifted}"))
                 && err.contains("lake-manifest.json")
-                && err.contains(UNREAD_LAKE_PACKAGE_REMEDY),
+                && err.contains(&format!("checkout --detach {pinned}"))
+                && !err.contains(UNREAD_LAKE_PACKAGE_REMEDY),
             "{err}"
         );
         fs::write(&head, "ref: refs/heads/nowhere\n")?;

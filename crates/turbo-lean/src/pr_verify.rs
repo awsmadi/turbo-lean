@@ -18237,7 +18237,7 @@ root = "Spoof"
             err.contains("`dep`")
                 && err.contains(&format!("its manifest revision {rev_a}"))
                 && err.contains(&format!("the checkout is at {rev_b}"))
-                && err.contains(crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY),
+                && err.contains(&format!("checkout --detach {rev_a}")),
             "{err}"
         );
         let out = offline.args(["build", "App"]).output()?;
