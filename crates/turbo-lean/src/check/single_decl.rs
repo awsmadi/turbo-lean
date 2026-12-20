@@ -4014,6 +4014,43 @@ pub(super) fn allow_sorry_decl_answer(
     }
 }
 
+/// What a strict check's reply names as sorry holders, kept as attribution only when the
+/// check refused for a sorry: a pass names none, and a check that reached no verdict, or
+/// refused for another reason, settled nothing about sorry.
+pub(super) fn strict_sorry_holders(
+    strict: StrictOutcome,
+    reply: Option<&crate::zygote::ZygoteEvalReply>,
+) -> Vec<String> {
+    match (strict, reply) {
+        (StrictOutcome::RefusedForSorry, Some(r)) => r.sorry_decls.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// The sorry holders an `--allow-sorry` decl answer names, sorted and without repeats: what
+/// the reply of record or the audit named, and what a strict check that refused for a sorry
+/// named (`strict_named`), since that refusal is sorry in the closure and the worker named
+/// where it met it; a later run that names none would otherwise leave the target blamed for
+/// a sorry the strict check found in another declaration. The target is named only when a
+/// sorry is known and no run named any, so a modulo-sorry status always names one. Pinned by
+/// `allow_sorry_decl_arm_keeps_the_strict_checks_attribution`.
+pub(super) fn allow_sorry_sorry_holders(
+    target: &str,
+    used_sorry: bool,
+    strict_named: &[String],
+    mut named: Vec<String>,
+) -> Vec<String> {
+    if used_sorry {
+        named.extend(strict_named.iter().cloned());
+        if named.is_empty() {
+            named.push(target.to_string());
+        }
+    }
+    named.sort();
+    named.dedup();
+    named
+}
+
 /// The strict outcome a reply reached; `passed` is the run's own pass test (import, verdict,
 /// no crash or timeout, the C ABI soundness check). A pass that reports a sorry is a
 /// refusal for sorry: `ok` alone is not proof of no sorry, the same belt the certifying
@@ -4619,6 +4656,9 @@ pub(super) fn check_single_decl(
                 }
             }
         };
+        // A strict check that refused for a sorry named where it met it; the answer keeps
+        // that attribution whatever the modulo route names (`allow_sorry_sorry_holders`).
+        let strict_named = strict_sorry_holders(strict, strict_reply.as_ref());
         // The modulo route's budget clock: the run's own when no strict run came first, a
         // fresh one otherwise. The compiled-module audit that stands in for a modulo run
         // whose import failed spends what is left of it, so the check stays within twice
@@ -4745,13 +4785,7 @@ pub(super) fn check_single_decl(
         let answer = allow_sorry_decl_answer(strict, modulo, certifiable);
         let used_sorry = answer.used_sorry;
 
-        // Sorry no reply named (a strict refusal, or a reply that set `used_sorry` with an
-        // empty list) is attributed to the target, so a modulo-sorry status always names one.
-        if used_sorry && sorry_decls.is_empty() {
-            sorry_decls.push(target_decl.to_string());
-        }
-        sorry_decls.sort();
-        sorry_decls.dedup();
+        sorry_decls = allow_sorry_sorry_holders(target_decl, used_sorry, &strict_named, std::mem::take(&mut sorry_decls));
 
         let dur_ms = t0.elapsed().as_millis() as i64;
         // The arm's gate, read from the table so the summary reports the same facts: the

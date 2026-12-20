@@ -7377,6 +7377,53 @@ fn allow_sorry_strict_outcome_reads_a_reported_sorry() {
     assert_eq!(strict_outcome_of_reply(&reply(false), false), S::RefusedOther, "a refusal with no sorry lines");
 }
 
+/// A strict pass that names a sorry holder reads as a refusal for sorry, and the answer keeps
+/// that name whatever the modulo route names: a modulo run that names none leaves the holder
+/// named, never the target. The target is named only when no run named a holder. A strict
+/// check that reached no verdict, or refused for another reason, attributes nothing.
+#[test]
+fn allow_sorry_decl_arm_keeps_the_strict_checks_attribution() {
+    use super::single_decl::{
+        allow_sorry_decl_answer, allow_sorry_sorry_holders, strict_outcome_of_reply, strict_sorry_holders,
+        ModuloOutcome as M, StrictOutcome as S,
+    };
+    use crate::zygote::ZygoteEvalReply;
+    let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let strict_reply =
+        ZygoteEvalReply { ok: true, import_ok: true, sorry_decls: names(&["Mod.lemS"]), ..Default::default() };
+    let strict = strict_outcome_of_reply(&strict_reply, true);
+    assert_eq!(strict, S::RefusedForSorry, "control: a pass that names a holder refuses for sorry");
+    let answer = allow_sorry_decl_answer(strict, M::Passed { sorry: false }, true);
+    assert!(answer.used_sorry, "control: the sorry is known: {answer:?}");
+    let held = strict_sorry_holders(strict, Some(&strict_reply));
+    assert_eq!(held, names(&["Mod.lemS"]), "the strict check's names are kept");
+    assert_eq!(
+        allow_sorry_sorry_holders("Mod.usesLemS", answer.used_sorry, &[], Vec::new()),
+        names(&["Mod.usesLemS"]),
+        "control: with the strict names dropped, the target is blamed"
+    );
+    // (used_sorry, strict named, reply named) -> holders named
+    let rows: &[(bool, &[&str], &[&str], &[&str], &str)] = &[
+        (true, &["Mod.lemS"], &[], &["Mod.lemS"], "the modulo run names none: the strict holder, not the target"),
+        (true, &["Mod.lemS"], &["Mod.lemT"], &["Mod.lemS", "Mod.lemT"], "both runs' holders"),
+        (true, &["Mod.lemS"], &["Mod.lemS"], &["Mod.lemS"], "a holder both runs name, once"),
+        (true, &[], &[], &["Mod.usesLemS"], "no run named a holder: the target"),
+        (true, &[], &["Mod.lemT"], &["Mod.lemT"], "the modulo run's holder"),
+        (false, &[], &[], &[], "no sorry is known: none named"),
+    ];
+    for (used_sorry, strict_named, reply_named, want, why) in rows {
+        assert_eq!(
+            allow_sorry_sorry_holders("Mod.usesLemS", *used_sorry, &names(strict_named), names(reply_named)),
+            names(want),
+            "{why}"
+        );
+    }
+    for strict in [S::Passed, S::Unfinished, S::RefusedOther, S::TimedOut, S::NotRunOwnSorry] {
+        assert!(strict_sorry_holders(strict, Some(&strict_reply)).is_empty(), "{strict:?} attributes nothing");
+    }
+    assert!(strict_sorry_holders(S::RefusedForSorry, None).is_empty(), "no reply names nothing");
+}
+
 /// A shard's first run is budgeted from the shard's own start, as a decl's is from the decl's.
 /// Under an explicit request timeout a shard that starts after its siblings spent the file's
 /// clock (their follow-ups each run on a budget of their own) still gets the whole request
