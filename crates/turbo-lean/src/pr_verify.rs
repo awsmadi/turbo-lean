@@ -27010,12 +27010,33 @@ end ParityNs
     /// is refused as a repository outside its entry.
     #[test]
     fn trusted_stock_lake_accepts_a_clean_git_dependency_the_seeder_linked() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "turbo_seeded_link_guard_{}_{}",
             std::process::id(),
             crate::pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&dir)? else {
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        };
+        // Restored on exit, a panic included, so the Git this cell picks does not reach later
+        // tests.
+        struct RestoreGit(bool);
+        impl Drop for RestoreGit {
+            fn drop(&mut self) {
+                if self.0 {
+                    std::env::remove_var("TURBO_LEAN_GIT");
+                }
+            }
+        }
+        let restore_git = RestoreGit(std::env::var_os("TURBO_LEAN_GIT").is_none());
+        if restore_git.0 {
+            std::env::set_var("TURBO_LEAN_GIT", &git_bin);
+        }
         let run = || -> Result<()> {
             let dir = dir.canonicalize()?;
             let dep_origin = dir.join("dep_origin");
