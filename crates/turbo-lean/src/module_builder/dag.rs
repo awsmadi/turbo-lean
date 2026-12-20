@@ -9914,8 +9914,8 @@ fn ensure_copied_path_entries_load_read_trees(cfg: &ProjectConfig, manifest: &Of
 
 /// Every entry of [`LAKE_PACKAGE_OVERRIDES_FILE`] is a `path` entry onto the package directory
 /// the manifest gives the same name, the resolve read that directory (one of `roots`), and the
-/// entry names the same `configFile` as the manifest's entry, and no `manifestFile` other than
-/// the manifest entry's. Lake applies the file over the manifest's entries by name and loads the
+/// entry names exactly the `configFile` and the `manifestFile` of the manifest's entry, an absent
+/// field matching only an absent one. Lake applies the file over the manifest's entries by name and loads the
 /// config the override entry names (Lake 4.37, `Workspace.materializeDeps` and
 /// `MaterializedDep.configFile`), so any other entry would make Lake load a package, a revision
 /// of one, another package's tree under its name, or another config file in the read
@@ -9964,12 +9964,13 @@ fn ensure_package_overrides_name_read_packages(
             )));
         };
         let same_config = optional_str_field(entry, "configFile").is_ok_and(|c| c == mp.config_file);
-        let same_manifest_file = match optional_str_field(entry, "manifestFile") {
-            Ok(None) => true,
-            Ok(Some(file)) => manifest
-                .entry_named(&mp.name)
-                .is_some_and(|m| optional_str_field(m, "manifestFile") == Ok(Some(file))),
-            Err(()) => false,
+        // Exact, absence included, as for `configFile`: Lake reads the override's own field.
+        let same_manifest_file = match (
+            optional_str_field(entry, "manifestFile"),
+            manifest.entry_named(&mp.name).map(|m| optional_str_field(m, "manifestFile")),
+        ) {
+            (Ok(over), Some(Ok(of_entry))) => over == of_entry,
+            _ => false,
         };
         if !(same_config && same_manifest_file) {
             return Err(refuse(format!(
@@ -17519,6 +17520,27 @@ mod tests {
         assert!(err.contains("`otherdep`") && err.contains(other_file), "{err}");
         write(serde_json::json!([{"type": "path", "name": "otherdep", "dir": read_dir, "configFile": "lakefile.lean", "inherited": false}]))?;
         ensure_trusted_stock_lake_may_load_workspace(&named)?;
+        // The same for `manifestFile`, which the resolved entries do not keep: with the manifest
+        // entry naming one, an override that omits it is refused, and one naming the same file
+        // passes.
+        let manifest_path = fx.proj.join("lake-manifest.json");
+        let original_manifest = fs::read_to_string(&manifest_path)?;
+        let mut with_manifest_file: serde_json::Value = serde_json::from_str(&original_manifest)?;
+        for e in with_manifest_file["packages"].as_array_mut().expect("manifest entries") {
+            if e["name"] == "otherdep" {
+                e["manifestFile"] = "lake-manifest.json".into();
+            }
+        }
+        fs::write(&manifest_path, with_manifest_file.to_string())?;
+        write(serde_json::json!([{"type": "path", "name": "otherdep", "dir": read_dir, "inherited": false}]))?;
+        let err = match ensure_trusted_stock_lake_may_load_workspace(&cfg) {
+            Ok(()) => panic!("trusted stock lake must refuse an override that drops the manifest entry's manifest file"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("`otherdep`") && err.contains(other_file), "{err}");
+        write(serde_json::json!([{"type": "path", "name": "otherdep", "dir": read_dir, "manifestFile": "lake-manifest.json", "inherited": false}]))?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        fs::write(&manifest_path, original_manifest)?;
         // A `copy` override whose copy is the read directory itself loads that directory.
         write(serde_json::json!([{"type": "path", "name": "otherdep", "dir": read_dir, "copy": true, "inherited": false}]))?;
         ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
