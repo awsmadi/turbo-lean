@@ -6178,7 +6178,10 @@ lean_lib Smoke where
         assert!(store.blob_path(&hash).exists(), "control: the clean unit's blob is staged");
         // The count reads 0 for a dir it cannot list, so the equalities above say something
         // only if a publish moves it here.
-        assert!(entries(&locks) > before, "control: the clean unit's lock and `.done` land in the dir counted above");
+        assert!(
+            entries(&locks) > before,
+            "control: the clean unit's lock lands in the dir counted above (an untrusted publish writes no `.done`)"
+        );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -6224,9 +6227,16 @@ lean_lib Smoke where
         let clean = commit_staged_module_cas_entry(&mut store, "fresh_unit_key", "tc", "untrusted:pr", 1, 1, items())?;
         assert!(clean.is_some_and(|e| e.len() == 1), "control: a fresh key publishes its entry");
         assert_eq!(blob_rows(&store)?, 1, "control: the fresh key's blob is registered");
+        // The `.done` absence above rests on a rule, not on this refusal alone: only a
+        // trusted publish that updated its row writes a `.done` (`publish_action`'s
+        // `trust_domain == "trusted" && act_updated > 0`), and a refusal happens only to an
+        // untrusted publish over a trusted row. So even this successful untrusted publish
+        // leaves none. The path itself is where a `.done` lands and is read: the GC test
+        // `test_gc_eviction_removes_done_but_keeps_lock_inode_stable` plants one there and
+        // reads it back.
         assert!(
-            store.root.join("locks/fresh_unit_key.done").exists(),
-            "control: a published unit leaves its `.done` where the absence check above looks"
+            !store.root.join("locks/fresh_unit_key.done").exists(),
+            "control: an untrusted publish writes no `.done`, so none can follow its refusal"
         );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
