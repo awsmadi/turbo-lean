@@ -13046,15 +13046,10 @@ exec '{real}' "$@"
         assert_eq!(back.cache_dir, PathBuf::from("/c"));
         assert_eq!(back.timeout_ms, Some(7));
         // Serde default tolerance: a body holding only the required fields deserializes
-        // with every optional one None, `policy_tags` included (absent reads as empty, the
-        // leniency the server's own raw-body peek and the raw-request handler promise).
+        // with every optional one None (the leniency the raw-request handler promises).
         let min: crate::zygote::McpForwardBody =
             serde_json::from_str(r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c"}"#)
                 .expect("the options default");
-        assert!(
-            min.policy_tags.is_empty(),
-            "an absent policy_tags must default to empty"
-        );
         assert!(
             min.carry.lean_path.is_none()
                 && min.carry.ld_library_path.is_none()

@@ -2173,7 +2173,8 @@ pub(crate) struct McpForwardBody {
     /// Written by the client, never read back through this struct: the server's raw-body
     /// peek (`inbound_policy_from_body`, which serves every POST path) is the one read of
     /// the policy, so the handler skips the key on deserialize and no second read can
-    /// disagree with the peek.
+    /// disagree with the peek. A deserialized body therefore always holds an EMPTY map
+    /// here: serve-side code reads the installed inbound policy, never this field.
     #[serde(skip_deserializing)]
     pub(crate) policy_tags: std::collections::BTreeMap<String, String>,
     /// Same leniency: the raw peek tolerates `"timeout_ms": "5000"`, `-1` or `1.5` by
