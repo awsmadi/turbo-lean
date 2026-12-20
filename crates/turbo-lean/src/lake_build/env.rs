@@ -1908,12 +1908,32 @@ mod slice1b_leanpath_tests {
             key_b.as_str(),
             "a relative project dir resolved from two cwds must key separately"
         );
-        // And the converse: two spellings of ONE existing dir key one row, since the key
-        // is cut from the mint.
+        // And the converse: spellings of ONE existing dir that differ before the mint key
+        // one row, since the key is cut from the mint: the relative spelling from inside the
+        // dir, and a symlink to it.
+        let absolute_key = LakeEnvKey::for_dir(&absolute_project_dir(&base)?);
+        let cwd_guard3 = crate::pack::tests::ScopedCwd::new()?;
+        std::env::set_current_dir(&base)?;
+        let relative_key = LakeEnvKey::for_dir(&absolute_project_dir(Path::new("."))?);
+        drop(cwd_guard3);
         assert_eq!(
-            LakeEnvKey::for_dir(&absolute_project_dir(&base.join("."))?).as_str(),
-            LakeEnvKey::for_dir(&absolute_project_dir(&base)?).as_str(),
-            "two spellings of one dir must key one row"
+            relative_key.as_str(),
+            absolute_key.as_str(),
+            "the relative spelling from inside the dir must key the absolute one's row"
+        );
+        let real_dir = base.join("spelling-real");
+        let link_dir = base.join("spelling-link");
+        fs::create_dir_all(&real_dir)?;
+        std::os::unix::fs::symlink(&real_dir, &link_dir)?;
+        assert_eq!(
+            LakeEnvKey::for_dir(&absolute_project_dir(&link_dir)?).as_str(),
+            LakeEnvKey::for_dir(&absolute_project_dir(&real_dir)?).as_str(),
+            "a symlinked spelling must key its target's row"
+        );
+        assert_ne!(
+            LakeEnvKey::for_dir(&absolute_project_dir(&real_dir)?).as_str(),
+            absolute_key.as_str(),
+            "control: two different dirs key two rows"
         );
         // A project path carrying `:` fails up front with the real cause.
         let bad = base.join("we:ird");
