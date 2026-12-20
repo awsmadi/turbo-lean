@@ -9529,8 +9529,9 @@ pub(crate) fn offline_lake_packages_dirs(root: &Path, config_packages_dir: &Path
 ///   entry's directory under the manifest's packages directory, so a `subDir` entry is checked
 ///   even when its subdirectory is missing at HEAD. A repository that lacks the pinned commit
 ///   passes, since Lake would have to fetch it;
-/// - a `path` entry that sets `copy` while a copy other than its read directory sits under the
-///   manifest's packages directory: Lake loads that copy as it stands;
+/// - a `path` entry that sets `copy` while a copy holding another tree than its read directory
+///   sits under the manifest's packages directory: Lake loads that copy as it stands. The copy
+///   Lake itself made of the read directory holds the same tree and passes;
 /// - an entry of `.lake/package-overrides.json` other than a `path` entry onto the package
 ///   directory the manifest gives the same name, read by the resolve, with that manifest entry's
 ///   `configFile`, no other `manifestFile`, and no `copy` that would load another tree: Lake
@@ -9858,25 +9859,40 @@ fn path_entry_copies(entry: &serde_json::Value) -> std::result::Result<bool, ()>
     }
 }
 
-/// Whether Lake would load a `path` entry that sets `copy` from somewhere other than its `dir`:
-/// Lake loads `<packages_dir>/<dir_name>` as it stands when that path exists, and copies `dir`
-/// there only when it does not (Lake 4.37, `mkPath` with `update := false`, which
-/// `PackageEntry.materialize` uses). A path there that cannot be compared counts as elsewhere.
-fn copied_path_entry_loads_elsewhere(packages_dir: &Path, dir_name: &str, dir: &Path) -> bool {
+/// Whether Lake would load a `path` entry that sets `copy` from a tree other than the one the
+/// resolve read at its `dir`. Lake loads `<packages_dir>/<dir_name>` as it stands when that path
+/// exists, and copies `dir` there only when it does not (Lake 4.37, `mkPath` with
+/// `update := false`, which `PackageEntry.materialize` uses). So the copy Lake made of the read
+/// directory on an earlier run is that tree, and it is compared with `dir` by content
+/// ([`non_lake_tree_digest`], leaving out `.lake`, `.git` and the build directory, where Lake
+/// keeps its own outputs), not by path. A copy holding another tree (one made before `dir`
+/// changed included), and a path there that cannot be compared, count as elsewhere.
+fn copied_path_entry_loads_elsewhere(cfg: &ProjectConfig, packages_dir: &Path, dir_name: &str, dir: &Path) -> bool {
     let copy = packages_dir.join(dir_name);
     match fs::symlink_metadata(&copy) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        _ => !matches!(
-            (canonicalize_dir_cached(&copy), canonicalize_dir_cached(dir)),
-            (Some(c), Some(d)) if c == d
-        ),
+        _ => match (canonicalize_dir_cached(&copy), canonicalize_dir_cached(dir)) {
+            (Some(c), Some(d)) if c == d => false,
+            (Some(c), Some(d)) => {
+                let build_dir = cfg
+                    .dep_pkgs
+                    .iter()
+                    .find(|p| p.pkg_root == d)
+                    .map_or_else(|| PathBuf::from(".lake/build"), |p| p.build_dir.clone());
+                !matches!(
+                    (non_lake_tree_digest(&c, &build_dir), non_lake_tree_digest(&d, &build_dir)),
+                    (Some(a), Some(b)) if a == b
+                )
+            }
+            _ => true,
+        },
     }
 }
 
 /// Every manifest `path` entry that sets `copy` loads the directory the resolve read. Lake
 /// takes such an entry from its copy under the manifest's packages directory when one is there
 /// ([`copied_path_entry_loads_elsewhere`]), and the resolve reads the entry's `dir`, so a copy
-/// that is not that directory is a tree the gate never read. The resolved entries keep no `copy`
+/// holding another tree than that directory is a tree the gate never read. The resolved entries keep no `copy`
 /// flag, so it is read from lake-manifest.json ([`OfflineLakeManifest`]); a flag that is not a
 /// boolean is refused, and so is a `path` entry the resolved entries do not hold, which means
 /// the manifest changed after the resolve read it. Each refusal names its own remedy: a fetch
@@ -9901,9 +9917,9 @@ fn ensure_copied_path_entries_load_read_trees(cfg: &ProjectConfig, manifest: &Of
         let copies = path_entry_copies(entry).map_err(|()| {
             refuse(format!("dependency `{name}` by a `copy` flag the gate cannot read; set the entry's `copy` to true or false in lake-manifest.json"))
         })?;
-        if copies && copied_path_entry_loads_elsewhere(&manifest.packages_dir, &dir_name, &mp.dir) {
+        if copies && copied_path_entry_loads_elsewhere(cfg, &manifest.packages_dir, &dir_name, &mp.dir) {
             return Err(refuse(format!(
-                "dependency `{name}` from its copy {}, not from {}, which the resolve read; remove the copy, or set the entry's `copy` to false",
+                "dependency `{name}` from its copy {}, which holds another tree than {}, the directory the resolve read; remove the copy, or set the entry's `copy` to false",
                 manifest.packages_dir.join(&dir_name).display(),
                 mp.dir.display()
             )));
@@ -9983,13 +9999,13 @@ fn ensure_package_overrides_name_read_packages(
             Ok(false) => false,
             Ok(true) => {
                 let dir_name = manifest_entry_names(raw_name).map(|(dir_name, _)| dir_name).unwrap_or_default();
-                copied_path_entry_loads_elsewhere(&manifest.packages_dir, &dir_name, &mp.dir)
+                copied_path_entry_loads_elsewhere(cfg, &manifest.packages_dir, &dir_name, &mp.dir)
             }
             Err(()) => true,
         };
         if copies_elsewhere {
             return Err(refuse(format!(
-                "whose entry `{raw_name}` sets a `copy` flag under which Lake would load a tree the resolve never read; remove the entry"
+                "whose entry `{raw_name}` sets a `copy` flag under which Lake would load a tree the resolve never read; remove the entry or its copy, or set its `copy` to false"
             )));
         }
     }
@@ -12300,10 +12316,18 @@ pub(super) static LAKE_MAT_PERSISTENT_MEMO: OnceLock<Mutex<HashMap<String, LakeR
 
 pub(super) fn pkg_non_lake_tree_digest(pkg: &PackageConfig) -> Option<String> {
     let root = canonicalize_dir_cached(&pkg.pkg_root)?;
-    let build_abs = if pkg.build_dir.is_absolute() {
-        pkg.build_dir.clone()
+    non_lake_tree_digest(&root, &pkg.build_dir)
+}
+
+/// The digest of the tree at the canonical directory `root`: every regular file outside `.lake`,
+/// `.git` and `build_dir` (relative to `root`, or absolute), by its path under `root` and its
+/// content. `None` when the tree holds a symlink or another file that is not regular, or a part
+/// of it cannot be read.
+fn non_lake_tree_digest(root: &Path, build_dir: &Path) -> Option<String> {
+    let build_abs = if build_dir.is_absolute() {
+        build_dir.to_path_buf()
     } else {
-        root.join(&pkg.build_dir)
+        root.join(build_dir)
     };
     let mut entries: Vec<(Vec<u8>, [u8; 32])> = Vec::new();
     let iter = walkdir::WalkDir::new(&root)
@@ -17621,6 +17645,80 @@ mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(err.contains("`vendored`") && err.contains("sets a `copy` flag"), "{err}");
+        Ok(())
+    }
+
+    /// The copy Lake makes of a `path` entry that sets `copy`, on its first run, is the tree the
+    /// resolve read, so the trusted stock-lake guard passes it on every later run, with Lake's
+    /// build outputs in the copy's `.lake` and under an override that sets `copy` too; and the
+    /// whole trusted resolve, whose materialization query runs the same check, succeeds over it.
+    /// Once the read directory changes, the copy Lake would load as it stands is stale, and the
+    /// guard refuses it.
+    #[test]
+    fn trusted_stock_lake_passes_the_copy_lake_made_of_a_copied_path_package() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("faithful-copy")?;
+        fx.apply_env(&env_guard);
+        let vendored = fx.proj.join("deps/vendored");
+        fs::create_dir_all(&vendored)?;
+        let files = [
+            ("lakefile.lean", "import Lake\nopen Lake DSL\npackage «vendored»\nlean_lib «Vendored»\n"),
+            ("Vendored.lean", "def v := 1\n"),
+        ];
+        for (name, body) in files {
+            fs::write(vendored.join(name), body)?;
+        }
+        let git_entry = |name: &str, rev: String| {
+            serde_json::json!({
+                "type": "git", "name": name, "url": format!("https://example.invalid/{name}.git"),
+                "rev": rev, "inherited": false
+            })
+        };
+        fs::write(
+            fx.proj.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.1.0", "packagesDir": ".lake/packages",
+                "packages": [
+                    git_entry("recip", "1".repeat(40)),
+                    git_entry("otherdep", "2".repeat(40)),
+                    {"type": "path", "name": "vendored", "dir": "deps/vendored", "copy": true, "inherited": false},
+                ]
+            })
+            .to_string(),
+        )?;
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_with_trust(&fx.proj, false)?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        // What Lake's first run leaves: the read tree copied under the packages directory, then
+        // its own build outputs in the copy.
+        let copy = fx.proj.join(".lake/packages/vendored");
+        fs::create_dir_all(copy.join(".lake/build/lib"))?;
+        for (name, body) in files {
+            fs::write(copy.join(name), body)?;
+        }
+        fs::write(copy.join(".lake/build/lib/Vendored.olean"), b"built by Lake")?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        fs::write(
+            fx.proj.join(LAKE_PACKAGE_OVERRIDES_FILE),
+            serde_json::json!({
+                "version": "1.1.0",
+                "packages": [{"type": "path", "name": "vendored", "dir": "deps/vendored", "copy": true, "inherited": false}]
+            })
+            .to_string(),
+        )?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        fs::remove_file(fx.proj.join(LAKE_PACKAGE_OVERRIDES_FILE))?;
+        clear_p4_h1_in_process_memos_for_test();
+        resolve_project_config_with_trust(&fx.proj, false)?;
+        fs::write(vendored.join("Vendored.lean"), "def v := 22\n")?;
+        let err = match ensure_trusted_stock_lake_may_load_workspace(&cfg) {
+            Ok(()) => panic!("a copy made before the read directory changed must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("`vendored`") && err.contains("from its copy") && err.contains("another tree"), "{err}");
         Ok(())
     }
 
