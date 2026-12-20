@@ -9465,9 +9465,10 @@ pub(crate) fn apply_offline_lake_git_env(cmd: &mut Command) -> &mut Command {
 /// and no config loaded, and it passes here. Three shapes need no transport, and each is refused:
 /// - a present package directory with no config: Lake can check a pinned revision out of that
 ///   directory's own Git objects and load a config the gate never classed;
-/// - a Git entry whose checkout is present but not at the entry's revision, or whose revision the
-///   gate cannot compare: Lake checks the pinned commit out over the tree the resolve read
-///   (`checkout --detach`) whenever the checkout already holds that commit;
+/// - a Git entry whose checkout is present and holds the entry's revision but is not at it, or
+///   whose HEAD or revision the gate cannot compare, or that names no revision: Lake checks the
+///   pinned commit out over the tree the resolve read (`checkout --detach`). A checkout that
+///   lacks the pinned commit passes, since Lake would have to fetch it;
 /// - an entry of `.lake/package-overrides.json` other than a `path` entry onto a package
 ///   directory the resolve read: Lake applies that file over the manifest, and the resolve reads
 ///   only the manifest. The file the trusted head snapshot writes, which points a pinned package
@@ -9529,18 +9530,23 @@ fn manifest_entry_checkout(root: &Path, dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Every manifest `git` entry whose checkout is present is checked out at the entry's revision.
-/// Lake compares a present checkout's HEAD with that revision and, when they differ and the
-/// checkout holds the pinned commit, checks it out (`checkout --detach`) with no transport, so
-/// it would load a tree the resolve never read. HEAD is read from the checkout's Git files
-/// without running Git; a HEAD that does not resolve to a commit, and a revision that is not a
-/// full commit id, are refused, since the comparison cannot be made.
+/// Every manifest `git` entry whose checkout is present is checked out at the entry's revision,
+/// unless the checkout lacks that commit. Lake compares a present checkout's HEAD with the
+/// revision and, when they differ and the checkout holds the pinned commit, checks it out
+/// (`checkout --detach`) with no transport, so it would load a tree the resolve never read.
+/// When the checkout lacks the commit, Lake has to fetch it, which the offline environment
+/// stops, and an entry no `require` reaches is never touched; that passes here.
+///
+/// HEAD is read from the checkout's Git files without running Git; whether the checkout holds
+/// the commit is asked of trusted Git ([`checkout_lacks_commit`]). A HEAD that does not resolve to
+/// a commit and a revision that is not a full commit id are refused unless the checkout lacks
+/// the revision, since the comparison cannot be made; an entry that names no revision is
+/// refused outright (Lake writes one for every Git entry). The guard cannot tell a stale entry
+/// from one a `require` reaches, since the resolve keeps no list of `require`s, so a stale entry
+/// whose checkout holds its pinned commit at another HEAD is refused as well.
 fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, remedy: &str) -> Result<()> {
     let root = cfg.root_pkg.pkg_root.as_path();
     for mp in cfg.manifest_packages.iter().filter(|mp| mp.pkg_type == "git") {
-        let Some(rev) = mp.rev.as_deref().map(str::trim).filter(|r| !r.is_empty()) else {
-            continue;
-        };
         let Some(checkout) = manifest_entry_checkout(root, &mp.dir) else {
             continue;
         };
@@ -9552,26 +9558,49 @@ fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, remedy: &st
                 checkout.display()
             )
         };
-        if !matches!(rev.len(), 40 | 64) || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(refuse(format!(
+        let Some(rev) = mp.rev.as_deref().map(str::trim).filter(|r| !r.is_empty()) else {
+            return Err(refuse(
+                "a revision its manifest entry does not name, so the gate cannot tell which tree Lake would load; record the commit id in lake-manifest.json".to_string(),
+            ));
+        };
+        let is_commit_id = matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit());
+        let head = read_git_head_sha_no_exec(&checkout);
+        if is_commit_id && matches!(&head, Some(Some(h)) if h.eq_ignore_ascii_case(rev)) {
+            continue;
+        }
+        if checkout_lacks_commit(&checkout, rev) {
+            continue;
+        }
+        return Err(refuse(match head {
+            _ if !is_commit_id => format!(
                 "`{rev}`, which its manifest entry names instead of a commit id, so the gate cannot tell which tree Lake would load; record the commit id in lake-manifest.json"
-            )));
-        }
-        match read_git_head_sha_no_exec(&checkout) {
-            Some(Some(head)) if head.eq_ignore_ascii_case(rev) => {}
-            Some(Some(head)) => {
-                return Err(refuse(format!(
-                    "its manifest revision {rev}, a tree the gate never read: the checkout is at {head}; check out {rev} there or record {head} in lake-manifest.json, or {remedy}"
-                )))
-            }
-            _ => {
-                return Err(refuse(format!(
-                    "its manifest revision {rev}, and the gate cannot read which commit the checkout is at; check out {rev} there, or {remedy}"
-                )))
-            }
-        }
+            ),
+            Some(Some(head)) => format!(
+                "its manifest revision {rev}, a tree the gate never read: the checkout is at {head}; check out {rev} there or record {head} in lake-manifest.json, or {remedy}"
+            ),
+            _ => format!(
+                "its manifest revision {rev}, and the gate cannot read which commit the checkout is at; check out {rev} there, or {remedy}"
+            ),
+        }));
     }
     Ok(())
+}
+
+/// Whether trusted Git, asked about the repository at `checkout/.git`, finds no commit `rev`
+/// there: `rev-parse --verify --quiet` exits 1. Any other answer, a failure to run Git or a
+/// repository Git cannot read included, is not "lacks", so the caller fails closed. The probe
+/// runs without transports and without lazy fetches, and names the repository directly, so it
+/// never searches upward.
+fn checkout_lacks_commit(checkout: &Path, rev: &str) -> bool {
+    let Ok(mut git) = crate::trusted_tools::git(checkout) else {
+        return false;
+    };
+    git.arg("--git-dir")
+        .arg(checkout.join(".git"))
+        .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+        .arg(format!("{rev}^{{commit}}"))
+        .current_dir("/");
+    git.output().is_ok_and(|out| out.status.code() == Some(1))
 }
 
 /// Every entry of [`LAKE_PACKAGE_OVERRIDES_FILE`] is a `path` entry onto a package directory
@@ -16452,10 +16481,13 @@ mod tests {
     /// Lake compares a present Git checkout's HEAD with its manifest revision and, when they
     /// differ and the checkout holds the pinned commit, checks that commit out with no transport,
     /// over the tree the resolve read. The trusted stock-lake guard refuses such a checkout and
-    /// names both commits and what to do; it refuses a HEAD it cannot read and a manifest
-    /// revision that is not a commit id, since neither can be compared. Controls: the workspace
-    /// at its manifest revisions passes, and so does a package directory with no `.git`, which
-    /// Lake would have to clone (the offline environment stops that).
+    /// names both commits and what to do; it refuses a HEAD it cannot read, a manifest revision
+    /// that is not a commit id, and an entry that names no revision, since none can be compared.
+    /// The `.git` here holds only HEAD, a repository Git cannot read, so whether it holds the
+    /// pinned commit is unknown and the guard fails closed; the next cell covers real
+    /// repositories. Controls: the workspace at its manifest revisions passes, and so does a
+    /// package directory with no `.git`, which Lake would have to clone (the offline environment
+    /// stops that).
     #[test]
     fn trusted_stock_lake_refuses_a_checkout_off_its_manifest_revision() -> Result<()> {
         let _env_lock = crate::pack::tests::env_test_lock()
@@ -16507,8 +16539,80 @@ mod tests {
         }
         let err = refusal(&named, "a manifest revision that is not a commit id");
         assert!(err.contains("`otherdep`") && err.contains("`main`") && err.contains("commit id"), "{err}");
+        let mut unnamed = cfg.clone();
+        for mp in unnamed.manifest_packages.iter_mut().filter(|mp| mp.name == "otherdep") {
+            mp.rev = None;
+        }
+        let err = refusal(&unnamed, "a Git entry that names no revision");
+        assert!(err.contains("`otherdep`") && err.contains("does not name"), "{err}");
         fs::remove_dir_all(fx.otherdep_dir.join(".git"))?;
         ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        Ok(())
+    }
+
+    /// No `require` reaches the fixture's packages, so to Lake both manifest entries are stale and
+    /// never touched. A stale entry whose checkout lacks its pinned commit passes the trusted
+    /// stock-lake guard, as a revision check must let it; a required one would too, since Lake
+    /// would have to fetch the commit, which the offline environment stops. A checkout that holds
+    /// its pinned commit at another HEAD is refused, stale or not: the resolve keeps no list of
+    /// `require`s, so the guard cannot tell the two apart. The pinned commit at HEAD passes.
+    #[test]
+    fn trusted_stock_lake_passes_a_checkout_that_lacks_its_pinned_commit() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("lacks-commit")?;
+        fx.apply_env(&env_guard);
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&fx.proj)? else {
+            return Ok(());
+        };
+        if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+            std::env::set_var("TURBO_LEAN_GIT", &git_bin);
+        }
+        let git = |args: &[&str]| -> Result<String> {
+            let out = Command::new(&git_bin)
+                .arg("-C")
+                .arg(&fx.otherdep_dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"])
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        git(&["init", "-q"])?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-q", "-m", "c1"])?;
+        let c1 = git(&["rev-parse", "HEAD"])?;
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_with_trust(&fx.proj, false)?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        fs::write(fx.otherdep_dir.join("Extra.lean"), "def e := 1\n")?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-q", "-m", "c2"])?;
+        let c2 = git(&["rev-parse", "HEAD"])?;
+        git(&["checkout", "-q", "--detach", &c1])?;
+        let pinned_at = |rev: &str| {
+            let mut pinned = cfg.clone();
+            for mp in pinned.manifest_packages.iter_mut().filter(|mp| mp.name == "otherdep") {
+                mp.rev = Some(rev.to_string());
+            }
+            pinned
+        };
+        let err = match ensure_trusted_stock_lake_may_load_workspace(&pinned_at(&c2)) {
+            Ok(()) => panic!("a checkout that holds its pinned commit at another HEAD must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("`otherdep`")
+                && err.contains(&format!("its manifest revision {c2}"))
+                && err.contains(&format!("the checkout is at {c1}")),
+            "{err}"
+        );
+        ensure_trusted_stock_lake_may_load_workspace(&pinned_at(&c1))?;
         Ok(())
     }
 
