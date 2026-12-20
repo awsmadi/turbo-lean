@@ -7377,6 +7377,37 @@ fn allow_sorry_strict_outcome_reads_a_reported_sorry() {
     assert_eq!(strict_outcome_of_reply(&reply(false), false), S::RefusedOther, "a refusal with no sorry lines");
 }
 
+/// A shard's first run is budgeted from the shard's own start, as a decl's is from the decl's.
+/// Under an explicit request timeout a shard that starts after its siblings spent the file's
+/// clock (their follow-ups each run on a budget of their own) still gets the whole request
+/// budget, where a budget counted from the file's start reads `0`, a deadline already past.
+/// A timeout's stated cause is the file's time limit only when a request started now would
+/// get no budget, which only the default Lean-phase cap can do.
+#[test]
+fn allow_sorry_file_arm_budgets_each_shard_from_its_own_start() {
+    use super::single_file::{shard_run_budget_ms, shard_strict_timeout_cause};
+    let request_ms = 60_000u64;
+    let _timeout = crate::zygote::McpTimeoutGuard::new(Some(request_ms));
+    let file_start = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_millis(2 * request_ms))
+        .expect("an instant two request budgets back");
+    assert_eq!(
+        crate::zygote::remaining_timeout_ms(None, file_start),
+        0,
+        "control: a budget counted from the file's start is spent"
+    );
+    let shard_budget = shard_run_budget_ms(std::time::Instant::now());
+    assert!(
+        shard_budget > request_ms - 5_000 && shard_budget <= request_ms,
+        "a late shard gets its own request budget: {shard_budget}"
+    );
+    assert_eq!(shard_strict_timeout_cause(3, 0), "file time limit exhausted after 3 shards");
+    assert_eq!(
+        shard_strict_timeout_cause(3, shard_budget),
+        "the strict check timed out on its own budget"
+    );
+}
+
 /// The `--allow-sorry` file arm's decision table: what the strict check settled, which
 /// budget the shard's modulo run gets, and where a modulo pass is counted. The strict
 /// outcome comes from the decl arm's reading of the reply (its own table is

@@ -134,9 +134,9 @@ pub(super) enum ShardStrict {
     /// it, which says nothing about the shard: the modulo run of the shard's own text
     /// decides, and the verify is never stored.
     NoVerdict,
-    /// It timed out: the check fails with the strict reply's errors, as the decl arm's does.
-    /// A modulo run after it would start on a fresh budget, so the file would lose its time
-    /// limit one shard at a time; no status run starts on a spent budget.
+    /// It timed out on the shard's own budget (`shard_run_budget_ms`): the check fails with
+    /// the strict reply's errors, as the decl arm's does, since no status run starts on a
+    /// spent budget.
     TimedOut,
 }
 
@@ -144,6 +144,30 @@ pub(super) enum ShardStrict {
 /// (`ShardStrict::TimedOut`).
 pub(super) fn shard_strict_fails_the_check(strict: ShardStrict) -> bool {
     strict == ShardStrict::TimedOut
+}
+
+/// The budget of a shard's first run (its strict check, or the modulo run of a shard whose
+/// own text holds a sorry): a request counted from the shard's own start, as the decl arm
+/// counts a decl's from the decl's. A sibling's follow-up runs each get a budget of their own
+/// (`single_decl::followup_run_budget_ms`), so a budget counted from the file's start would
+/// be drained by them: under an explicit request timeout a later shard would start on a
+/// spent clock (`0`, a deadline already past) and time out through no fault of its own. Under
+/// the default budget the Lean-phase cap still bounds every run, since it counts from the
+/// phase mark.
+pub(super) fn shard_run_budget_ms(shard_start: Instant) -> u64 {
+    crate::zygote::remaining_timeout_ms(None, shard_start)
+}
+
+/// The cause a strict timeout names, from how many shards the file checked before it and the
+/// budget a request started now would get. Only the default Lean-phase cap leaves that at `0`
+/// (a shard's own budget never depends on its siblings), so a `0` means the file's time limit
+/// ran out; anything else means the shard was slow on its own full budget.
+pub(super) fn shard_strict_timeout_cause(shards_done: usize, budget_left_now_ms: u64) -> String {
+    if budget_left_now_ms == 0 {
+        format!("file time limit exhausted after {shards_done} shards")
+    } else {
+        "the strict check timed out on its own budget".to_string()
+    }
 }
 
 /// The file arm's strict outcome, from the decl arm's one reading of a strict reply
@@ -734,7 +758,7 @@ pub(super) fn check_single_file(
                         Path::new(&lean_bin),
                         strict_src,
                         &targets_vec,
-                        Some(crate::zygote::remaining_timeout_ms(None, *t0)),
+                        Some(shard_run_budget_ms(shard_t0)),
                         &file_lean_args,
                     )?;
                     let c_abi_sound = unsafe {
@@ -769,8 +793,12 @@ pub(super) fn check_single_file(
                         } else {
                             format!("\n{h_fmt}")
                         };
+                        let cause = shard_strict_timeout_cause(
+                            clean_verified + uncertified_verified + policy_verified,
+                            shard_run_budget_ms(Instant::now()),
+                        );
                         anyhow::bail!(
-                            "Check failed for `{}` in {} (lines {}..={}): the strict check timed out\n{}{}",
+                            "Check failed for `{}` in {} (lines {}..={}): {cause}\n{}{}",
                             shard.decl_name(),
                             orig_display,
                             shard.start_line,
