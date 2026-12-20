@@ -9453,7 +9453,9 @@ fn lake_materialization_fetch_hint(output: &str) -> Option<String> {
 /// Turns Git's transports off for a Lake run that loads a workspace the gate read, so Lake can
 /// neither clone nor fetch a package source. Every Git process Lake starts inherits these: an
 /// empty `GIT_ALLOW_PROTOCOL` allows no transport, local paths included, and a repository's
-/// `protocol.<name>.allow` cannot widen it. The workspace's packages directories,
+/// `protocol.<name>.allow` cannot widen it. Replace refs are off, as they are for the guard's
+/// own probe ([`checkout_lacks_commit`]), so a `refs/replace/` entry cannot make a commit the
+/// guard found missing read as present to Lake. The workspace's packages directories,
 /// `packages_dirs` ([`offline_lake_packages_dirs`]), are also ceilings of Git's repository search
 /// (before any ceiling the process already sets), so Git started in a package directory with no
 /// repository of its own finds none, instead of reaching a repository above it: the workspace's
@@ -9479,6 +9481,8 @@ pub(crate) fn apply_offline_lake_git_env<'a>(cmd: &'a mut Command, packages_dirs
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
+        // Lake looks a pinned commit up the way the guard's probe does, ignoring replace refs.
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
@@ -9668,8 +9672,9 @@ fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, remedy: &st
 /// Whether trusted Git, asked about the repository at `checkout/.git`, finds no commit `rev`
 /// there: `rev-parse --verify --quiet` exits 1. Any other answer, a failure to run Git or a
 /// repository Git cannot read included, is not "lacks", so the caller fails closed. The probe
-/// runs without transports and without lazy fetches, and names the repository directly, so it
-/// never searches upward.
+/// runs without transports, lazy fetches or replace refs, as Lake's Git does under
+/// [`apply_offline_lake_git_env`], and names the repository directly, so it never searches
+/// upward.
 fn checkout_lacks_commit(checkout: &Path, rev: &str) -> bool {
     let Ok(mut git) = crate::trusted_tools::git(checkout) else {
         return false;
@@ -17068,6 +17073,60 @@ mod tests {
         let entries: Vec<&str> = ceiling.split(':').collect();
         assert_eq!(&entries[..2], ["/w/a/.lake/packages", "/w/a/pkgs"], "{ceiling}");
         assert!(!ceiling.contains("/w/b"), "a directory holding `:` is left out: {ceiling}");
+    }
+
+    /// Git started under `apply_offline_lake_git_env` reads no replace refs, as the guard's
+    /// trusted Git probe does. Otherwise a `refs/replace/` entry for a pinned commit would make
+    /// Lake read the commit's replacement and check that tree out, while the guard looks the
+    /// commit itself up. Control: without the environment Git follows the replace ref.
+    #[test]
+    fn offline_lake_git_env_reads_no_replace_refs() -> Result<()> {
+        let root = Path::new("/tmp").join(format!(
+            "turbo-lake-replace-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&root)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&root)? else {
+            return Ok(());
+        };
+        let packages = [root.join(".lake/packages")];
+        let git = |args: &[&str], offline: bool| -> Result<String> {
+            let mut cmd = Command::new(&git_bin);
+            cmd.current_dir(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"])
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_NO_REPLACE_OBJECTS")
+                .env_remove("GIT_REPLACE_REF_BASE");
+            if offline {
+                apply_offline_lake_git_env(&mut cmd, &packages);
+            }
+            let out = cmd.output()?;
+            anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        git(&["init", "-q"], false)?;
+        fs::write(root.join("f.txt"), "pinned\n")?;
+        git(&["add", "-A"], false)?;
+        git(&["commit", "-q", "-m", "pinned"], false)?;
+        let pinned = git(&["rev-parse", "HEAD"], false)?;
+        let pinned_tree = git(&["rev-parse", "HEAD^{tree}"], false)?;
+        fs::write(root.join("f.txt"), "crafted\n")?;
+        git(&["commit", "-q", "-a", "-m", "crafted"], false)?;
+        let crafted = git(&["rev-parse", "HEAD"], false)?;
+        let crafted_tree = git(&["rev-parse", "HEAD^{tree}"], false)?;
+        git(&["replace", &pinned, &crafted], false)?;
+        let tree_of_pinned = |offline: bool| git(&["rev-parse", &format!("{pinned}^{{tree}}")], offline);
+        assert_eq!(tree_of_pinned(false)?, crafted_tree, "control: without the environment Git follows the replace ref");
+        assert_eq!(tree_of_pinned(true)?, pinned_tree, "with the environment Git reads the pinned commit itself");
+        Ok(())
     }
 
     #[test]
