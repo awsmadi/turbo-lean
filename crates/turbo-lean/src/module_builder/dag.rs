@@ -9701,7 +9701,9 @@ pub(crate) fn offline_lake_packages_dirs(root: &Path, config_packages_dir: &Path
 /// workspace's `.lake/config/<package index>/` and imports in place of the config text when the
 /// cache's trace matches that text and the toolchain (Lake 4.37, `importConfigFile`): the gate
 /// reads the text, never the compiled form, so a compiled config Lake did not make from that
-/// text is one the gate never read. And the trusted stock-lake arm's warn-and-run fallback for a config
+/// text is one the gate never read. A cache the workspace's Git tracks, the form a commit
+/// delivers, is refused ([`ensure_no_tracked_compiled_configs`]); one placed in the workspace
+/// some other way is what remains. And the trusted stock-lake arm's warn-and-run fallback for a config
 /// the static model cannot represent, which runs none of these checks. Its one production caller
 /// is `pr-verify`'s statement build (`ci-verify` builds no statement with stock Lake), and no
 /// `pr-verify` route reaches it with such a config, since `pr-verify` resolves the head workspace
@@ -9716,6 +9718,68 @@ pub(crate) fn ensure_trusted_stock_lake_may_load_workspace(cfg: &ProjectConfig) 
 
 /// Where Lake reads package overrides, relative to the workspace root.
 pub(crate) const LAKE_PACKAGE_OVERRIDES_FILE: &str = ".lake/package-overrides.json";
+
+/// Where Lake caches the compiled configs of a workspace's `lakefile.lean` packages, relative to
+/// the workspace root (Lake 4.37, `LoadConfig.configDir`).
+const LAKE_COMPILED_CONFIG_DIR: &str = ".lake/config";
+
+/// The workspace's Git tracks nothing under [`LAKE_COMPILED_CONFIG_DIR`]. Lake writes that cache
+/// itself, untracked, and imports a compiled config from it in place of the config text the
+/// gate read whenever the cache's trace matches that text (Lake 4.37, `importConfigFile`). A
+/// cache that arrives in a commit is not one Lake made from the text the gate read, and it could
+/// hold any compiled config, so the guard refuses a workspace whose Git tracks any entry there,
+/// a submodule's included, or tracks `.lake` or `.lake/config` itself (a submodule or a link
+/// there brings a cache the workspace's index does not list file by file). A workspace with no
+/// cache directory has nothing Lake would import,
+/// and one that no repository holds has nothing tracked ([`git_search_stops_at`] from the
+/// workspace upward), so neither runs Git. A Git that cannot answer is refused.
+fn ensure_no_tracked_compiled_configs(cfg: &ProjectConfig) -> Result<()> {
+    let root = cfg.root_pkg.pkg_root.as_path();
+    let cache = root.join(LAKE_COMPILED_CONFIG_DIR);
+    if matches!(fs::symlink_metadata(&cache), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if !canonical.ancestors().any(git_search_stops_at) {
+        return Ok(());
+    }
+    let refuse = |what: String| {
+        let _ = c_abi::verify_static_lake_config(true, true, false, false);
+        anyhow::anyhow!(
+            "Lake would import the compiled configs under {} in place of the config text the gate read, {what}: fail-closed static Lake config gate",
+            cache.display()
+        )
+    };
+    let listing = crate::trusted_tools::git(root).and_then(|mut git| {
+        Ok(git
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "-z", "--cached", "--", ".lake"])
+            .output()?)
+    });
+    let out = listing.map_err(|e| {
+        refuse(format!(
+            "and the gate cannot run Git to read whether the workspace's repository tracks them ({e:#}); run the command again with Git available, or remove the directory so Lake makes its own"
+        ))
+    })?;
+    if !out.status.success() {
+        return Err(refuse(format!(
+            "and the workspace's Git cannot list what it tracks there ({}); remove the directory so Lake makes its own",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let brings_a_cache = |entry: &[u8]| {
+        let dir = LAKE_COMPILED_CONFIG_DIR.as_bytes();
+        entry == b".lake" || entry == dir || (entry.starts_with(dir) && entry.get(dir.len()) == Some(&b'/'))
+    };
+    if let Some(tracked) = out.stdout.split(|&b| b == 0).find(|entry| brings_a_cache(entry)) {
+        let tracked = String::from_utf8_lossy(tracked);
+        return Err(refuse(format!(
+            "and the workspace's Git tracks `{tracked}`, so a commit supplies that cache, not Lake from that text; remove it from the repository (`git rm -r --cached {tracked}`) so Lake makes its own"
+        )));
+    }
+    Ok(())
+}
 
 /// [`ensure_trusted_stock_lake_may_load_workspace`]'s check, naming `remedy` (a fetch) in its
 /// refusal of a package directory with no config, the one shape a fetch can cure; every other
@@ -9740,6 +9804,7 @@ fn ensure_offline_lake_may_load_workspace(cfg: &ProjectConfig, remedy: &str) -> 
     ensure_manifest_checkouts_at_their_revisions(cfg, &manifest.packages_dir)?;
     ensure_copied_path_entries_load_read_trees(cfg, &manifest)?;
     ensure_package_overrides_name_read_packages(cfg, &roots, &manifest)?;
+    ensure_no_tracked_compiled_configs(cfg)?;
     ensure_unnamed_ceilings_bound_no_package(cfg)
 }
 
@@ -13162,10 +13227,11 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
     // recipe exactly as before (links, input digests and `pr-verify` consume them). The deferral
     // keys on the narrow refusal alone: a workspace only the query's own check refuses fails at
     // the query instead of deferring, since a deferral enters `workspace_lake_inputs_digest` and
-    // so the module keys. That check (`ensure_offline_lake_may_load_workspace`, below) adds four
-    // refusals, and none of them defers: a present package directory with no config, a Git
-    // entry's repository off its manifest revision, a `path` entry whose copy Lake would load in
-    // place of its read directory, and a package override the gate cannot vouch for.
+    // so the module keys. That check (`ensure_offline_lake_may_load_workspace`, below) adds its own
+    // refusals, each named in its doc, and none of them defers: among them a present package
+    // directory with no config, a Git entry's repository off its manifest revision, a `path`
+    // entry whose copy Lake would load in place of its read directory, a package override the
+    // gate cannot vouch for, and a compiled config the workspace's Git tracks.
     let lake_refused = !is_untrusted && ensure_lake_may_load_workspace(cfg).is_err();
     let mut needed: Option<Option<HashSet<PathBuf>>> = None;
     for pkg in std::iter::once(&mut resolved.root_pkg).chain(&mut resolved.dep_pkgs) {
@@ -13245,7 +13311,8 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
                 // stock-lake build does, so it takes that build's checks, not only the narrow one:
                 // with no transport Lake can still load a config the gate never read, from a
                 // package directory with no config, a checkout it moves to its pinned revision, a
-                // path entry's copy, or a package override. The process's own `GIT_CEILING_DIRECTORIES`, if any, reaches
+                // path entry's copy, a package override, or a compiled config a commit put in the
+                // workspace's cache. The process's own `GIT_CEILING_DIRECTORIES`, if any, reaches
                 // Lake's Git here too, after the packages directories: a ceiling only narrows the
                 // search, which is the direction the gate wants.
                 ensure_offline_lake_may_load_workspace(cfg, LAKE_MATERIALIZATION_REMEDY)?;
@@ -18017,6 +18084,72 @@ mod tests {
             "control: Lake imports the workspace's compiled config when its trace matches the text: {}",
             shown(&third)
         );
+        Ok(())
+    }
+
+    /// Lake imports a compiled config from the workspace's `.lake/config/` in place of the config
+    /// text when its trace matches that text, so one a commit put there is a config the gate
+    /// never read: the trusted stock-lake guard refuses a workspace whose Git tracks any entry
+    /// under that directory, the trace alone included, or a submodule at `.lake`. Controls: no
+    /// cache passes, and so does the cache Lake writes itself, untracked.
+    #[test]
+    fn trusted_stock_lake_refuses_a_compiled_config_the_workspaces_git_tracks() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("tracked-config")?;
+        fx.apply_env(&env_guard);
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&fx.proj)? else {
+            return Ok(());
+        };
+        // Restored on exit, so the Git this cell picks does not reach later tests.
+        let git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
+        if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+            git_guard.set("TURBO_LEAN_GIT", &git_bin);
+        }
+        let git = |args: &[&str]| -> Result<()> {
+            let out = Command::new(&git_bin)
+                .arg("-C")
+                .arg(&fx.proj)
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_impl(&fx.proj, false, true)?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        let slot = fx.proj.join(".lake/config/1");
+        fs::create_dir_all(&slot)?;
+        fs::write(slot.join("lakefile.olean"), b"compiled")?;
+        fs::write(slot.join("lakefile.olean.trace"), b"{}")?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        for (tracked, expected) in [
+            (".lake/config/1/lakefile.olean.trace", ".lake/config/1/lakefile.olean.trace"),
+            (".lake/config/1/lakefile.olean", ".lake/config/1/lakefile.olean"),
+        ] {
+            git(&["add", "-f", "--", tracked])?;
+            let err = match ensure_trusted_stock_lake_may_load_workspace(&cfg) {
+                Ok(()) => panic!("a compiled config the workspace's Git tracks must be refused ({tracked})"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(err.contains("tracks") && err.contains(expected) && err.contains("git rm -r --cached"), "{tracked}: {err}");
+        }
+        git(&["rm", "-q", "-r", "--cached", "--", ".lake/config"])?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        // A submodule at `.lake`: the workspace's index lists the gitlink, not the files it brings.
+        let commit = "1".repeat(40);
+        git(&["update-index", "--add", "--cacheinfo", &format!("160000,{commit},.lake")])?;
+        let err = match ensure_trusted_stock_lake_may_load_workspace(&cfg) {
+            Ok(()) => panic!("a submodule at `.lake` must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("tracks `.lake`,"), "{err}");
         Ok(())
     }
 
