@@ -9453,10 +9453,20 @@ fn lake_materialization_fetch_hint(output: &str) -> Option<String> {
 /// Turns Git's transports off for a Lake run that loads a workspace the gate read, so Lake can
 /// neither clone nor fetch a package source. Every Git process Lake starts inherits these: an
 /// empty `GIT_ALLOW_PROTOCOL` allows no transport, local paths included, and a repository's
-/// `protocol.<name>.allow` cannot widen it. The Lake materialization query and the trusted
-/// stock-lake build both run under it.
-pub(crate) fn apply_offline_lake_git_env(cmd: &mut Command) -> &mut Command {
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+/// `protocol.<name>.allow` cannot widen it. The workspace's packages directory, `packages_dir`,
+/// is also a ceiling of Git's repository search (before any ceiling the process already sets),
+/// so Git started in a package directory with no repository of its own finds none, instead of
+/// reaching a repository above it: the workspace's own, whose objects a change to the workspace
+/// can supply. A package's own repository, and the workspace's at its root, are found as
+/// before. The Lake materialization query and the trusted stock-lake build both run under it.
+pub(crate) fn apply_offline_lake_git_env<'a>(cmd: &'a mut Command, packages_dir: &Path) -> &'a mut Command {
+    let mut ceiling = packages_dir.as_os_str().to_os_string();
+    if let Some(inherited) = std::env::var_os("GIT_CEILING_DIRECTORIES").filter(|v| !v.is_empty()) {
+        ceiling.push(":");
+        ceiling.push(inherited);
+    }
+    cmd.env("GIT_CEILING_DIRECTORIES", ceiling)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -12712,7 +12722,7 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
                 ensure_offline_lake_may_load_workspace(cfg, LAKE_MATERIALIZATION_REMEDY)?;
                 let mut query_cmd = Command::new(&tools.lake);
                 scrub_untrusted_env(&mut query_cmd);
-                apply_offline_lake_git_env(&mut query_cmd);
+                apply_offline_lake_git_env(&mut query_cmd, &cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir));
                 let output = query_cmd
                     .current_dir(&cfg.root_pkg.pkg_root)
                     .env("PATH", tools.lake_build_path(&cfg.root_pkg.pkg_root))
@@ -16737,6 +16747,70 @@ mod tests {
             "control: the resolve never read the package the `path` require names"
         );
         ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        Ok(())
+    }
+
+    /// Git started inside the workspace's packages directory finds only a repository inside it:
+    /// `apply_offline_lake_git_env` makes that directory a ceiling of Git's repository search. So
+    /// a dependency directory with no repository of its own never reaches the workspace's
+    /// repository above it, whose objects a change to the workspace can supply. Controls: without
+    /// the environment Git does reach it, and a dependency's own repository and the workspace's
+    /// repository at its root are found as before.
+    #[test]
+    fn offline_lake_git_env_keeps_git_searches_inside_the_packages_directory() -> Result<()> {
+        let root = Path::new("/tmp").join(format!(
+            "turbo-lake-ceiling-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&root)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&root)? else {
+            return Ok(());
+        };
+        let packages = root.join(".lake/packages");
+        let (loose, own) = (packages.join("loose"), packages.join("own"));
+        fs::create_dir_all(&loose)?;
+        fs::create_dir_all(&own)?;
+        fs::write(loose.join("lakefile.toml"), "name = \"loose\"\n")?;
+        let git = |dir: &Path, args: &[&str], offline: bool| -> Result<Option<String>> {
+            let mut cmd = Command::new(&git_bin);
+            cmd.current_dir(dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_CEILING_DIRECTORIES");
+            if offline {
+                apply_offline_lake_git_env(&mut cmd, &packages);
+            }
+            let out = cmd.output()?;
+            Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+        };
+        for dir in [&root, &own] {
+            anyhow::ensure!(
+                git(dir, &["-c", "init.defaultBranch=main", "init", "-q"], false)?.is_some(),
+                "git init failed in {}",
+                dir.display()
+            );
+        }
+        let toplevel = |dir: &Path, offline: bool| git(dir, &["rev-parse", "--show-toplevel"], offline);
+        let root_top = root.canonicalize()?.display().to_string();
+        let own_top = own.canonicalize()?.display().to_string();
+        assert_eq!(
+            toplevel(&loose, false)?,
+            Some(root_top.clone()),
+            "control: without the environment Git reaches the workspace's repository"
+        );
+        assert_eq!(
+            toplevel(&loose, true)?,
+            None,
+            "with the environment Git finds no repository for a directory that has none"
+        );
+        assert_eq!(toplevel(&own, true)?, Some(own_top), "a dependency's own repository is found as before");
+        assert_eq!(toplevel(&root, true)?, Some(root_top), "the workspace's repository at its root is found as before");
         Ok(())
     }
 

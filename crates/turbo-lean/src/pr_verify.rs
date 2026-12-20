@@ -6683,9 +6683,15 @@ fn statement_toolchain_command(
         // this trusted stock-lake arm exists for (lake loads the workspace itself), so the
         // check that needs the model is impossible rather than skipped, and is said once with
         // the cause. `lean` and `leanc` run single files and stay outside the guard.
+        // Lake's packages directory, which bounds the repository search of every Git process
+        // Lake starts (`apply_offline_lake_git_env`): the resolved root's, else the root config's.
+        let mut packages_dir = project.join(".lake/packages");
         if tool == "lake" {
             match crate::module_builder::resolve_project_config(project) {
-                Ok(cfg) => crate::module_builder::ensure_trusted_stock_lake_may_load_workspace(&cfg)?,
+                Ok(cfg) => {
+                    crate::module_builder::ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+                    packages_dir = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir);
+                }
                 // The fallback is typed and opt-in: only the model's own can't-represent
                 // marker (minted at the can't-model sites the `UnmodeledLakeConfig` doc
                 // lists) warns and lets the trusted
@@ -6697,7 +6703,10 @@ fn statement_toolchain_command(
                     if e.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>()
                         .is_some() =>
                 {
-                    warn_stock_lake_unmodeled_config_once(project, &e)
+                    warn_stock_lake_unmodeled_config_once(project, &e);
+                    if let Ok(pkg) = crate::module_builder::resolve_package_config(project, true) {
+                        packages_dir = project.join(&pkg.packages_dir);
+                    }
                 }
                 Err(e) => {
                     return Err(e.context(
@@ -6720,7 +6729,7 @@ fn statement_toolchain_command(
                 crate::module_builder::resolved_lean_stack_size_kb(),
             );
         if tool == "lake" {
-            crate::module_builder::apply_offline_lake_git_env(&mut command);
+            crate::module_builder::apply_offline_lake_git_env(&mut command, &packages_dir);
         }
         if let Some(path) = lean_path {
             command.env("LEAN_PATH", path);
