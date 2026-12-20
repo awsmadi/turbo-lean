@@ -6087,6 +6087,26 @@ fn statement_symlink_blocks(
     }
 }
 
+/// Whether a submodule gitlink at `rel`, relative to the checkout root, fails the
+/// materialization, by the rule [`statement_symlink_blocks`] applies to a symlink there. With
+/// no resolved package config every gitlink fails. Under the package directory one fails when
+/// it can reach a Lean or Lake input, read relative to the package. Outside it, one fails only
+/// when the package has native inputs: a pure-Lean package builds from its own directory, so a
+/// submodule elsewhere in its repository is left out of the snapshot.
+fn statement_gitlink_blocks(
+    rel: &Path,
+    pkg_prefix: &Path,
+    dep: Option<&crate::module_builder::PackageConfig>,
+) -> bool {
+    let Some(dep) = dep else {
+        return true;
+    };
+    match rel.strip_prefix(pkg_prefix) {
+        Ok(pkg_rel) => package_gitlink_touches_lean(pkg_rel, dep),
+        Err(_) => dependency_has_native_inputs(dep),
+    }
+}
+
 fn materialize_statement_tree(
     repo: &Path,
     rev: &str,
@@ -6115,7 +6135,7 @@ fn materialize_statement_tree(
     );
     let effective_gitlink_pkg = dep_spec.and_then(|s| s.dep).or(pkg_for_gitlinks);
     let mut gitlinks = BTreeMap::new();
-    let mut deferred_gitlinks: Vec<PathBuf> = Vec::new();
+    let mut deferred_gitlinks: Vec<(PathBuf, String)> = Vec::new();
     let mut entries = Vec::new();
     for entry in tree.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let (header, path) = entry.split_at(
@@ -6145,8 +6165,13 @@ fn materialize_statement_tree(
                     );
                     gitlinks.insert(rel.to_path_buf(), fields[2].to_owned());
                 }
+                // A dependency's gitlink outside its package directory, like a symlink there,
+                // is judged once the package config is known (below).
+                (_, Err(_)) if dep_spec.is_some() => {
+                    deferred_gitlinks.push((rel.to_path_buf(), fields[2].to_owned()));
+                }
                 (None, Ok(_)) if dep_spec.is_some_and(|s| s.dep.is_none()) => {
-                    deferred_gitlinks.push(rel.to_path_buf());
+                    deferred_gitlinks.push((rel.to_path_buf(), fields[2].to_owned()));
                 }
                 _ => anyhow::bail!(
                     "Statement snapshots do not support submodule gitlinks: {}",
@@ -6250,16 +6275,14 @@ fn materialize_statement_tree(
             );
         }
         let dep = dep_spec.and_then(|spec| spec.dep).or(dep_config.as_ref());
-        for rel in &deferred_gitlinks {
-            let touches = match (dep, rel.strip_prefix(pkg_prefix)) {
-                (Some(pkg), Ok(pkg_rel)) => package_gitlink_touches_lean(pkg_rel, pkg),
-                _ => true,
-            };
+        // A gitlink that passes is left out of the snapshot and recorded with its pinned commit.
+        for (rel, oid) in &deferred_gitlinks {
             anyhow::ensure!(
-                !touches,
+                !statement_gitlink_blocks(rel, pkg_prefix, dep),
                 "Statement snapshots do not support submodule gitlinks: {}",
                 rel.display()
             );
+            gitlinks.insert(rel.clone(), oid.clone());
         }
         // Create links only after every regular file has been written, so even
         // malformed trees cannot redirect writes. Validate actual resolution,
@@ -32886,6 +32909,97 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             // succeeds.
             let native = seed_repo("native", "lakefile.lean", native_lakefile, false)?;
             absolute(materialize(&native, &dir.join("snap-native")).unwrap_err(), "tools/abs");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// A `subDir` dependency's snapshot judges a submodule gitlink outside its package as it
+    /// judges a symlink there. A pure-Lean package builds from its own directory, so a monorepo's
+    /// submodule elsewhere in the repository is left out, recorded with its pinned commit, and
+    /// the seed goes on. A gitlink inside the package's module tree is still refused, and a
+    /// package with native inputs, whose recipe may read any file of its checkout, still refuses
+    /// one anywhere.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_snapshot_records_an_unrelated_gitlink_of_a_pure_lean_package() -> Result<()> {
+        let dir = make_temp_test_dir("subdir_snapshot_gitlink");
+        let run = || -> Result<()> {
+            let materialize = |repo: &Path, root: &Path| -> Result<BTreeMap<PathBuf, String>> {
+                fs::create_dir_all(root)?;
+                let rev = git_head_sha_for_test(repo)?;
+                let spec = StatementDependencySpec { dep: None, config_file: None };
+                materialize_statement_tree(repo, &rev, root, Some(spec), Path::new("lean"), None)
+            };
+            let oid = "1".repeat(40);
+            // Commit a submodule gitlink at `rel`, with no checkout of it.
+            let add_gitlink = |repo: &Path, rel: &str| -> Result<()> {
+                for args in [
+                    vec![
+                        "update-index".to_string(),
+                        "--add".into(),
+                        "--cacheinfo".into(),
+                        format!("160000,{oid},{rel}"),
+                    ],
+                    vec![
+                        "commit".to_string(),
+                        "-q".into(),
+                        "--no-gpg-sign".into(),
+                        "-m".into(),
+                        format!("gitlink {rel}"),
+                    ],
+                ] {
+                    anyhow::ensure!(
+                        Command::new("git").arg("-C").arg(repo).args(&args).status()?.success(),
+                        "git {args:?} failed"
+                    );
+                }
+                Ok(())
+            };
+            // Outside the package, every repository gets the submodule `vendor/sub`.
+            let seed_repo = |name: &str, lakefile: &str, body: &str| -> Result<PathBuf> {
+                let repo = dir.join(name);
+                fs::create_dir_all(repo.join("lean"))?;
+                fs::write(repo.join("lean").join(lakefile), body)?;
+                fs::write(repo.join("lean/PlainLib.lean"), "def plainConst : Nat := 1\n")?;
+                fs::write(repo.join("README.md"), "monorepo\n")?;
+                git_init_and_commit(&repo, "base")?;
+                add_gitlink(&repo, "vendor/sub")?;
+                Ok(repo)
+            };
+            // The snapshot refused the gitlink at `rel`, not another one first.
+            let refused = |err: anyhow::Error, rel: &str| {
+                let msg = format!("{err:#}");
+                assert!(msg.contains("Statement snapshots do not support submodule gitlinks"), "{msg}");
+                assert!(msg.contains(rel), "the refusal names `{rel}`: {msg}");
+            };
+
+            let toml = "name = \"plainlib\"\n[[lean_lib]]\nname = \"PlainLib\"\n";
+            let pure = seed_repo("pure", "lakefile.toml", toml)?;
+            let snap = dir.join("snap-pure");
+            let gitlinks = materialize(&pure, &snap)?;
+            assert!(snap.join("lean/PlainLib.lean").is_file(), "the package is materialized");
+            assert!(snap.join("README.md").is_file(), "so is the rest of its checkout");
+            assert!(
+                fs::symlink_metadata(snap.join("vendor/sub")).is_err(),
+                "the submodule is left out of the snapshot"
+            );
+            assert_eq!(
+                gitlinks,
+                BTreeMap::from([(PathBuf::from("vendor/sub"), oid.clone())]),
+                "the left-out gitlink is recorded with its pinned commit"
+            );
+
+            // `PlainLib/sub` is inside the library's module tree, read relative to the package.
+            add_gitlink(&pure, "lean/PlainLib/sub")?;
+            refused(materialize(&pure, &dir.join("snap-module")).unwrap_err(), "lean/PlainLib/sub");
+
+            let native_lakefile = "import Lake\nopen Lake DSL System\n\npackage «plainlib» {\n  moreLeanArgs := #[\"-DautoImplicit=false\"]\n}\n\nextern_lib libleanffi pkg := do\n  let dst := pkg.staticLibDir / nameToStaticLib \"leanffi\"\n  IO.FS.createDirAll pkg.staticLibDir\n  let bytes ← IO.FS.readBinFile (pkg.dir / \"sha2\" / \"libpre.a\")\n  IO.FS.writeBinFile dst bytes\n  return Job.pure dst\n\n@[default_target]\nlean_lib «PlainLib»\n";
+            // Only the submodule outside the package, so the refusal comes from the outside rule.
+            let native = seed_repo("native", "lakefile.lean", native_lakefile)?;
+            refused(materialize(&native, &dir.join("snap-native")).unwrap_err(), "vendor/sub");
             Ok(())
         };
         let res = run();
