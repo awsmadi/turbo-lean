@@ -21998,6 +21998,8 @@ elab "check_package" : command => do
             let _ = fs::remove_dir_all(&fake_bwrap_dir);
             return Ok(());
         }
+        // The commit holds the sources only; Lake's own output stays out of the tree.
+        fs::write(dir.join(".gitignore"), ".lake/\n")?;
         git_init_and_commit(&dir, "base")?;
         let pr_verify_mode = |mode: &str| {
             let mut store = TurboStore::open(Some(&dir.join(format!(".cache-{}", mode))))?;
@@ -23314,6 +23316,8 @@ elab "check_package" : command => do
                 return Ok(());
             }
 
+            // Every commit holds the sources only; Lake's own output stays out of the tree.
+            fs::write(repo_dir.join(".gitignore"), ".lake/\n")?;
             git_init_and_commit(&repo_dir, "base")?;
             let canon_repo = fs::canonicalize(&repo_dir)?;
             let mut store = TurboStore::open(Some(&cache_dir))?;
@@ -23709,6 +23713,8 @@ lean_exe «sub-exe» where
                 "import Smoke.A\ndef sharedSol : String := include_str \"Data\" / \"a.sol\"\ndef main : IO Unit := IO.println s!\"lib={solA.length},shared={sharedSol.length}\"\n",
             )?;
 
+            // Every commit holds the sources only; Lake's own output stays out of the tree.
+            fs::write(repo_dir.join(".gitignore"), ".lake/\n")?;
             git_init_and_commit(&repo_dir, "base")?;
             let canon_repo = repo_dir.canonicalize()?;
             if crate::module_builder::resolve_project_config(&canon_repo).is_err() {
