@@ -808,9 +808,11 @@ pub(crate) fn auto_hardlink_worktree_oleans_from_main_repo(project_dir: &Path) -
 }
 
 /// Validate a served Lake env's own `LEAN_PATH` entries and return them with the path each
-/// names. Every resolver tier runs this before it serves, since an entry can stop being
-/// usable after it was cached; `spawn_and_serve_lake_env` serves the spawn's own pairs
-/// instead. Every entry must be absolute, so the raw string names the dir that was checked.
+/// names. Both cached tiers (the SQLite row and the shared-memory copy, through
+/// `validated_lake_env`) run this before they serve, since an entry can stop being usable
+/// after it was cached. A fresh spawn (the resolvers' floor tier and
+/// `spawn_and_serve_lake_env`) serves the pairs its own construction validated instead.
+/// Every entry must be absolute, so the raw string names the dir that was checked.
 /// A built entry is one `canonicalize`; an unbuilt leaf goes through
 /// `path_to_utf8_lean_path_entry`, so a dangling chain to a non-UTF-8 target fails too.
 pub(crate) fn validate_project_lean_path_entries(
@@ -1552,10 +1554,15 @@ fn try_resolve_remote_lean_path_impl(
         }
         Ok(())
     };
-    // The two sources split on existence on purpose: caller entries must exist, while a
-    // cached row's entries push verbatim, since the row carries declared-but-unbuilt dirs
-    // by design (`push_declared_lean`). The cold collector above filters on existence, so
-    // warm and cold answers differ on not-yet-built declared dirs.
+    // The two sources split on existence on purpose: caller entries must exist, while the
+    // `env_lean_path` entries push verbatim, since a cached row carries declared-but-unbuilt
+    // dirs by design (`push_declared_lean`). That value is a cache-form row's `LEAN_PATH` or
+    // a served map's, and a served map's also holds the caller entries its serve merged,
+    // which this pass pushes even where the caller pass dropped them as absent. The cold
+    // collector above filters on existence and never adds the toolchain, so a warm or
+    // served answer differs from a cold one on not-yet-built declared dirs, entries
+    // deleted since the row was written, absent caller entries, and the toolchain's
+    // `lib/lean`.
     if let Some(ref lp) = caller_lp {
         push_lp(lp, true)?;
     }
@@ -1850,9 +1857,9 @@ mod slice1b_leanpath_tests {
         );
     }
 
-    /// `spawn_lake_env`'s project-dir normalization never returns a relative path: the
-    /// entries it mints derive from this value, and a relative one would be cached raw and
-    /// then rejected on every hit (the serve rule is absolute-only).
+    /// `absolute_project_dir` never returns a relative path: every entry a spawn mints
+    /// derives from its value, and a relative one would be cached raw and then rejected on
+    /// every hit (the serve rule is absolute-only).
     #[test]
     fn absolute_project_dir_never_returns_relative() -> Result<()> {
         // The session root binds before the env lock: its first use takes the lock.
