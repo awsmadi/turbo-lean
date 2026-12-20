@@ -7377,6 +7377,39 @@ fn allow_sorry_strict_outcome_reads_a_reported_sorry() {
     assert_eq!(strict_outcome_of_reply(&reply(false), false), S::RefusedOther, "a refusal with no sorry lines");
 }
 
+/// The two entrances name a strict check's sorry holders alike: for the same names from the
+/// strict check and the run of record, every holder the decl arm names the file arm names,
+/// and the file arm also names the shard. Before, the file arm dropped the strict check's
+/// names and blamed the shard alone.
+#[test]
+fn allow_sorry_entrances_name_the_strict_checks_holders_alike() {
+    use super::single_decl::allow_sorry_sorry_holders;
+    use super::single_file::fold_shard_sorry_holders;
+    let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // (strict named, run of record named)
+    let rows: &[(&[&str], &[&str])] = &[
+        (&["Mod.lemS"], &[]),
+        (&["Mod.lemS"], &["Mod.lemT"]),
+        (&[], &["Mod.lemT"]),
+        (&[], &[]),
+    ];
+    for (strict, run) in rows {
+        let decl = allow_sorry_sorry_holders("Mod.uses", true, &names(strict), names(run));
+        let mut file = Vec::new();
+        fold_shard_sorry_holders(&mut file, "Mod.uses", true, &names(strict), names(run));
+        for holder in &decl {
+            assert!(file.contains(holder), "`{holder}` is named by the decl arm, not the file arm: {file:?}");
+        }
+        assert!(file.iter().any(|n| n == "Mod.uses"), "the file arm names the shard: {file:?}");
+    }
+    let mut file = Vec::new();
+    fold_shard_sorry_holders(&mut file, "Mod.uses", false, &names(&["Mod.lemS"]), Vec::new());
+    assert!(file.is_empty(), "no sorry known: nothing named, the shard included: {file:?}");
+    let mut file = names(&["Mod.lemS", "Mod.uses"]);
+    fold_shard_sorry_holders(&mut file, "Mod.uses", true, &names(&["Mod.lemS"]), names(&["Mod.lemS"]));
+    assert_eq!(file, names(&["Mod.lemS", "Mod.uses"]), "a fold adds no repeats");
+}
+
 /// A strict pass that names a sorry holder reads as a refusal for sorry, and the answer keeps
 /// that name whatever the modulo route names: a modulo run that names none leaves the holder
 /// named, never the target. The target is named only when no run named a holder. A strict
@@ -7879,6 +7912,17 @@ fn allow_sorry_decl_arm_routes_an_in_file_non_exempt_sorry_as_sorry_caused() -> 
                 assert!(
                     named.iter().any(|d| d == holder || d.ends_with(&format!(".{holder}"))),
                     "{decl}, file entrance: the sorry is attributed to `{holder}`: {whole}"
+                );
+            }
+            // Entrance parity: every holder the decl entrance names, the file entrance names,
+            // whichever entrance spells the name qualified. Held only where the holder is a
+            // theorem of its own; the termination proof's shard is the splitter's call.
+            let same = |a: &str, b: &str| a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"));
+            let decl_named = if holder.is_some() { out["sorry_decls"].as_array() } else { None };
+            for held in decl_named.into_iter().flatten().filter_map(|v| v.as_str()) {
+                assert!(
+                    named.iter().any(|d| same(d, held)),
+                    "{decl}: `{held}` is named under --decl but not under the file: {out} / {whole}"
                 );
             }
         }

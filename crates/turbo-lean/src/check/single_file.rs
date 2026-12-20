@@ -227,6 +227,35 @@ pub(super) fn shard_modulo_clock_and_budget(strict: ShardStrict, first_run_clock
     }
 }
 
+/// Fold one shard's sorry holders into the file's list, without repeats: what the run of
+/// record (the modulo run or the audit) named, and, when the shard's sorry is known, what a
+/// strict refusal for sorry named (`single_decl::strict_sorry_holders`) and the shard itself,
+/// which uses the sorry. The decl arm names the same holders
+/// (`single_decl::allow_sorry_sorry_holders`), so a holder named under `check --decl` is named
+/// under a check of the file too.
+pub(super) fn fold_shard_sorry_holders(
+    file_list: &mut Vec<String>,
+    shard_name: &str,
+    sorry_known: bool,
+    strict_named: &[String],
+    run_named: Vec<String>,
+) {
+    let mut add = |name: String| {
+        if !file_list.contains(&name) {
+            file_list.push(name);
+        }
+    };
+    for name in run_named {
+        add(name);
+    }
+    if sorry_known {
+        for name in strict_named {
+            add(name.clone());
+        }
+        add(shard_name.to_string());
+    }
+}
+
 /// Where the file arm counts a shard whose modulo-sorry run passed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShardModuloClass {
@@ -776,6 +805,9 @@ pub(super) fn check_single_file(
                 // What the strict check settled (`shard_strict_outcome`); it did not run for a
                 // shard whose own text holds a sorry.
                 let mut strict = ShardStrict::NotRun;
+                // The sorry holders a strict refusal for sorry named, kept as the decl arm keeps
+                // them (`single_decl::strict_sorry_holders`), so both entrances attribute alike.
+                let mut strict_named: Vec<String> = Vec::new();
 
                 if !shard_has_sorry {
                     // The budget given and the full request budget, both read before the run,
@@ -808,10 +840,9 @@ pub(super) fn check_single_file(
                         && !strict_reply.crashed
                         && !strict_reply.timed_out
                         && c_abi_sound;
-                    strict = shard_strict_outcome(
-                        Some(super::single_decl::strict_outcome_of_reply(&strict_reply, strict_passed)),
-                        strict_on_cone,
-                    );
+                    let decl_reading = super::single_decl::strict_outcome_of_reply(&strict_reply, strict_passed);
+                    strict = shard_strict_outcome(Some(decl_reading), strict_on_cone);
+                    strict_named = super::single_decl::strict_sorry_holders(decl_reading, Some(&strict_reply));
                     if shard_strict_fails_the_check(strict) {
                         let raw_err = strict_reply
                             .errors
@@ -934,14 +965,13 @@ pub(super) fn check_single_file(
                     } else {
                         policy_verified += 1;
                     }
-                    for sd in mod_reply.sorry_decls {
-                        if !file_sorry_decls.contains(&sd) {
-                            file_sorry_decls.push(sd);
-                        }
-                    }
-                    if this_used_sorry && !file_sorry_decls.iter().any(|d| d == shard.decl_name()) {
-                        file_sorry_decls.push(shard.decl_name().to_string());
-                    }
+                    fold_shard_sorry_holders(
+                        &mut file_sorry_decls,
+                        shard.decl_name(),
+                        this_used_sorry,
+                        &strict_named,
+                        mod_reply.sorry_decls,
+                    );
                 } else if mod_reply.crashed || mod_reply.timed_out || mod_reply.import_ok {
                     let raw_err = mod_reply
                         .errors
@@ -1082,14 +1112,13 @@ pub(super) fn check_single_file(
                     } else {
                         policy_verified += 1;
                         file_used_sorry = true;
-                        for sd in audit_rep.sorry_decls {
-                            if !file_sorry_decls.contains(&sd) {
-                                file_sorry_decls.push(sd);
-                            }
-                        }
-                        if !file_sorry_decls.iter().any(|d| d == shard.decl_name()) {
-                            file_sorry_decls.push(shard.decl_name().to_string());
-                        }
+                        fold_shard_sorry_holders(
+                            &mut file_sorry_decls,
+                            shard.decl_name(),
+                            true,
+                            &strict_named,
+                            audit_rep.sorry_decls,
+                        );
                     }
                 }
                 // A follow-up's time (the modulo run after a strict run, and any audit after
