@@ -66,6 +66,17 @@ pub(super) fn sharded_miss_words(
     )
 }
 
+/// The word the sharded modulo-sorry arm's lines give its CLEAN verifies: the clean class's
+/// own outcome, stored unless the arm's degrade binding skipped the mint. With no clean
+/// verify there was no mint to skip, so the word stays "cached" under a degrade too.
+pub(super) fn sharded_clean_word(degraded: bool, clean_verified: usize) -> &'static str {
+    if degraded && clean_verified > 0 {
+        "NOT persisted"
+    } else {
+        "cached"
+    }
+}
+
 /// Whether a strict check ran without reaching a verdict: it crashed, timed out or failed
 /// its import. A shard that then passes only modulo sorry, with no sorry used, was not
 /// certified for an infrastructure reason, which is neither a policy nor a degrade.
@@ -666,14 +677,10 @@ pub(super) fn check_single_file(
                 file,
             );
             // The word the human lines give the CLEAN verifies is the clean class's own
-            // outcome: stored unless the degrade skipped the mint. Both lines name the
-            // uncertified and policy verifies beside them (`sharded_miss_words`), so their
-            // counts match `shard_misses`.
-            let persisted_word = if degraded && clean_verified > 0 {
-                "NOT persisted"
-            } else {
-                "cached"
-            };
+            // outcome (`sharded_clean_word`), read off the same binding as the note above.
+            // Both lines name the uncertified and policy verifies beside them
+            // (`sharded_miss_words`), so their counts match `shard_misses`.
+            let persisted_word = sharded_clean_word(degraded, clean_verified);
             crate::phase_timing::record_active_span_since("elaboration", elab_started);
             if emit_stdout {
                 if json_output {

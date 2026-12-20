@@ -5839,20 +5839,23 @@ fn static_preflight_refuses_bad_lakefile_and_unknown_decl_with_suggestions() {
 /// The sharded modulo-sorry arm's lines count every miss and name each class that verified
 /// beside the clean one, and each cell's outcome rule reads what its words say: a degrade
 /// that skipped a clean verify reads skipped_degraded, an uncertified verify reads partial,
-/// a policy verify alone reads (false, not_due), and clean verifies alone read stored.
-/// `degraded` is read off the clean word, as the arm derives the word from its degrade
-/// binding ("NOT persisted" exactly when the degrade skipped a clean mint).
+/// a policy verify alone reads (false, not_due), and clean verifies alone read stored. Each
+/// cell gives the facts the arm has (the class counts and its degrade binding) and reads
+/// both the clean word and the outcome from them, the way the arm derives both, so a drift
+/// between the word and the outcome shows in a cell. The degraded cell with no clean verify
+/// pins that the word says "NOT persisted" only when the degrade skipped a clean mint.
 #[test]
 fn sharded_lines_count_every_class_beside_clean_ones() {
-    use super::single_file::sharded_miss_words;
+    use super::single_file::{sharded_clean_word, sharded_miss_words};
     use ReceiptsPersistence::{NotDue, Partial, SkippedDegraded, Stored};
     const UNCERT: &str = "verified, not certified (the strict check did not finish)";
-    let cells: [(usize, usize, usize, &str, String, (bool, ReceiptsPersistence)); 7] = [
-        (2, 0, 0, "cached", "2 misses cached".to_string(), (true, Stored)),
+    let cells: [(usize, usize, usize, bool, &str, String, (bool, ReceiptsPersistence)); 8] = [
+        (2, 0, 0, false, "cached", "2 misses cached".to_string(), (true, Stored)),
         (
             2,
             0,
             1,
+            false,
             "cached",
             "3 misses (2 cached, 1 verified, not stored (policy))".to_string(),
             (false, NotDue),
@@ -5861,6 +5864,7 @@ fn sharded_lines_count_every_class_beside_clean_ones() {
             0,
             0,
             1,
+            false,
             "cached",
             "1 misses (0 cached, 1 verified, not stored (policy))".to_string(),
             (false, NotDue),
@@ -5869,6 +5873,7 @@ fn sharded_lines_count_every_class_beside_clean_ones() {
             1,
             0,
             2,
+            true,
             "NOT persisted",
             "3 misses (1 NOT persisted, 2 verified, not stored (policy))".to_string(),
             (false, SkippedDegraded),
@@ -5877,6 +5882,7 @@ fn sharded_lines_count_every_class_beside_clean_ones() {
             0,
             1,
             0,
+            false,
             "cached",
             format!("1 misses (0 cached, 1 {UNCERT})"),
             (false, Partial),
@@ -5885,6 +5891,7 @@ fn sharded_lines_count_every_class_beside_clean_ones() {
             1,
             1,
             1,
+            false,
             "cached",
             format!("3 misses (1 cached, 1 {UNCERT}, 1 verified, not stored (policy))"),
             (false, Partial),
@@ -5893,13 +5900,27 @@ fn sharded_lines_count_every_class_beside_clean_ones() {
             1,
             1,
             0,
+            true,
             "NOT persisted",
             format!("2 misses (1 NOT persisted, 1 {UNCERT})"),
             (false, SkippedDegraded),
         ),
+        (
+            0,
+            1,
+            0,
+            true,
+            "cached",
+            format!("1 misses (0 cached, 1 {UNCERT})"),
+            (false, Partial),
+        ),
     ];
-    for (clean, uncertified, policy, word, want_line, want_outcome) in cells {
-        let degraded = word == "NOT persisted";
+    for (clean, uncertified, policy, degraded, want_word, want_line, want_outcome) in cells {
+        let word = sharded_clean_word(degraded, clean);
+        assert_eq!(
+            word, want_word,
+            "clean={clean} uncertified={uncertified} policy={policy} degraded={degraded}"
+        );
         assert_eq!(
             sharded_miss_words(clean, uncertified, policy, word),
             want_line,
