@@ -1961,7 +1961,7 @@ where
 /// [`crate::lake_build::degrade_reason_in`], the one marker reader. For a split this binary
 /// built the two agree, since the split marks its shards with the reason it records.
 fn split_degrade_reason(split: &splitter::SplitResult) -> Option<&str> {
-    split.deps_degrade_reason.as_deref().or_else(|| {
+    split.deps_degrade_reason().or_else(|| {
         split
             .shards
             .iter()

@@ -312,7 +312,7 @@ fn split_degrade_reason_reads_a_legacy_flag_only_row_off_its_keys() -> Result<()
     obj.insert("deps_degraded".to_string(), serde_json::Value::Bool(true));
     let legacy: splitter::SplitResult = serde_json::from_value(row)?;
     assert!(legacy.deps_degraded(), "a flag-only row still reads degraded");
-    assert_eq!(legacy.deps_degrade_reason, None, "fixture: no recorded reason");
+    assert_eq!(legacy.deps_degrade_reason(), None, "fixture: no recorded reason");
     assert_eq!(
         split_degrade_reason(&legacy),
         Some(reason),

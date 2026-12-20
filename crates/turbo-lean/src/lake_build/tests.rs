@@ -2112,14 +2112,14 @@ mod check_ownership {
         let src = "import App\ndef x : Nat := 1\n";
         let known = format!("{INVALID_SEARCH_DIRS_PREFIX}:invalid_project_lib_dirs:feed-1:call0");
         let split = crate::splitter::split_lean_source(src, std::slice::from_ref(&known));
-        assert_eq!(split.deps_degrade_reason.as_deref(), Some("invalid_project_lib_dirs"));
+        assert_eq!(split.deps_degrade_reason(), Some("invalid_project_lib_dirs"));
         assert!(split.deps_degraded());
         let foreign = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-1:call0");
         let split = crate::splitter::split_lean_source(src, std::slice::from_ref(&foreign));
-        assert_eq!(split.deps_degrade_reason.as_deref(), Some(UNKNOWN_DEGRADE_REASON));
+        assert_eq!(split.deps_degrade_reason(), Some(UNKNOWN_DEGRADE_REASON));
         assert!(split.deps_degraded());
         let split = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
-        assert_eq!(split.deps_degrade_reason, None);
+        assert_eq!(split.deps_degrade_reason(), None);
         assert!(!split.deps_degraded());
     }
 
@@ -2143,7 +2143,7 @@ mod check_ownership {
         legacy["deps_degraded"] = serde_json::Value::Bool(true);
         let legacy: crate::splitter::SplitResult = serde_json::from_value(legacy)?;
         assert!(legacy.deps_degraded(), "an old flag-only degraded row must not read healthy");
-        assert_eq!(legacy.deps_degrade_reason, None);
+        assert_eq!(legacy.deps_degrade_reason(), None);
         let known = format!("{INVALID_SEARCH_DIRS_PREFIX}:invalid_project_lib_dirs:feed-1:call0");
         let degraded = crate::splitter::split_lean_source(src, std::slice::from_ref(&known));
         let degraded_json = serde_json::to_string(&degraded)?;
@@ -2162,7 +2162,7 @@ mod check_ownership {
         );
         assert!(!old_view(&healthy_json)?, "a healthy row reads healthy to it");
         let back: crate::splitter::SplitResult = serde_json::from_str(&degraded_json)?;
-        assert_eq!(back.deps_degrade_reason.as_deref(), Some("invalid_project_lib_dirs"));
+        assert_eq!(back.deps_degrade_reason(), Some("invalid_project_lib_dirs"));
         assert!(back.deps_degraded());
         Ok(())
     }
@@ -2187,7 +2187,7 @@ mod check_ownership {
         for deps in [&healthy, &mixed] {
             let split = crate::splitter::split_lean_source(src, deps);
             assert_eq!(
-                split.deps_degrade_reason.as_deref(),
+                split.deps_degrade_reason(),
                 list_degrade_reason(deps),
                 "the splitter records the fold over its own list: {deps:?}"
             );

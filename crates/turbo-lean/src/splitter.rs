@@ -1278,8 +1278,12 @@ pub struct SplitResult {
     /// for a healthy fold. `is_some()` is exactly "the list carried a marked entry" (the
     /// reader never returns None for a marked string), so the degraded flag is DERIVED
     /// ([`SplitResult::deps_degraded`]), and the wire flag written beside the reason for
-    /// older binaries is set from it at construction, so the two cannot disagree on a row
-    /// this binary writes. The value is a known tag spelling or `unknown_degrade_reason`; it
+    /// older binaries is set from it at construction. Both fields are private, read through
+    /// [`SplitResult::deps_degrade_reason`] and [`SplitResult::deps_degraded`], and written
+    /// only by the one constructor (from one value) and by deserialization, so no code outside
+    /// this module can clear one without the other, and the two cannot disagree on a row this
+    /// binary writes. Code that heals or compacts a split must clear both, through a method
+    /// here. The value is a known tag spelling or `unknown_degrade_reason`; it
     /// is a record for reporting, while store enforcement stays on the KEY's marker (each
     /// shard's `prefix_env_hash`, which the split marks), the thing the store's gates read.
     ///
@@ -1292,7 +1296,7 @@ pub struct SplitResult {
     /// which is also why the split re-prepends the marker onto each shard's folded
     /// `prefix_env_hash` (that field's own doc) instead of trusting the fold to carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deps_degrade_reason: Option<String>,
+    deps_degrade_reason: Option<String>,
     /// The flag older binaries wrote and read in place of the reason (`"deps_degraded":
     /// true`; false was never written), kept on the wire in both directions. Reading: an
     /// old degraded row sets it, and [`SplitResult::deps_degraded`] folds it in, so such a
@@ -1315,6 +1319,12 @@ impl SplitResult {
     /// it to skip storing rows no later run could use.
     pub fn deps_degraded(&self) -> bool {
         self.deps_degrade_reason.is_some() || self.wire_deps_degraded
+    }
+
+    /// The degrade reason recorded at split time, `None` for a healthy fold and for an old
+    /// row that carried only the flag.
+    pub fn deps_degrade_reason(&self) -> Option<&str> {
+        self.deps_degrade_reason.as_deref()
     }
 }
 
