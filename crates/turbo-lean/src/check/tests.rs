@@ -7408,6 +7408,41 @@ fn allow_sorry_file_arm_budgets_each_shard_from_its_own_start() {
     );
 }
 
+/// A shard's modulo run never counts from the file's clock. With no strict run (the shard's
+/// own text holds a sorry) it is the shard's first run, on the shard's own budget from its
+/// start; after a strict run it gets a budget of its own started now. Under an explicit
+/// request timeout both read the whole request budget though the file's clock is spent.
+#[test]
+fn allow_sorry_file_arm_modulo_run_never_counts_from_the_file_clock() {
+    use super::single_file::{shard_modulo_clock_and_budget, ShardStrict as S};
+    let request_ms = 60_000u64;
+    let _timeout = crate::zygote::McpTimeoutGuard::new(Some(request_ms));
+    let file_start = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_millis(2 * request_ms))
+        .expect("an instant two request budgets back");
+    assert_eq!(
+        crate::zygote::remaining_timeout_ms(None, file_start),
+        0,
+        "control: a budget counted from the file's start is spent"
+    );
+    let shard_start = std::time::Instant::now();
+    let (clock, budget) = shard_modulo_clock_and_budget(S::NotRun, shard_start);
+    assert_eq!(clock, shard_start, "no strict run: the modulo run is the shard's first, from its start");
+    assert!(
+        budget > request_ms - 5_000 && budget <= request_ms,
+        "no strict run: the shard's own request budget, {budget}"
+    );
+    for strict in [S::Passed, S::RefusedForSorry, S::NoVerdict] {
+        let before = std::time::Instant::now();
+        let (clock, budget) = shard_modulo_clock_and_budget(strict, file_start);
+        assert!(clock >= before, "{strict:?}: a post-strict modulo run starts its own clock");
+        assert!(
+            budget > request_ms - 5_000 && budget <= request_ms,
+            "{strict:?}: a post-strict modulo run gets its own request budget, {budget}"
+        );
+    }
+}
+
 /// The `--allow-sorry` file arm's decision table: what the strict check settled, which
 /// budget the shard's modulo run gets, and where a modulo pass is counted. The strict
 /// outcome comes from the decl arm's reading of the reply (its own table is
@@ -7452,7 +7487,10 @@ fn allow_sorry_file_arm_decision_table() {
             "{strict:?}"
         );
     }
-    assert!(!shard_modulo_on_own_budget(S::NotRun), "no strict run came first: the run's budget");
+    assert!(
+        !shard_modulo_on_own_budget(S::NotRun),
+        "no strict run came first: the shard's own budget from its start"
+    );
     for strict in [S::RefusedForSorry, S::NoVerdict] {
         assert!(shard_modulo_on_own_budget(strict), "{strict:?}: a post-strict modulo run has its own budget");
     }

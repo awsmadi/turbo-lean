@@ -197,6 +197,20 @@ pub(super) fn shard_modulo_on_own_budget(strict: ShardStrict) -> bool {
     strict != ShardStrict::NotRun
 }
 
+/// The clock and budget of the shard's modulo run. After a strict run it is a budget of its
+/// own started now (`single_decl::followup_run_budget_ms`). With no strict run (the shard's
+/// own text holds a sorry) it is the shard's first run, on the shard's own budget from its
+/// start (`shard_run_budget_ms`), never on what the siblings left of the file's clock. The
+/// compiled-module audit that stands in for a failed modulo run spends what is left of the
+/// returned clock.
+pub(super) fn shard_modulo_clock_and_budget(strict: ShardStrict, shard_start: Instant) -> (Instant, u64) {
+    if shard_modulo_on_own_budget(strict) {
+        (Instant::now(), super::single_decl::followup_run_budget_ms())
+    } else {
+        (shard_start, shard_run_budget_ms(shard_start))
+    }
+}
+
 /// Where the file arm counts a shard whose modulo-sorry run passed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShardModuloClass {
@@ -848,15 +862,10 @@ pub(super) fn check_single_file(
                 // budget of its own (`single_decl::followup_run_budget_ms`), whatever ended the
                 // strict run (a refusal, a crash, a failed import, or a refusal of the cone
                 // check): a run given only what the strict run left would time out on a spent
-                // budget. A shard whose own text holds a sorry ran no strict check and keeps the
-                // run's budget. The compiled-module audit below spends what is left of the
-                // modulo run's clock.
-                let modulo_clock = if shard_modulo_on_own_budget(strict) { Instant::now() } else { *t0 };
-                let modulo_budget_ms = if shard_modulo_on_own_budget(strict) {
-                    super::single_decl::followup_run_budget_ms()
-                } else {
-                    crate::zygote::remaining_timeout_ms(None, *t0)
-                };
+                // budget. A shard whose own text holds a sorry ran no strict check and runs on
+                // the shard's own budget from its start. The compiled-module audit below spends
+                // what is left of the modulo run's clock (`shard_modulo_clock_and_budget`).
+                let (modulo_clock, modulo_budget_ms) = shard_modulo_clock_and_budget(strict, shard_t0);
                 let mut shard_verified_modulo = false;
                 let mod_reply = crate::zygote::eval_with_zygote_pool_for_targets_modulo_sorry(
                     store,
