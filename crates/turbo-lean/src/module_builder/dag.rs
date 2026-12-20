@@ -9783,7 +9783,13 @@ fn strip_prefix_ascii_case<'a>(path: &'a Path, prefix: &Path) -> Option<&'a Path
 /// there points them anywhere, and so does a link at a directory that holds an output directory.
 /// Ordinary tracked files under `.lake` (a vendored package's sources) are none of these, and
 /// neither is a link inside a package directory under `.lake/packages/<name>/` or a submodule
-/// that is (or sits in) such a package directory. Only the package's own `.lake` counts: a
+/// that is (or sits in) such a package directory. In such a package directory, outside its own
+/// `.lake`, a file counts only as a compiled module or its trace (`.olean`, `.olean.trace`): a
+/// source there named like any other build product (`tests/golden.trace`, an `.ilean`) is the
+/// package's. Lake's output for the package is read through its own root ([`LakeOutputRoot`])
+/// when the resolve names it; the two names stay refused for a package it does not name whose
+/// build directory lies outside its `.lake`, since exempting them too would let such a
+/// package's compiled modules through. Only the package's own `.lake` counts: a
 /// `.lake` deeper in its sources (a test fixture's, say) is not one Lake reads for it. Names match
 /// without regard to ASCII case, as a case-insensitive checkout writes them.
 pub(crate) fn tracked_lake_output(rel: &Path, mode: &str, output_dirs: &[PathBuf]) -> Option<TrackedLakeOutput> {
@@ -9805,16 +9811,23 @@ pub(crate) fn tracked_lake_output(rel: &Path, mode: &str, output_dirs: &[PathBuf
             return Some(TrackedLakeOutput::CompiledConfig(parts[..i + 2].iter().collect()));
         }
     }
+    let last_lake = parts.iter().rposition(|p| is(p, ".lake")).unwrap_or(0);
+    let under_packages = parts.get(last_lake + 1).is_some_and(|p| is(p, "packages"));
     if link {
         if in_output_dir || above_output_dir {
             return Some(TrackedLakeOutput::Link);
         }
-        let last_lake = parts.iter().rposition(|p| is(p, ".lake")).unwrap_or(0);
-        let under_packages = parts.get(last_lake + 1).is_some_and(|p| is(p, "packages"));
         let package_depth = if mode == "120000" { 3 } else { 2 };
         return (!(under_packages && parts.len() > last_lake + package_depth)).then_some(TrackedLakeOutput::Link);
     }
-    is_lake_build_product_name(parts.last()?).then_some(TrackedLakeOutput::CompiledOutput)
+    let name = parts.last()?;
+    if !in_output_dir && under_packages && parts.len() > last_lake + 3 {
+        // A file in a package directory under `.lake/packages/`, outside that package's own
+        // `.lake`: one of its sources. Only a compiled module and its trace count here.
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        return (name.ends_with(".olean") || name.ends_with(".olean.trace")).then_some(TrackedLakeOutput::CompiledOutput);
+    }
+    is_lake_build_product_name(name).then_some(TrackedLakeOutput::CompiledOutput)
 }
 
 /// A package directory, relative to the tree a listing reads (empty for the tree's top), and the
@@ -18826,6 +18839,14 @@ mod tests {
             (".lake/build/lib/lean/P/A.olean.hash", "100644", "output"),
             (".lake/build/.turbo_verified_sources.json", "100644", "output"),
             (".lake/package-overrides.json", "100644", "none"),
+            // A vendored package's sources, outside its own `.lake`: only a compiled module and
+            // its trace count there; inside its own `.lake`, every build product name does.
+            (".lake/packages/dep/tests/golden.trace", "100644", "none"),
+            (".lake/packages/dep/Dep.ilean", "100644", "none"),
+            (".lake/packages/dep/build/Dep.olean.hash", "100644", "none"),
+            (".lake/packages/dep/build/Dep.olean", "100644", "output"),
+            (".lake/packages/dep/build/Dep.OLEAN.trace", "100644", "output"),
+            (".lake/packages/dep/.lake/build/lib/lean/D.trace", "100644", "output"),
         ];
         for (rel, mode, expected) in cases {
             assert_eq!(class(rel, mode), expected, "{rel} ({mode})");
@@ -19602,6 +19623,68 @@ mod tests {
         );
         fs::remove_file(&spelled)?;
         fs::rename(&proj, &fx.proj)?;
+        Ok(())
+    }
+
+    /// A package vendored under `.lake/packages/` whose sources hold a file named like a build
+    /// product (`tests/golden.trace`) passes: it is the package's source, not Lake's output. A
+    /// compiled module tracked in such a package directory outside its own `.lake`, for a
+    /// package the resolve does not name, is still refused.
+    #[test]
+    fn tracked_lake_output_check_passes_a_vendored_packages_own_sources() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("vendored-sources")?;
+        fx.apply_env(&env_guard);
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&fx.proj)? else {
+            return Ok(());
+        };
+        // Restored on exit, so the Git this cell picks does not reach later tests.
+        let git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
+        if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+            git_guard.set("TURBO_LEAN_GIT", &git_bin);
+        }
+        let track = |path: &str| -> Result<()> {
+            let file = fx.proj.join(path);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(&file, b"golden")?;
+            let out = Command::new(&git_bin)
+                .arg("-C")
+                .arg(&fx.proj)
+                .args(["-c", "init.defaultBranch=main", "add", "-f", "--", path])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "git add {path}: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(())
+        };
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_impl(&fx.proj, false, true)?;
+        assert!(
+            !cfg.dep_pkgs.iter().any(|p| p.name == "vendored"),
+            "control: the resolve names no package `vendored`"
+        );
+        let init = Command::new(&git_bin)
+            .arg("-C")
+            .arg(&fx.proj)
+            .args(["-c", "init.defaultBranch=main", "init", "-q"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()?;
+        anyhow::ensure!(init.success(), "git init");
+        track(".lake/packages/vendored/tests/golden.trace")?;
+        track(".lake/packages/vendored/Vendored.ilean")?;
+        ensure_no_tracked_lake_output(&cfg).context("a vendored package's own sources pass")?;
+
+        let output = ".lake/packages/vendored/build/Vendored.olean";
+        track(output)?;
+        let err = match ensure_no_tracked_lake_output(&cfg) {
+            Ok(()) => panic!("a compiled module in a vendored package directory must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains(&format!("the workspace's Git tracks `{output}`, a compiled Lean file")), "{err}");
         Ok(())
     }
 
