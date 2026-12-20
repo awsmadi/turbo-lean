@@ -1039,6 +1039,37 @@ mod anchor_base_tests {
         );
         assert!(msg.contains("not an absolute path"), "{msg}");
     }
+
+    /// The process arm reads the base the same way: in an ordinary process (no scope, no
+    /// daemon) whose cwd was deleted, an absolute entry still anchors, while a relative one
+    /// fails closed, since it has no cwd to join against.
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_entry_anchors_under_a_deleted_process_cwd() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _daemon = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let doomed = fixture_root.join(format!("anchor-doomed-cwd-{}", crate::pack::next_tmp_id()));
+        std::fs::create_dir_all(&doomed)?;
+        let cwd_guard = crate::pack::tests::ScopedCwd::new()?;
+        std::env::set_current_dir(&doomed)?;
+        std::fs::remove_dir(&doomed)?;
+        let absolute = anchor_lean_path_entry(PathBuf::from("/abs/entry"));
+        let relative = anchor_lean_path_entry(PathBuf::from("rel/entry"));
+        drop(cwd_guard);
+        assert_eq!(
+            absolute.ok(),
+            Some(PathBuf::from("/abs/entry")),
+            "an absolute entry needs no base, so a deleted process cwd must not fail it"
+        );
+        assert!(
+            relative.is_err(),
+            "a relative entry under a deleted process cwd must fail closed"
+        );
+        Ok(())
+    }
 }
 
 pub(crate) fn path_to_utf8_lean_path_entry(p: &Path) -> Result<String> {
