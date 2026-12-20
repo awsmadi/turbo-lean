@@ -4052,7 +4052,7 @@ pub(super) fn read_only_package_rebuild_error(
             node.pkg_name,
             node.pkg_root.display(),
             node.module_name,
-            node.target_name,
+            super::shell_word(&node.target_name),
             node.pkg_root.display()
         )
     }

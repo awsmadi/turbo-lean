@@ -10164,9 +10164,24 @@ fn entry_repository_outside(packages_dir: &Path, checkout: &Path) -> Option<Stri
 /// itself outside turbo-lean. Both arms that run Lake offline name it.
 fn off_revision_remedy(checkout: &Path, rev: &str) -> String {
     format!(
-        "run `git -C {} checkout --detach {rev}`, or run `lake` outside turbo-lean, which moves the checkout itself",
-        checkout.display()
+        "run `git -C {} checkout --detach {}`, or run `lake` outside turbo-lean, which moves the checkout itself",
+        shell_word(&checkout.display().to_string()),
+        shell_word(rev)
     )
+}
+
+/// `text` as one word a POSIX shell reads back unchanged: as it is when every character is one
+/// no shell treats specially, single-quoted otherwise. A remedy that prints a command naming a
+/// path or a name a commit chose (a manifest entry's directory, a module) passes it through this,
+/// so pasting the command cannot run anything the name spells.
+pub(crate) fn shell_word(text: &str) -> std::borrow::Cow<'_, str> {
+    let plain = !text.is_empty()
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/+-:@=,%".contains(&b));
+    if plain {
+        text.into()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''")).into()
+    }
 }
 
 /// The trusted Git command the guard's two probes ask about the repository at `checkout/.git`:
@@ -18440,6 +18455,20 @@ mod tests {
         for (rel, mode, expected) in cases {
             assert_eq!(class(rel, mode), expected, "{rel} ({mode})");
         }
+    }
+
+    /// A remedy that prints a command naming a directory a commit chose quotes it, so pasting the
+    /// command runs no part of the name; a plain path prints as it is.
+    #[test]
+    fn off_revision_remedy_quotes_a_path_a_shell_would_read() {
+        let rev = "1".repeat(40);
+        let plain = off_revision_remedy(Path::new("/w/.lake/packages/dep"), &rev);
+        assert!(plain.contains(&format!("git -C /w/.lake/packages/dep checkout --detach {rev}")), "{plain}");
+        let hostile = off_revision_remedy(Path::new("/w/.lake/packages/$(touch pwned)'x"), &rev);
+        assert!(
+            hostile.contains(&format!("git -C '/w/.lake/packages/$(touch pwned)'\\''x' checkout --detach {rev}")),
+            "{hostile}"
+        );
     }
 
     /// The workspace check asks Git whether a repository holds the workspace. A gitfile that
