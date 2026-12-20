@@ -5005,10 +5005,12 @@ mod check_ownership {
     }
 
     /// The lake-entry rule's named error survives the main build path
-    /// (`build_project_modules_native`): an existing declared dependency whose lib dir
-    /// carries `:` cannot become a LEAN_PATH entry, so the build refuses up front by the
-    /// per-entry rule, naming the dependency's dir, even when every module is a CAS hit. The
-    /// project dir itself carries no separator, so the project-dir check cannot answer first.
+    /// (`build_project_modules_native`), in two cases. An existing declared dependency whose
+    /// lib dir carries `:` cannot become a LEAN_PATH entry, so the build refuses up front by
+    /// the per-entry rule, naming the dependency's dir, even when every module is a CAS hit;
+    /// that project dir carries no separator, so the project-dir check cannot answer first.
+    /// And a project whose own dir carries `:` makes every tool-derived entry a separator
+    /// carrier, so the build refuses up front naming that dir, by either layer's rule.
     #[test]
     fn native_build_names_the_separator_dir_in_its_error() -> Result<()> {
         // The session root (bound before the env lock, which its first use takes), a
@@ -5065,6 +5067,43 @@ mod check_ownership {
         assert!(
             msg.contains("cannot be a LEAN_PATH entry") && msg.contains(rule) && msg.contains("de:p"),
             "the build must refuse by the per-entry separator rule, naming the dependency's dir: {msg}"
+        );
+
+        // The project dir itself carries the separator, through the same build path. The
+        // toolchain probe above passed for this same `lean-toolchain` (it resolves
+        // executables by toolchain NAME, never by the dir's path), so no second probe runs.
+        let sep_proj = base.join("sep:proj");
+        fs::create_dir_all(sep_proj.join("Smoke"))?;
+        fs::write(
+            sep_proj.join("lean-toolchain"),
+            include_str!("../../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            sep_proj.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage demo\n@[default_target]\nlean_lib «Smoke» where\n  globs := #[.one `Smoke.A]\n",
+        )?;
+        fs::write(sep_proj.join("Smoke/A.lean"), "def a : Nat := 1\n")?;
+        let mut sep_store = TurboStore::open(Some(&sep_proj.join(".turbo-test-store")))?;
+        let err = crate::module_builder::build_project_modules_native(
+            &mut sep_store,
+            &sep_proj,
+            &["Smoke.A".to_string()],
+            "trusted-internal",
+            1,
+            false,
+            true,
+            None,
+        )
+        .expect_err("a `:`-carrying project dir must fail the native build up front");
+        let msg = format!("{err:#}");
+        // Either layer's refusal satisfies the pin, so long as the dir is named: the
+        // per-entry rule ("cannot be a LEAN_PATH entry") and the project-dir check
+        // ("path-list separator") state the same fail-closed property.
+        assert!(
+            msg.contains("sep:proj")
+                && (msg.contains("cannot be a LEAN_PATH entry")
+                    || msg.contains("path-list separator")),
+            "the through-path error must name the project dir through either layer's rule: {msg}"
         );
         Ok(())
     }
