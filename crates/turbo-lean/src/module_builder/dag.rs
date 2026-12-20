@@ -16664,8 +16664,11 @@ mod tests {
 
         // L14: moving recipe dep .git/HEAD away from manifest rev -> miss, and the query refuses
         // before Lake runs (Lake would check the manifest revision out over the tree the resolve
-        // read), so a drifted HEAD never hits, caches or reaches Lake, on either call.
+        // read), so a drifted HEAD never hits, caches or reaches Lake, on either call. The
+        // refusal names checking the pinned commit out, not the query's fetch remedy, which
+        // cannot move a checkout.
         let drifted = "9".repeat(40);
+        let pinned = "1".repeat(40);
         fs::write(fx.recip_dir.join(".git/HEAD"), format!("{drifted}\n"))?;
         for call in ["first", "second"] {
             clear_p4_h1_in_process_memos_for_test();
@@ -16674,8 +16677,12 @@ mod tests {
                 Err(e) => format!("{e:#}"),
             };
             assert!(
-                err.contains("`recip`") && err.contains(&"1".repeat(40)) && err.contains(&drifted)
-                    && err.contains(LAKE_MATERIALIZATION_REMEDY) && !err.contains("--mode untrusted"),
+                err.contains("`recip`")
+                    && err.contains(&format!("its manifest revision {pinned}"))
+                    && err.contains(&format!("the checkout is at {drifted}"))
+                    && err.contains(&format!("checkout --detach {pinned}"))
+                    && !err.contains(LAKE_MATERIALIZATION_REMEDY)
+                    && !err.contains("--mode untrusted"),
                 "L14 ({call} call): {err}"
             );
             assert_eq!(fx.lake_calls(), expected_lake, "L14 ({call} call): a drifted HEAD never reaches Lake");
