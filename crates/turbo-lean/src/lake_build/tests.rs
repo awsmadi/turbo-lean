@@ -1332,6 +1332,42 @@ mod check_ownership {
         Ok(())
     }
 
+    /// The spawn's `LD_LIBRARY_PATH` derives from the same resolved build root as its
+    /// `LEAN_PATH` entry, as the module-compile builder's does: under a custom `buildDir` the
+    /// project's native-library dir moves with its oleans. Control: the default layout's dir
+    /// is on `LD_LIBRARY_PATH` before the config changes.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_ld_dirs_follow_a_custom_build_dir() -> Result<()> {
+        let Some(fx) = HealFixture::with_extra_unsets("ld-builddir", &["LD_LIBRARY_PATH"])? else {
+            return Ok(());
+        };
+        let dir = fx.dir.clone();
+        assert!(
+            std::env::split_paths(&fx.seeded["LD_LIBRARY_PATH"])
+                .any(|p| p == dir.join(".lake/build/lib")),
+            "control: the default layout's native-library dir is on LD_LIBRARY_PATH: {}",
+            fx.seeded["LD_LIBRARY_PATH"]
+        );
+        fs::write(
+            dir.join("lakefile.toml"),
+            "name = \"app\"\nbuildDir = \"out\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        let moved = spawn_lake_env(&dir)?;
+        assert!(
+            std::env::split_paths(&moved["LEAN_PATH"]).any(|p| p == dir.join("out/lib/lean")),
+            "premise: the custom build root's lean-lib dir is on LEAN_PATH: {}",
+            moved["LEAN_PATH"]
+        );
+        assert!(
+            std::env::split_paths(&moved["LD_LIBRARY_PATH"]).any(|p| p == dir.join("out/lib")),
+            "the custom build root's native-library dir must be on LD_LIBRARY_PATH beside its \
+             oleans: {}",
+            moved["LD_LIBRARY_PATH"]
+        );
+        Ok(())
+    }
+
     /// The real serve half for toolchain-free tests: the project-entry validation, then the
     /// shared serve body (`finish_serve_untied`). A real hit also runs `check_cache_form`
     /// before and the toolchain sanitize between; this helper carries neither.

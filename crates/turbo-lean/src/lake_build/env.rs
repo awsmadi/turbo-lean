@@ -235,6 +235,14 @@ fn spawn_lake_env_with_pairs(canon_proj: &ProjectDir) -> Result<SpawnedLakeEnv> 
         }
     }
     let mut ld_parts = Vec::new();
+    // Native-library dirs derive from the same resolved build root as each package's
+    // LEAN_PATH entry (`resolve_package_ld_dirs`, the module-compile builder's pair), so a
+    // custom `buildDir` cannot split a package's oleans from its native code. The project's
+    // default-layout dir follows its configured ones, as the collector keeps the default
+    // `.lake/build/lib/lean` beside the configured lean-lib dir.
+    for dir in crate::module_builder::resolve_package_ld_dirs(canon_proj, None) {
+        push_declared_ld(&mut ld_parts, &dir);
+    }
     push_declared_ld(&mut ld_parts, &canon_proj.join(".lake/build/lib"));
     // Declared packages push before the scan of unlisted folders, in the LEAN_PATH
     // collector's order: the loader takes the first dir that holds a name, so a stale
@@ -250,14 +258,14 @@ fn spawn_lake_env_with_pairs(canon_proj: &ProjectDir) -> Result<SpawnedLakeEnv> 
         .map(|mp| mp.dir.canonicalize().unwrap_or_else(|_| mp.dir.clone()))
         .collect();
     for mp in manifest_pkgs {
-        let pkg_lib = mp
-            .dir
-            .canonicalize()
-            .unwrap_or(mp.dir)
-            .join(".lake/build/lib");
+        let pkg_root = mp.dir.canonicalize().unwrap_or(mp.dir);
         // No existence gate, as on the LEAN_PATH side: the key does not change when the
         // packages build, and the loader ignores a nonexistent entry until it is built.
-        push_declared_ld(&mut ld_parts, &pkg_lib);
+        for pkg_lib in
+            crate::module_builder::resolve_package_ld_dirs(&pkg_root, mp.config_file.as_deref())
+        {
+            push_declared_ld(&mut ld_parts, &pkg_lib);
+        }
     }
     let pkgs_dir = canon_proj.join(".lake").join("packages");
     if let Ok(entries) = fs::read_dir(&pkgs_dir) {
@@ -268,8 +276,12 @@ fn spawn_lake_env_with_pairs(canon_proj: &ProjectDir) -> Result<SpawnedLakeEnv> 
             {
                 continue;
             }
-            let pkg_lib = pkg_dir.join(".lake/build/lib");
-            if pkg_lib.is_dir() {
+            // The same build-root derivation as the LEAN_PATH scan's
+            // (`resolve_package_lean_lib_dir`), with its existence gate.
+            for pkg_lib in crate::module_builder::resolve_package_ld_dirs(&pkg_dir, None) {
+                if !pkg_lib.is_dir() {
+                    continue;
+                }
                 // A scan-only folder drops through the declared pushes' best-effort arm
                 // (`checked_ld_dir_entry`). The LD rule is deliberately weaker than the
                 // LEAN_PATH scan's: the loader resolves symlinks itself, so a valid name

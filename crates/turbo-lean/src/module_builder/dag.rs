@@ -8475,6 +8475,20 @@ pub(crate) fn resolve_package_lean_lib_dir(pkg_root: &Path, config_file: Option<
         .map(|cfg| cfg.build_root().join(cfg.lean_lib_dir))
         .unwrap_or_else(|_| pkg_root.join(".lake/build/lib/lean"))
 }
+/// A package's native-library dirs from the same resolved build root as its lean-lib dir
+/// (`resolve_package_lean_lib_dir`), the two the module-compile builder pushes
+/// (`try_build_lean_search_path`): `<build root>/<nativeLibDir>`, then `<build root>/lib`,
+/// so a custom `buildDir` moves the native libraries with the oleans. A config that does not
+/// resolve reads as the default layout, as the lean-lib resolver does.
+pub(crate) fn resolve_package_ld_dirs(pkg_root: &Path, config_file: Option<&str>) -> Vec<PathBuf> {
+    match resolve_package_config_file(pkg_root, false, config_file) {
+        Ok(cfg) => {
+            let build = cfg.build_root();
+            vec![build.join(&cfg.native_lib_dir), build.join("lib")]
+        }
+        Err(_) => vec![pkg_root.join(".lake/build/lib")],
+    }
+}
 /// The static Lake model cannot represent a config it could read: the typed marker the
 /// trusted stock-lake guard downcasts for, so only this class takes its warn-and-run
 /// fallback. The marker is opt-in, minted with its refusal message only through
