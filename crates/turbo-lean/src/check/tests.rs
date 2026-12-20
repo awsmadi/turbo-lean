@@ -7917,10 +7917,59 @@ fn allow_sorry_unaudited_reason_names_the_true_cause() {
     assert_eq!(R::NoVerdict.as_str(), "no_verdict");
 }
 
+/// A non-sorry blocker is named whatever cause an `--allow-sorry` answer states: a cone sorry
+/// named first beside an `implemented_by` does not hide the item. The certifiability
+/// predicate and the cone-sorry cause read one cone text, the cone without its comments, so
+/// a sorry in a comment counts for neither and a cone that reads certifiable never holds a
+/// sorry.
+#[test]
+fn allow_sorry_names_a_non_sorry_blocker_whatever_the_cause() {
+    use super::single_decl::{
+        allow_sorry_unaudited_reason, allow_sorry_decl_answer, cone_hygiene, decl_certifiable,
+        file_not_certifiable_items, ModuloOutcome as M, StrictOutcome as S, UnauditedReason as R,
+    };
+    let blocked_src = concat!(
+        "def implG (n : Nat) : Nat := n\n",
+        "@[implemented_by implG] def g (n : Nat) : Nat := n\n",
+        "theorem lemS : 1 = 1 := sorry\n",
+        "theorem usesLemS : 1 = 1 := lemS\n",
+    );
+    let blocked = crate::splitter::split_lean_source(blocked_src, &[]).hygiene;
+    let cone = "theorem lemS : 1 = 1 := sorry\ntheorem usesLemS : 1 = 1 := lemS\n";
+    let cone_has_sorry = cone_hygiene(cone).has_sorry;
+    assert!(cone_has_sorry, "control: the cone holds the lemma's sorry");
+    let answer = allow_sorry_decl_answer(S::Passed, M::NotRun, false);
+    assert_eq!(
+        allow_sorry_unaudited_reason(&answer, false, blocked.is_clean_modulo_sorry(), cone_has_sorry),
+        Some(R::ConeHoldsSorry),
+        "control: the cone's sorry is the cause named"
+    );
+    let items = file_not_certifiable_items(&blocked).expect("the blocked file names its items");
+    assert!(
+        items.iter().any(|i| i.contains("implemented_by")),
+        "the blocker is named beside the cone's sorry: {items:?}"
+    );
+    let sorry_only = crate::splitter::split_lean_source("theorem lemS : 1 = 1 := sorry\n", &[]).hygiene;
+    assert!(sorry_only.is_clean_modulo_sorry(), "control: a sorry alone blocks nothing else");
+    assert_eq!(file_not_certifiable_items(&sorry_only), None, "a file clean modulo sorry names no items");
+
+    // One reading of the cone for both sites.
+    let commented = "-- a sorry in a comment\ntheorem t : True := trivial\n";
+    for cone in [cone, commented, "theorem t : True := trivial\n"] {
+        let rep = cone_hygiene(cone);
+        let certifiable = decl_certifiable(&sorry_only, cone);
+        assert_eq!(certifiable, rep.is_clean_for_certification(), "{cone:?}");
+        assert!(!(certifiable && rep.has_sorry), "a certifiable cone holds no sorry: {cone:?}");
+    }
+    assert!(!cone_hygiene(commented).has_sorry, "a comment's sorry is no sorry of the cone");
+    assert!(decl_certifiable(&sorry_only, commented), "nor does it block the cone");
+}
+
 /// A sorry-free decl in a file that is not certifiable for a reason other than sorry (an
 /// `implemented_by`) is answered unaudited under `--allow-sorry` with that reason: no sorry
 /// is attributed, the summary is not labelled modulo sorry, and the items are named. A decl
-/// whose cone holds an in-file sorry lemma beside the same blocker names the cone's sorry.
+/// whose cone holds an in-file sorry lemma beside the same blocker names the cone's sorry as
+/// the cause and still names the blocking items.
 #[test]
 fn allow_sorry_decl_arm_names_a_non_sorry_blocker_as_the_cause() -> Result<()> {
     let fixture_root = session_fixture_root();
@@ -8019,6 +8068,12 @@ fn allow_sorry_decl_arm_names_a_non_sorry_blocker_as_the_cause() -> Result<()> {
         assert_eq!(
             uses["unaudited_reason"], "cone_holds_sorry",
             "a cone sorry beside a non-sorry blocker is the cause named: {uses}"
+        );
+        assert!(
+            uses["not_certifiable_items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i.as_str().is_some_and(|s| s.contains("implemented_by")))),
+            "the cone's sorry named first does not hide the blocking item: {uses}"
         );
         assert_eq!(uses["receipts_persisted"], false, "{uses}");
         Ok(())

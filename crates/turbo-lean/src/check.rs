@@ -659,8 +659,7 @@ pub(crate) fn run_check_command_inner(
                         hygiene.disallowed_items()
                     } else if let Some(idx) = splitter::find_decl_shard_index(&split.shards, target)? {
                         let cone = single_decl::audited_cone_source(&source, &split.shards[idx])?;
-                        splitter::audit_hygiene(&splitter::strip_lean_comments(&cone))
-                            .disallowed_items()
+                        single_decl::cone_hygiene(&cone).disallowed_items()
                     } else {
                         Vec::new()
                     }

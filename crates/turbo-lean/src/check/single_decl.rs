@@ -3150,7 +3150,7 @@ pub(super) fn audited_cone_source(src: &str, shard: &splitter::TheoremShard) -> 
         "Soundness hygiene violation: checking weakening in declaration source"
     );
     let cone = build_cone_scoped_decl_audit_source(src, shard);
-    let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&cone));
+    let hygiene = cone_hygiene(&cone);
     anyhow::ensure!(
         hygiene.is_clean_or_deferred_to_kernel_gate(),
         "Soundness hygiene violation in declaration cone: {}",
@@ -3881,9 +3881,22 @@ pub(super) fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::T
 /// file in the compiled-module audit behind `audited_cone_source`'s gate.
 pub(super) fn decl_certifiable(file: &splitter::HygieneReport, cone_src: &str) -> bool {
     file.is_clean_for_certification()
-        || (file.is_clean_modulo_sorry()
-            && splitter::audit_hygiene(&splitter::strip_lean_comments(cone_src))
-                .is_clean_for_certification())
+        || (file.is_clean_modulo_sorry() && cone_hygiene(cone_src).is_clean_for_certification())
+}
+
+/// The hygiene of a decl's cone as the host reads it, the cone text without its comments: the
+/// one reading that `decl_certifiable`, the `--allow-sorry` arm's cone-sorry cause and the
+/// plain path's cone gate (`audited_cone_source`) all take, so none judges a different text.
+pub(super) fn cone_hygiene(cone_src: &str) -> splitter::HygieneReport {
+    splitter::audit_hygiene(&splitter::strip_lean_comments(cone_src))
+}
+
+/// The items that keep a file from certification for a reason other than sorry (an `extern`
+/// or an `implemented_by`, say), named in an `--allow-sorry` answer whatever cause it states:
+/// `None` when the file is clean modulo sorry. A cone sorry named as the cause beside such an
+/// item does not hide the item. Pinned by `allow_sorry_names_a_non_sorry_blocker_whatever_the_cause`.
+pub(super) fn file_not_certifiable_items(file: &splitter::HygieneReport) -> Option<Vec<String>> {
+    (!file.is_clean_modulo_sorry()).then(|| file.disallowed_items_modulo_sorry())
 }
 
 /// What the strict check of an `--allow-sorry` decl reached.
@@ -4789,19 +4802,17 @@ pub(super) fn check_single_decl(
         let (status_str, sorry_unaudited) = (answer.status, answer.sorry_unaudited);
         // The stated cause of an unaudited answer is the true one: a file that is not
         // certifiable for a reason other than sorry names that reason, never a sorry, unless
-        // the decl's cone text holds a sorry its proof goes through.
-        let cone_has_sorry = splitter::audit_hygiene(&splitter::strip_lean_comments(&cone_src)).has_sorry;
+        // the decl's cone text holds a sorry its proof goes through. The non-sorry items that
+        // block the file are named whatever the cause stated, so a cone sorry named first
+        // never hides them.
+        let cone_has_sorry = cone_hygiene(&cone_src).has_sorry;
         let unaudited_reason = allow_sorry_unaudited_reason(
             &answer,
             certifiable,
             split.hygiene.is_clean_modulo_sorry(),
             cone_has_sorry,
         );
-        let not_certifiable_items = if unaudited_reason == Some(UnauditedReason::FileNotCertifiable) {
-            split.hygiene.disallowed_items_modulo_sorry()
-        } else {
-            Vec::new()
-        };
+        let not_certifiable_items = file_not_certifiable_items(&split.hygiene);
         let compact_summary = if unaudited_reason == Some(UnauditedReason::FileNotCertifiable) {
             format!(
                 "UNAUDITED decl={} reason=file_not_certifiable ms={} hbs={}",
@@ -4866,10 +4877,12 @@ pub(super) fn check_single_decl(
             "estimated_tokens": 18,
             "elapsed_ms": dur_ms
         });
-        if let (Some(reason), Some(obj)) = (unaudited_reason, out_json.as_object_mut()) {
-            obj.insert("unaudited_reason".to_string(), serde_json::json!(reason.as_str()));
-            if reason == UnauditedReason::FileNotCertifiable {
-                obj.insert("not_certifiable_items".to_string(), serde_json::json!(not_certifiable_items));
+        if let Some(obj) = out_json.as_object_mut() {
+            if let Some(reason) = unaudited_reason {
+                obj.insert("unaudited_reason".to_string(), serde_json::json!(reason.as_str()));
+            }
+            if let Some(items) = &not_certifiable_items {
+                obj.insert("not_certifiable_items".to_string(), serde_json::json!(items));
             }
         }
         kernel_prov.insert_json_fields(&mut out_json);
@@ -4889,11 +4902,17 @@ pub(super) fn check_single_decl(
         );
         crate::phase_timing::record_active_span_since("elaboration", elab_started);
         if emit_stdout {
+            let blockers = not_certifiable_items.as_deref().map(|items| items.join(", ")).unwrap_or_default();
+            let also_blocked = if blockers.is_empty() {
+                String::new()
+            } else {
+                format!("; the file is also not certifiable: {blockers}")
+            };
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
             } else if used_sorry {
                 println!(
-                    "[turbo-lean] VERIFIED MODULO SORRY `{}` ({} sorry decl(s): [{}], {} ms)",
+                    "[turbo-lean] VERIFIED MODULO SORRY `{}` ({} sorry decl(s): [{}]{also_blocked}, {} ms)",
                     target_decl,
                     sorry_decls.len(),
                     sorry_decls.join(", "),
@@ -4903,12 +4922,10 @@ pub(super) fn check_single_decl(
                 match reason {
                     UnauditedReason::FileNotCertifiable => println!(
                         "[turbo-lean] VERIFIED, NOT CERTIFIED `{}` (no sorry is known; unaudited: the file is not certifiable: {}, {} ms)",
-                        target_decl,
-                        not_certifiable_items.join(", "),
-                        dur_ms
+                        target_decl, blockers, dur_ms
                     ),
                     UnauditedReason::ConeHoldsSorry => println!(
-                        "[turbo-lean] VERIFIED MODULO SORRY `{}` (unaudited: its dependency cone holds a sorry the strict check exempts, {} ms)",
+                        "[turbo-lean] VERIFIED MODULO SORRY `{}` (unaudited: its dependency cone holds a sorry the strict check exempts{also_blocked}, {} ms)",
                         target_decl, dur_ms
                     ),
                     UnauditedReason::NoVerdict => println!(
