@@ -6259,21 +6259,25 @@ fn remote_for_kernel_drops_the_remote_before_any_arm() {
     );
 }
 
-/// The `--allow-sorry` decl arm's two gates, pinned as predicates (the integration cell
-/// below exercises the wiring only where Lean is installed). The modulo run goes first, and
-/// the strict check follows only when it could certify: a shard that could be stored, whose
-/// modulo run passed with no sorry reported. A modulo failure or a reported sorry ends the
-/// check after one run. The strict check that follows starts a budget of its own, so the
-/// modulo run cannot leave it too little: a strict check that ran out of a spent budget
-/// would read as unfinished and leave a decl uncertified that its own budget could certify.
+/// The `--allow-sorry` decl arm's audit gate, pinned as a predicate (the integration cell
+/// below exercises the wiring only where Lean is installed). A storable decl runs its
+/// strict check first and never a second audit. Any other decl runs the modulo check
+/// first, and the strict audit follows only when the decl's own text holds no sorry and the
+/// modulo run passed with no sorry reported in its closure. A modulo failure or a reported
+/// sorry ends the check after one run. The audit starts a budget of its own, so the modulo
+/// run cannot leave it too little: an audit that ran out of a spent budget would read as
+/// unfinished and leave a decl unaudited that its own budget could audit.
 #[test]
-fn allow_sorry_decl_arm_runs_strict_only_after_a_clean_modulo_pass_with_its_own_budget() {
-    use super::single_decl::{decl_strict_check_due, followup_run_budget_ms};
-    assert!(decl_strict_check_due(false, true, true), "control: a storable shard whose modulo run passed clean");
-    assert!(!decl_strict_check_due(false, true, false), "a modulo failure or a reported sorry: one run");
-    assert!(!decl_strict_check_due(true, true, true), "a sorry in the text: never stored");
-    assert!(!decl_strict_check_due(false, false, true), "a file not clean for certification: never stored");
-    assert!(!decl_strict_check_due(true, false, false));
+fn allow_sorry_decl_arm_audits_an_unstorable_decl_only_after_a_clean_modulo_pass_with_its_own_budget() {
+    use super::single_decl::{decl_strict_audit_due, followup_run_budget_ms};
+    assert!(
+        decl_strict_audit_due(false, false, true),
+        "control: an unstorable decl whose closure the modulo run found clean is audited"
+    );
+    assert!(!decl_strict_audit_due(true, false, true), "a storable decl ran its strict check first: no second audit");
+    assert!(!decl_strict_audit_due(false, false, false), "a modulo failure or a reported sorry: one run");
+    assert!(!decl_strict_audit_due(false, true, true), "a sorry in the decl's own text: one run");
+    assert!(!decl_strict_audit_due(true, true, false));
 
     let budget_ms = 10_000;
     let long_ago = std::time::Instant::now()
@@ -6315,12 +6319,14 @@ fn allow_sorry_decl_status_claims_theorem_verified_only_after_a_strict_check() {
 /// skips the auxiliary `loopF._unsafe_rec`, while the opaque `loopF` is clean), but the
 /// strict check refuses it. Nothing may be stored, and the status may not read
 /// `theorem_verified`: the two checks differ only in `--allow-sorry`, so the refusal is sorry
-/// in the closure, attributed to the target because no reply names it. That hidden-sorry
-/// case takes two runs under either order of the checks: only the strict check can see it.
-/// A decl that reaches the imported sorry'd lemma directly reads the same outcomes whichever
-/// check runs first (the modulo run goes first, so when it reports the sorry the check ends
-/// there). A clean decl in another file is the control that this test can see a store and a
-/// clean status at all. The outcomes match the strict-first order this arm had before.
+/// in the closure, attributed to the target because no reply names it. Only the strict check
+/// can see that hidden sorry. A storable decl runs the strict check first; a refusal is
+/// followed by the modulo run, which gives the status, so a decl that reaches the imported
+/// sorry'd lemma directly reads `verified_modulo_sorry` with the sorry found. A clean decl in
+/// a file that is not clean for certification (a sibling holds a sorry) cannot be stored,
+/// so its modulo run goes first, and its clean closure earns the strict audit:
+/// `theorem_verified` after the audit, still not stored. A clean decl in another file is the
+/// control that this test can see a store and a clean status at all.
 #[test]
 fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
     let fixture_root = session_fixture_root();
@@ -6360,7 +6366,7 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
         "import Dep.Helper\ntheorem uses_bad : helperBad 0 = helperBad 0 := rfl\n",
     )?;
     // A clean decl in a file that is not clean for certification (a sibling holds a
-    // sorry): it gets no strict check, so its sorry is unaudited.
+    // sorry): it cannot be stored, and its clean closure earns the strict audit.
     let sibling_file = proj.join("Mod/Sibling.lean");
     fs::write(
         &sibling_file,
@@ -6416,6 +6422,11 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
         assert_eq!(clean["status"], "theorem_verified", "control: {clean}");
         assert_eq!(clean["receipts_persisted"], true, "control: a strict pass stores: {clean}");
         let clean_key = clean["shard_key"].as_str().context("control shard_key")?.to_string();
+        // The stored receipt serves the next check, and the hit's JSON carries the
+        // allow-sorry fields every other arm carries, `sorry_unaudited` included.
+        let hit = check(&clean_file, "clean_thm")?;
+        assert_eq!(hit["status"], "theorem_cache_hit", "control: the stored receipt serves: {hit}");
+        assert_eq!(hit["sorry_unaudited"], false, "a hit serves a certified receipt: {hit}");
 
         assert_eq!(clean["used_sorry"], false, "control: {clean}");
         let looped = check(&loop_file, "loopF_refl")?;
@@ -6447,10 +6458,10 @@ fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
         assert_eq!(uses_bad["receipts_persistence"], "not_due", "{uses_bad}");
         let sibling = check(&sibling_file, "sibling_ok")?;
         assert_eq!(
-            sibling["status"], "verified_modulo_sorry",
-            "a decl whose only run was modulo may not claim theorem_verified: {sibling}"
+            sibling["status"], "theorem_verified",
+            "an unstorable decl whose clean closure passed the strict audit reads theorem_verified: {sibling}"
         );
-        assert_eq!(sibling["sorry_unaudited"], true, "{sibling}");
+        assert_eq!(sibling["sorry_unaudited"], false, "the strict audit audited its sorry: {sibling}");
         assert_eq!(clean["sorry_unaudited"], false, "control: a strict pass audited the sorry: {clean}");
         assert_eq!(sibling["used_sorry"], false, "no sorry is known, so none is claimed: {sibling}");
         assert_eq!(sibling["sorry_count"], 0, "and none is attributed: {sibling}");
