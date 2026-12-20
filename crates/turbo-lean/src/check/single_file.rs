@@ -84,6 +84,76 @@ pub(super) fn strict_reply_unfinished(reply: &crate::zygote::ZygoteEvalReply) ->
     reply.crashed || reply.timed_out || !reply.import_ok
 }
 
+/// The parallel arm's mint of everything it verified, and the stored answer its summary
+/// gives. The arm runs only with misses, so it owes the store a receipt for each verify.
+/// `publishable` (empty under a degrade) goes into the caller's deferral when it holds one,
+/// which publishes it after the kernel verdict, else out as one batch publish. Each receipt
+/// carries the kernel type hash the single-file lookup expects for its key, and that lookup
+/// serves a row only under the hash it reads from `attested_kths`. A receipt minted with no
+/// such hash is verified and handed on but never served on the next run, so it turns the
+/// gate's `stored` into `partial` ([`super::receipts_outcome_after_publish`]). It is still
+/// published, or deferred, as before: only the stored answer changes.
+pub(super) fn publish_parallel_verified(
+    store: &mut TurboStore,
+    toolchain: &str,
+    file_lean_args: &[String],
+    attested_kths: &HashMap<String, String>,
+    publishable: Vec<(String, &splitter::TheoremShard, i64)>,
+    deferral: Option<&mut Vec<DeferredShardPublish>>,
+    degraded: bool,
+) -> Result<(bool, super::ReceiptsPersistence)> {
+    let now = db::now_unix();
+    let mut left_unpublished = false;
+    if let Some(deferred) = deferral {
+        for (shard_key, shard, shard_dur_ms) in publishable {
+            // The caller publishes the deferral after its kernel verdict, so there is no row
+            // to read back yet; a shard the lookup has no hash for can never be served,
+            // whatever the caller writes.
+            left_unpublished |= !attested_kths.contains_key(&shard_key);
+            let receipt = make_attested_shard_receipt_bytes(
+                shard.decl_name(),
+                &shard.prefix_env_hash,
+                &shard.stmt_hash,
+                &shard.proof_hash,
+                now,
+                attested_kths.get(&shard_key).map(String::as_str),
+            )?;
+            let standard_key = compute_shard_key_with_args(toolchain, shard, file_lean_args, None);
+            deferred.push(DeferredShardPublish {
+                engine_key: shard_key,
+                standard_key,
+                decl_name: shard.decl_name().to_string(),
+                receipt,
+                dur_ms: shard_dur_ms,
+            });
+        }
+    } else {
+        let mut batch_items = Vec::with_capacity(publishable.len());
+        for (shard_key, shard, shard_dur_ms) in publishable {
+            // The batch entrance drops only degrade-marked keys, and a degraded split hands
+            // nothing here, so every item lands or the publish fails; the one the lookup
+            // still cannot serve is an item it has no hash for.
+            left_unpublished |= !attested_kths.contains_key(&shard_key);
+            let receipt = make_attested_shard_receipt_bytes(
+                shard.decl_name(),
+                &shard.prefix_env_hash,
+                &shard.stmt_hash,
+                &shard.proof_hash,
+                now,
+                attested_kths.get(&shard_key).map(String::as_str),
+            )?;
+            batch_items.push((
+                shard_key,
+                shard.decl_name().to_string(),
+                receipt,
+                shard_dur_ms,
+            ));
+        }
+        store.batch_publish_theorem_shards(toolchain, "trusted", &batch_items)?;
+    }
+    Ok(super::receipts_outcome_after_publish(true, true, degraded, left_unpublished))
+}
+
 /// Gate the whole-file fresh read's compare on the cached and fresh DEGRADE STATES
 /// AGREEING. The relaxed arm (dep-independent fields only) is legal ONLY when the CACHED
 /// split was degraded too: the shard-publish gate keys on `split.deps_degraded()`, so a
@@ -1679,51 +1749,19 @@ pub(super) fn check_single_file(
             (verified, "parallel_shards")
         };
 
-        let now = db::now_unix();
         // A degraded dep list poisons every shard key this split produced (its belt entry
         // is unique to this one call), so the verify above stands but nothing persists or
         // defers: a receipt under such a key can never be read back by any later run.
         let publishable = if degraded { Vec::new() } else { all_verified };
-        if let Some(ref mut deferred) = defer_shard_publish {
-            for (shard_key, shard, shard_dur_ms) in publishable {
-                let receipt = make_attested_shard_receipt_bytes(
-                    shard.decl_name(),
-                    &shard.prefix_env_hash,
-                    &shard.stmt_hash,
-                    &shard.proof_hash,
-                    now,
-                    attested_kths.get(&shard_key).map(String::as_str),
-                )?;
-                let standard_key =
-                    compute_shard_key_with_args(toolchain, shard, &file_lean_args, None);
-                deferred.push(DeferredShardPublish {
-                    engine_key: shard_key,
-                    standard_key,
-                    decl_name: shard.decl_name().to_string(),
-                    receipt,
-                    dur_ms: shard_dur_ms,
-                });
-            }
-        } else {
-            let mut batch_items = Vec::with_capacity(publishable.len());
-            for (shard_key, shard, shard_dur_ms) in publishable {
-                let receipt = make_attested_shard_receipt_bytes(
-                    shard.decl_name(),
-                    &shard.prefix_env_hash,
-                    &shard.stmt_hash,
-                    &shard.proof_hash,
-                    now,
-                    attested_kths.get(&shard_key).map(String::as_str),
-                )?;
-                batch_items.push((
-                    shard_key,
-                    shard.decl_name().to_string(),
-                    receipt,
-                    shard_dur_ms,
-                ));
-            }
-            store.batch_publish_theorem_shards(toolchain, "trusted", &batch_items)?;
-        }
+        let receipts = publish_parallel_verified(
+            store,
+            toolchain,
+            &file_lean_args,
+            &attested_kths,
+            publishable,
+            defer_shard_publish.as_deref_mut(),
+            degraded,
+        )?;
         let dur_ms = t0.elapsed().as_millis() as i64;
         let mut out_json = serde_json::json!({
             "status": "file_verified",
@@ -1739,12 +1777,11 @@ pub(super) fn check_single_file(
         insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut out_json);
         // This arm publishes (or hands the caller's deferral vec) everything it
-        // verified, so only a degraded split withholds the store.
-        let persisted = super::note_receipts_outcome(
+        // verified, so a degraded split withholds the store, and a receipt the next run's
+        // lookup cannot serve reads `partial` (`publish_parallel_verified`).
+        let persisted = super::note_receipts_state(
             &mut out_json,
-            true,
-            true,
-            degraded,
+            receipts,
             super::split_degrade_reason(split),
             file,
         );

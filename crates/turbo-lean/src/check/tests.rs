@@ -7662,6 +7662,221 @@ fn whole_file_arm_reports_partial_for_a_row_its_lookup_cannot_serve() -> Result<
     }
 }
 
+/// The parallel arm's `publishable`, as it builds it from its verifies: each key with its
+/// shard, in order.
+fn parallel_publishable_of<'s>(
+    keys: &[String],
+    shards: &'s [crate::splitter::TheoremShard],
+) -> Vec<(String, &'s crate::splitter::TheoremShard, i64)> {
+    keys.iter().cloned().zip(shards).map(|(k, s)| (k, s, 1)).collect()
+}
+
+/// The kernel type hash a minted receipt carries, if any.
+fn minted_kernel_type_hash(receipt: &[u8]) -> Result<Option<String>> {
+    let receipt: serde_json::Value = serde_json::from_slice(receipt)?;
+    Ok(receipt["kernel_type_hash"].as_str().map(str::to_string))
+}
+
+/// The parallel arm's deferral (an `--emit-olean` run under a digest-bearing kernel), through
+/// the publish helper the arm calls, with no toolchain. The caller publishes the deferral after
+/// its kernel verdict, so the stored answer reads the mint. A receipt minted with no kernel
+/// type hash is one the single-file lookup never serves (it reads the hash from
+/// `attested_kths` alone), so the arm reads (false, partial), and the receipt is still
+/// deferred; the control, with a hash for every key, reads (true, stored). A degraded split
+/// hands the helper nothing, and the skip decides as before.
+#[test]
+fn parallel_deferral_reads_partial_for_a_receipt_with_no_kernel_type_hash() -> Result<()> {
+    use super::single_file::publish_parallel_verified;
+    // The fixture root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_parallel_deferral_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let split = split_lean_source(
+        "namespace ParDefer\ntheorem a : True := True.intro\ntheorem b : True := True.intro\nend ParDefer\n",
+        &[],
+    );
+    assert_eq!(split.shards.len(), 2, "fixture: two shards");
+    let keys = ["par-defer-shard-a".to_string(), "par-defer-shard-b".to_string()];
+    let every: HashMap<String, String> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.clone(), format!("{}", i + 1).repeat(64)))
+        .collect();
+    let mut one_missing = every.clone();
+    one_missing.remove(&keys[1]);
+    let defer = |store: &mut TurboStore, kths: &HashMap<String, String>| -> Result<_> {
+        let mut deferred = Vec::new();
+        let receipts = publish_parallel_verified(
+            store,
+            toolchain,
+            &[],
+            kths,
+            parallel_publishable_of(&keys, &split.shards),
+            Some(&mut deferred),
+            false,
+        )?;
+        Ok((receipts, deferred))
+    };
+
+    let (receipts, deferred) = defer(&mut store, &every)?;
+    assert_eq!(
+        receipts,
+        (true, ReceiptsPersistence::Stored),
+        "control: every deferred receipt carries the hash its lookup reads"
+    );
+    assert_eq!(deferred.len(), 2);
+
+    let (receipts, deferred) = defer(&mut store, &one_missing)?;
+    assert_eq!(
+        receipts,
+        (false, ReceiptsPersistence::Partial),
+        "a deferred receipt with no kernel type hash is never served, so it is not stored"
+    );
+    assert_eq!(deferred.len(), 2, "the receipt with no hash is still deferred");
+    assert_eq!(deferred[0].engine_key, keys[0]);
+    assert_eq!(deferred[1].engine_key, keys[1]);
+    assert_eq!(minted_kernel_type_hash(&deferred[0].receipt)?, every.get(&keys[0]).cloned());
+    assert_eq!(
+        minted_kernel_type_hash(&deferred[1].receipt)?,
+        None,
+        "fixture: the receipt for the key with no hash carries none"
+    );
+    for key in &keys {
+        assert!(!store.has_theorem_shard(key), "a deferral writes no row; its caller does");
+    }
+
+    let mut deferred = Vec::new();
+    assert_eq!(
+        publish_parallel_verified(
+            &mut store,
+            toolchain,
+            &[],
+            &every,
+            Vec::new(),
+            Some(&mut deferred),
+            true
+        )?,
+        (false, ReceiptsPersistence::SkippedDegraded),
+        "a degrade defers nothing and reads the skip"
+    );
+    assert!(deferred.is_empty());
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The parallel arm's batch publish, through the publish helper the arm calls, with no
+/// toolchain. Every row lands either way. A receipt minted with no kernel type hash is one the
+/// single-file lookup never serves, so the arm reads (false, partial), and the lookup's own test
+/// (`rows_lookup_would_not_serve`) agrees: it serves every row of the control, which reads
+/// (true, stored), and all but that one row here. A degraded split hands the helper nothing,
+/// and the skip decides as before.
+#[test]
+fn parallel_batch_reads_partial_for_a_receipt_with_no_kernel_type_hash() -> Result<()> {
+    use super::single_file::publish_parallel_verified;
+    // The fixture root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_parallel_batch_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let split = split_lean_source(
+        "namespace ParBatch\ntheorem a : True := True.intro\ntheorem b : True := True.intro\nend ParBatch\n",
+        &[],
+    );
+    assert_eq!(split.shards.len(), 2, "fixture: two shards");
+    // Each case writes its own keys, so no case reads a row another one wrote.
+    let keys_of = |case: &str| -> Vec<String> {
+        ["a", "b"].iter().map(|s| format!("par-batch-{case}-{s}")).collect()
+    };
+    let hashes_of = |keys: &[String]| -> HashMap<String, String> {
+        keys.iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), format!("{}", i + 1).repeat(64)))
+            .collect()
+    };
+    let not_served = |store: &TurboStore, keys: &[String], kths: &HashMap<String, String>| {
+        let rows: Vec<(&str, &str, Option<&str>)> = keys
+            .iter()
+            .zip(&split.shards)
+            .map(|(k, s)| (k.as_str(), s.decl_name(), kths.get(k).map(String::as_str)))
+            .collect();
+        rows_lookup_would_not_serve(store, &rows, false, &dir)
+    };
+
+    let control = keys_of("control");
+    let every = hashes_of(&control);
+    let receipts = publish_parallel_verified(
+        &mut store,
+        toolchain,
+        &[],
+        &every,
+        parallel_publishable_of(&control, &split.shards),
+        None,
+        false,
+    )?;
+    assert_eq!(receipts, (true, ReceiptsPersistence::Stored), "control: every row carries its hash");
+    for key in &control {
+        assert!(store.has_theorem_shard(key), "control: the batch row landed");
+    }
+    assert_eq!(
+        not_served(&store, &control, &every),
+        0,
+        "control: the lookup's own test serves every row the stored answer claims"
+    );
+
+    let shortfall = keys_of("missing");
+    let mut one_missing = hashes_of(&shortfall);
+    one_missing.remove(&shortfall[1]);
+    let receipts = publish_parallel_verified(
+        &mut store,
+        toolchain,
+        &[],
+        &one_missing,
+        parallel_publishable_of(&shortfall, &split.shards),
+        None,
+        false,
+    )?;
+    assert_eq!(
+        receipts,
+        (false, ReceiptsPersistence::Partial),
+        "a published receipt with no kernel type hash is never served, so it is not stored"
+    );
+    for key in &shortfall {
+        assert!(store.has_theorem_shard(key), "the row with no hash is still published");
+    }
+    assert_eq!(
+        not_served(&store, &shortfall, &one_missing),
+        1,
+        "the lookup's own test leaves exactly that row unserved"
+    );
+
+    assert_eq!(
+        publish_parallel_verified(&mut store, toolchain, &[], &every, Vec::new(), None, true)?,
+        (false, ReceiptsPersistence::SkippedDegraded),
+        "a degrade publishes nothing and reads the skip"
+    );
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// The remote fall-back warning stays one line whatever its cause holds: it quotes only the
 /// first non-empty line, cut on a char boundary, an empty reply error gives way to the first
 /// line of stderr, and no cause is named when there is none.
