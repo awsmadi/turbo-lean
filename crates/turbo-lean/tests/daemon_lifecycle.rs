@@ -80,6 +80,11 @@ fn colon_fixture(dir_name: &str) -> (Fixture, PathBuf) {
     fs::remove_file(f.root.join("lakefile.toml")).unwrap();
     let proj = f.root.join(dir_name);
     fs::create_dir_all(&proj).unwrap();
+    // The project carries its own `lean-toolchain`, one of the four root markers a
+    // root-walking derivation (`find_project_root`) stops at, so such a walk stops AT the
+    // project instead of binding the fixture root through the root's `lean-toolchain`,
+    // and the toolchain read finds the fixture's pin without walking up.
+    fs::copy(f.root.join("lean-toolchain"), proj.join("lean-toolchain")).unwrap();
     (f, proj)
 }
 
@@ -826,12 +831,13 @@ fn eval_gate_error_names_the_lean_path_escape() {
     );
 }
 
-/// The `:` rule belongs to the module search-path BUILDER for a configured project: a
-/// `:`-carrying project path with an explicit target fails with the lake-entry rule's
-/// NAMED error. WHICH layer refuses a separator path may move (an up-front derivation is
-/// a legitimate future), so this pin asserts the module entry rule's text without
-/// forbidding any other layer's; the entry-never-refuses property is pinned by the
-/// no-config test below, red when `run_build` derives its own dir fatally at the entry.
+/// A `:`-carrying project path with an explicit target fails a configured build with a
+/// NAMED separator refusal. WHICH layer refuses may move (the module search-path builder
+/// today; an up-front derivation is a legitimate future), so the pin accepts either
+/// layer's text: the per-entry rule ("cannot be a LEAN_PATH entry") or the project-dir
+/// check ("a path-list separator"), the two the native-build test accepts. The
+/// entry-never-refuses property is pinned by the no-config test below, red when
+/// `run_build` derives its own dir fatally at the entry.
 #[test]
 fn colon_path_build_fails_on_the_module_entry_rule() {
     let _serial = LIFECYCLE_TEST_LOCK
@@ -860,8 +866,10 @@ fn colon_path_build_fails_on_the_module_entry_rule() {
     // on the warning with the build's refusal never read.
     let gated = non_warning_lines(&log);
     assert!(
-        !out.status.success() && gated.contains("cannot be a LEAN_PATH entry"),
-        "a ':'-path module build must fail with the lake-entry rule's named error ({}):\n{log}",
+        !out.status.success()
+            && (gated.contains("cannot be a LEAN_PATH entry")
+                || gated.contains("a path-list separator")),
+        "a ':'-path module build must fail with either layer's named separator refusal ({}):\n{log}",
         out.status
     );
 }
@@ -879,17 +887,26 @@ fn colon_path_no_config_build_reaches_its_own_refusal() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let (f, proj) = colon_fixture("sep:cfgless");
-    // Premise guard, scoped to what it can check: no ancestor INSIDE the fixture carries
-    // a Lake config (the `take_while` stops at `f.root`), so a future root-WALKING
-    // derivation (`find_project_root`-shaped) finds nothing to bind `sep:cfgless` to
-    // within the fixture. Folders ABOVE the fixture root are the host's and unchecked —
-    // a TMPDIR placed inside a Lake package would still rebind such a walk.
+    // Premise guard over all four root markers a root-WALKING derivation
+    // (`find_project_root`-shaped) stops at: the project's own `lean-toolchain` stops such
+    // a walk at `sep:cfgless` itself, and no Lake config (either lakefile or
+    // `lake-manifest.json`) sits at or above it INSIDE the fixture (the `take_while`
+    // stops at `f.root`), so the walk binds the no-config project and nothing else.
+    // Folders ABOVE the fixture root are the host's and unchecked; the project's own
+    // marker stops the walk before it reaches them.
+    assert!(
+        proj.join("lean-toolchain").is_file(),
+        "fixture premise: the project must carry its own root marker: {}",
+        proj.display()
+    );
     for anc in proj.ancestors().take_while(|a| a.starts_with(&f.root)) {
-        assert!(
-            !anc.join("lakefile.toml").exists() && !anc.join("lakefile.lean").exists(),
-            "fixture premise: a configured ancestor would rebind the no-config build: {}",
-            anc.display()
-        );
+        for config in ["lakefile.toml", "lakefile.lean", "lake-manifest.json"] {
+            assert!(
+                !anc.join(config).exists(),
+                "fixture premise: a `{config}` would rebind the no-config build: {}",
+                anc.display()
+            );
+        }
     }
     let mut cmd = f.command();
     cmd.args(["build", "--project-dir", "sep:cfgless"]);
