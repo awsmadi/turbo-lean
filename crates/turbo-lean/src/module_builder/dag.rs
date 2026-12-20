@@ -10063,8 +10063,11 @@ fn workspace_lake_output_roots(cfg: &ProjectConfig, physical_root: &Path, top: &
 /// It asks Git itself whether a repository's work tree holds the workspace (`rev-parse
 /// --is-inside-work-tree`), not a reading of the files above it, which takes repositories Git
 /// does not use, and lists from that work tree's top (`--show-toplevel`), so a `path` package
-/// beside the workspace in the same repository is read. None with a work tree there (inside a
-/// bare repository or a `.git`) passes. Whether Git found no repository it can use, and how, is
+/// beside the workspace in the same repository is read. That repository alone is asked: an
+/// outer repository whose index also lists the workspace's paths (one whose work tree holds the
+/// workspace's) is not, so what it tracks there is outside this check. None with a work tree
+/// there (inside a bare repository or a `.git`) passes. Whether Git found no repository it can
+/// use, and how, is
 /// decided at one place for every Git asked here ([`git_found_no_repository`]: Git's fatal exit
 /// with a wording Git gives for that, under Trusted Git's `LC_ALL=C`). Git then either stopped
 /// at a gitfile naming nothing and never looked above it, or searched and found none, stopping at
