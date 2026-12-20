@@ -960,9 +960,12 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
         for p in crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(lp)) {
             // Accept first: the entry is joined to its anchor base unvalidated, `accepts`
             // filters the joined path, and only an accepted entry pays the conversion, so a
-            // dropped entry cannot degrade the key. The exception is a relative entry with
-            // no anchor base (unscoped daemon, unreadable cwd): it fails closed at the
-            // anchor read below, before `accepts` runs.
+            // dropped entry cannot degrade the key. A relative entry reaches this loop only
+            // from an explicit `lean_path`: the caller's own value arrives anchored
+            // (`caller_lean_path_utf8` anchors each entry or fails, and that failure
+            // degrades above). Such an entry with no anchor base (no caller cwd in scope, a
+            // bad scoped cwd, an unreadable cwd) fails closed at the anchor read below,
+            // before `accepts` runs.
             let joined = if p.is_absolute() {
                 p
             } else {
@@ -1001,7 +1004,9 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
         Ok(())
     };
     // A degraded key costs every split, shard and closure cache hit for the project, so the
-    // cause prints once per (project dir, cause).
+    // cause prints once per (project dir, cause) for the life of the process: in a daemon
+    // that is once across every request it serves, on the daemon's own stderr. The line
+    // says so: a later request's silence does not mean the cause is gone.
     let warn_degrade = |reason: DegradeReason, e: &anyhow::Error| {
         static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
         if WARNED.first_time(
@@ -1009,7 +1014,7 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
             "degraded-search-dir-resolve",
         ) {
             eprintln!(
-                "[turbo-lean] warning: olean search dirs for `{}` did not resolve ({reason}); split and shard results are uncacheable for this run: {e:#}",
+                "[turbo-lean] warning: olean search dirs for `{}` did not resolve ({reason}); split and shard results are not cached while this cause holds (named once per process): {e:#}",
                 project_dir.display()
             );
         }
