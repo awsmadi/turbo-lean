@@ -123,39 +123,36 @@ pub(super) enum ShardStrict {
     NotRun,
     /// It passed: a certifiable shard is stored, since the check ran on the judged text.
     Passed,
-    /// It refused at its verdict on the shard's own text: sorry in the closure, because the
-    /// modulo run differs only in `--allow-sorry`. A pass that reports a sorry, on either
-    /// text, reads the same: `ok` alone is not proof of no sorry.
-    RefusedOnShard,
+    /// It refused for a sorry in the shard's closure: a sorry-caused refusal on either text
+    /// (every reason a pinned sorry line, the cone being part of the closure), any refusal
+    /// at its verdict on the shard's own text (the modulo run differs only in
+    /// `--allow-sorry`), or a pass that reports a sorry (`ok` alone is not proof of no sorry).
+    RefusedForSorry,
     /// No verdict on the shard's own text: the check crashed, timed out or failed its
-    /// import, or it ran on the shard's cone and refused there for any reason. The cone is a
-    /// heuristic subset of the shard's text, and a dependency it missed fails to elaborate in
-    /// it, which says nothing about the shard, so no sorry-caused gate is needed: the modulo
-    /// run of the shard's own text decides, and the verify is never stored.
+    /// import, or it ran on the shard's cone and refused there for a reason that is not a
+    /// sorry. The cone is a heuristic subset of the shard's text, and a dependency it missed
+    /// fails to elaborate in it, which says nothing about the shard: the modulo run of the
+    /// shard's own text decides, and the verify is never stored.
     NoVerdict,
 }
 
-/// The file arm's strict outcome, from whether the check ran, passed, reported a sorry and
-/// finished, and whether it ran on the shard's cone. A reported sorry is a sorry in the
-/// shard's closure whichever text the check ran on (the cone is part of the shard's
-/// closure). Pinned by `allow_sorry_file_arm_decision_table`.
+/// The file arm's strict outcome, from the decl arm's one classifier of a strict reply
+/// (`single_decl::strict_outcome_of_reply`; `None` when the check did not run) and whether
+/// the check ran on the shard's cone, so the two entrances read a reply the same way. A
+/// refusal on the cone for a reason that is not a sorry is no verdict on the shard; on the
+/// shard's own text it is sorry in the closure. Pinned by `allow_sorry_file_arm_decision_table`.
 pub(super) fn shard_strict_outcome(
-    ran: bool,
-    passed: bool,
-    sorry_reported: bool,
-    unfinished: bool,
+    strict: Option<super::single_decl::StrictOutcome>,
     on_cone: bool,
 ) -> ShardStrict {
-    if !ran {
-        ShardStrict::NotRun
-    } else if passed && sorry_reported {
-        ShardStrict::RefusedOnShard
-    } else if passed {
-        ShardStrict::Passed
-    } else if unfinished || on_cone {
-        ShardStrict::NoVerdict
-    } else {
-        ShardStrict::RefusedOnShard
+    use super::single_decl::StrictOutcome as O;
+    match strict {
+        None | Some(O::NotRunOwnSorry) => ShardStrict::NotRun,
+        Some(O::Passed) => ShardStrict::Passed,
+        Some(O::RefusedForSorry) => ShardStrict::RefusedForSorry,
+        Some(O::TimedOut | O::Unfinished) => ShardStrict::NoVerdict,
+        Some(O::RefusedOther) if on_cone => ShardStrict::NoVerdict,
+        Some(O::RefusedOther) => ShardStrict::RefusedForSorry,
     }
 }
 
@@ -167,8 +164,8 @@ pub(super) fn shard_modulo_on_own_budget(strict: ShardStrict) -> bool {
 /// Where the file arm counts a shard whose modulo-sorry run passed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShardModuloClass {
-    /// A sorry is known (the shard's text holds one, the strict check refused on the shard's
-    /// own text, or the modulo reply names one): policy, with the sorry attributed.
+    /// A sorry is known (the shard's text holds one, the strict check refused for a sorry in
+    /// its closure, or the modulo reply names one): policy, with the sorry attributed.
     PolicySorry,
     /// No sorry is known and no check reached a verdict on the shard: never stored.
     Uncertified,
@@ -178,12 +175,12 @@ pub(super) enum ShardModuloClass {
 
 /// Whether the compiled-module audit that stands in for a failed modulo import runs its
 /// certifying pass first. Only a certifiable shard of a clean file with no verdict yet does:
-/// a shard whose own text holds a sorry, or whose strict check refused on its own text, has
-/// its answer, and a shard certifiable only on its cone would be certified on a text the
+/// a shard whose own text holds a sorry, or whose strict check refused for a sorry in its
+/// closure, has its answer, and a shard certifiable only on its cone would be certified on a text the
 /// predicate never judged (the audit compiles the shard's own text and exempts its prefix
 /// stubs). Pinned by `allow_sorry_file_arm_decision_table`.
 pub(super) fn shard_audit_certifies(strict: ShardStrict, certifiable: bool, strict_on_cone: bool) -> bool {
-    certifiable && !strict_on_cone && !matches!(strict, ShardStrict::NotRun | ShardStrict::RefusedOnShard)
+    certifiable && !strict_on_cone && !matches!(strict, ShardStrict::NotRun | ShardStrict::RefusedForSorry)
 }
 
 /// Where the file arm counts a shard the compiled-module audit verified.
@@ -195,7 +192,7 @@ pub(super) enum ShardAuditClass {
     Uncertified,
     /// No sorry is known, outside the predicate: never stored.
     Policy,
-    /// A sorry is known (the shard's text, a strict refusal on the shard's own text, a
+    /// A sorry is known (the shard's text, a strict refusal for a sorry in its closure, a
     /// certifying refusal, or the audit's report): policy, with the sorry attributed.
     PolicySorry,
 }
@@ -212,7 +209,7 @@ pub(super) fn shard_audit_class(
 ) -> ShardAuditClass {
     if audit_sorry
         || certification == crate::zygote::AuditCertification::Refused
-        || matches!(strict, ShardStrict::NotRun | ShardStrict::RefusedOnShard)
+        || matches!(strict, ShardStrict::NotRun | ShardStrict::RefusedForSorry)
     {
         ShardAuditClass::PolicySorry
     } else if !certifiable {
@@ -232,7 +229,7 @@ pub(super) fn shard_modulo_pass_class(
     modulo_named_sorry: bool,
 ) -> ShardModuloClass {
     debug_assert!(strict != ShardStrict::Passed, "a strict pass is the answer; no modulo run follows it");
-    if modulo_named_sorry || matches!(strict, ShardStrict::NotRun | ShardStrict::RefusedOnShard) {
+    if modulo_named_sorry || matches!(strict, ShardStrict::NotRun | ShardStrict::RefusedForSorry) {
         ShardModuloClass::PolicySorry
     } else if certifiable {
         ShardModuloClass::Uncertified
@@ -728,7 +725,6 @@ pub(super) fn check_single_file(
                         Some(crate::zygote::remaining_timeout_ms(None, *t0)),
                         &file_lean_args,
                     )?;
-                    let strict_unfinished = strict_reply_unfinished(&strict_reply);
                     let c_abi_sound = unsafe {
                         crate::splitter::turbo_spec_is_sound_decl_summary(
                             0,
@@ -742,12 +738,8 @@ pub(super) fn check_single_file(
                         && !strict_reply.crashed
                         && !strict_reply.timed_out
                         && c_abi_sound;
-                    let strict_sorry_reported = strict_reply.used_sorry || !strict_reply.sorry_decls.is_empty();
                     strict = shard_strict_outcome(
-                        true,
-                        strict_passed,
-                        strict_sorry_reported,
-                        strict_unfinished,
+                        Some(super::single_decl::strict_outcome_of_reply(&strict_reply, strict_passed)),
                         strict_on_cone,
                     );
                     if strict == ShardStrict::Passed {
@@ -891,7 +883,7 @@ pub(super) fn check_single_file(
                     // includes a shard certifiable only on its cone, because the audit compiles
                     // the shard's own text, whose prefix stubs it exempts too, so a certifying
                     // pass there would certify a text the predicate never judged.
-                    // A shard whose strict check refused on its own text has its verdict; a
+                    // A shard whose strict check refused for a sorry has its verdict; a
                     // certifying audit could not change the answer, so it takes the diagnostic
                     // audit alone too (`shard_audit_certifies`).
                     let audit_mode = if shard_audit_certifies(strict, certifiable, strict_on_cone) {
@@ -941,8 +933,8 @@ pub(super) fn check_single_file(
                     }
                     // A certifying refusal beside the diagnostic pass (a failing diagnostic
                     // bailed above) is sorry in the closure, so the shard is not clean even
-                    // when the diagnostic report names no sorry; so is a strict refusal on the
-                    // shard's own text, which survives this modulo route's failed import
+                    // when the diagnostic report names no sorry; so is a strict refusal for a
+                    // sorry, which survives this modulo route's failed import
                     // (`shard_audit_class`).
                     let audit_class = shard_audit_class(
                         strict,

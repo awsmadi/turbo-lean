@@ -7372,43 +7372,50 @@ fn allow_sorry_strict_outcome_reads_a_reported_sorry() {
 }
 
 /// The `--allow-sorry` file arm's decision table: what the strict check settled, which
-/// budget the shard's modulo run gets, and where a modulo pass is counted. The cone-check
-/// rows are the new route: a pass on the cone certifies the judged text (a certifiable
-/// shard's pass is stored; the integration cell below covers that), and a refusal of the
-/// cone check of either kind is no verdict on the shard, so the shard's own modulo run
-/// decides, on a budget of its own, and the verify is never stored and never a new failure.
+/// budget the shard's modulo run gets, and where a modulo pass is counted. The strict
+/// outcome comes from the decl arm's classifier of the reply (its own table is
+/// `allow_sorry_strict_outcome_reads_a_reported_sorry`), so the two entrances read a reply
+/// the same way; the file arm adds only the text the check ran on. A pass on the cone
+/// certifies the judged text (a certifiable shard's pass is stored; the integration cell
+/// below covers that). A sorry-caused refusal is sorry in the closure on either text, so
+/// the sorry keeps its attribution; any other refusal of the cone check is no verdict on
+/// the shard, so the shard's own modulo run decides, on a budget of its own, and the verify
+/// is never stored and never a new failure.
 #[test]
 fn allow_sorry_file_arm_decision_table() {
+    use super::single_decl::StrictOutcome as O;
     use super::single_file::{
         shard_modulo_on_own_budget, shard_modulo_pass_class, shard_strict_outcome, ShardModuloClass as C,
         ShardStrict as S,
     };
-    // (ran, passed, sorry_reported, unfinished, on_cone) -> outcome
-    let outcomes: &[((bool, bool, bool, bool, bool), S, &str)] = &[
-        ((false, false, false, false, false), S::NotRun, "the shard's own sorry: no strict run"),
-        ((false, false, false, false, true), S::NotRun, "the shard's own sorry, cone-predicated"),
-        ((true, true, false, false, false), S::Passed, "a pass on the shard's own text"),
-        ((true, true, false, false, true), S::Passed, "a pass on the cone certifies the judged text"),
-        ((true, true, true, false, false), S::RefusedOnShard, "a pass that reports a sorry never certifies"),
-        ((true, true, true, false, true), S::RefusedOnShard, "on the cone too: the cone is part of the closure"),
-        ((true, false, false, false, false), S::RefusedOnShard, "a refusal on the shard's own text is sorry in the closure"),
-        ((true, false, false, false, true), S::NoVerdict, "a refusal of the cone check, of either kind, is no verdict on the shard"),
-        ((true, false, false, true, false), S::NoVerdict, "an unfinished check"),
-        ((true, false, false, true, true), S::NoVerdict, "an unfinished cone check"),
+    // (the classifier's outcome, on_cone) -> the shard's outcome
+    let outcomes: &[((Option<O>, bool), S, &str)] = &[
+        ((None, false), S::NotRun, "the shard's own sorry: no strict run"),
+        ((None, true), S::NotRun, "the shard's own sorry, cone-predicated"),
+        ((Some(O::Passed), false), S::Passed, "a pass on the shard's own text"),
+        ((Some(O::Passed), true), S::Passed, "a pass on the cone certifies the judged text"),
+        ((Some(O::RefusedForSorry), false), S::RefusedForSorry, "a sorry-caused refusal, or a pass that reports a sorry"),
+        ((Some(O::RefusedForSorry), true), S::RefusedForSorry, "on the cone too: the cone is part of the closure"),
+        ((Some(O::RefusedOther), false), S::RefusedForSorry, "a refusal on the shard's own text is sorry in the closure"),
+        ((Some(O::RefusedOther), true), S::NoVerdict, "any other refusal of the cone check is no verdict on the shard"),
+        ((Some(O::Unfinished), false), S::NoVerdict, "an unfinished check"),
+        ((Some(O::Unfinished), true), S::NoVerdict, "an unfinished cone check"),
+        ((Some(O::TimedOut), false), S::NoVerdict, "a timed-out check"),
+        ((Some(O::TimedOut), true), S::NoVerdict, "a timed-out cone check"),
     ];
-    for ((ran, passed, sorry_reported, unfinished, on_cone), want, why) in outcomes {
-        assert_eq!(shard_strict_outcome(*ran, *passed, *sorry_reported, *unfinished, *on_cone), *want, "{why}");
+    for ((strict, on_cone), want, why) in outcomes {
+        assert_eq!(shard_strict_outcome(*strict, *on_cone), *want, "{why}");
     }
     assert!(!shard_modulo_on_own_budget(S::NotRun), "no strict run came first: the run's budget");
-    for strict in [S::RefusedOnShard, S::NoVerdict] {
+    for strict in [S::RefusedForSorry, S::NoVerdict] {
         assert!(shard_modulo_on_own_budget(strict), "{strict:?}: a post-strict modulo run has its own budget");
     }
     // (strict, certifiable, modulo named a sorry) -> class
     let classes: &[(S, bool, bool, C, &str)] = &[
         (S::NotRun, true, false, C::PolicySorry, "the shard's own sorry, unnamed by the reply"),
         (S::NotRun, false, true, C::PolicySorry, "the shard's own sorry"),
-        (S::RefusedOnShard, true, false, C::PolicySorry, "a reached refusal is the sorry the reply did not name"),
-        (S::RefusedOnShard, false, false, C::PolicySorry, "outside the predicate too"),
+        (S::RefusedForSorry, true, false, C::PolicySorry, "a reached refusal is the sorry the reply did not name"),
+        (S::RefusedForSorry, false, false, C::PolicySorry, "outside the predicate too"),
         (S::NoVerdict, true, false, C::Uncertified, "a cone refusal or an unfinished check certifies nothing"),
         (S::NoVerdict, true, true, C::PolicySorry, "a reported sorry"),
         (S::NoVerdict, false, false, C::Policy, "outside the predicate it is policy, not uncertified"),
@@ -7435,15 +7442,15 @@ fn allow_sorry_file_arm_audit_route_keeps_a_reached_refusal() {
     assert!(!shard_audit_certifies(S::NoVerdict, true, true), "a shard certifiable only on its cone never does");
     assert!(!shard_audit_certifies(S::NoVerdict, false, false), "outside the predicate it never does");
     assert!(!shard_audit_certifies(S::NotRun, true, false), "the shard's own sorry");
-    assert!(!shard_audit_certifies(S::RefusedOnShard, true, false), "a reached refusal has its answer");
+    assert!(!shard_audit_certifies(S::RefusedForSorry, true, false), "a reached refusal has its answer");
     // (strict, certifiable, certification, audit sorry, audit certifies) -> class
     let rows: &[(S, bool, Cert, bool, bool, A, &str)] = &[
         (S::NoVerdict, true, Cert::Certified, false, true, A::Clean, "control: a certifying pass is stored"),
         (S::NoVerdict, true, Cert::Unfinished, false, false, A::Uncertified, "no certifying verdict"),
         (S::NoVerdict, true, Cert::NotAttempted, false, false, A::Uncertified, "the cone shard's diagnostic audit"),
         (S::NoVerdict, false, Cert::NotAttempted, false, false, A::Policy, "outside the predicate"),
-        (S::RefusedOnShard, true, Cert::Unfinished, false, false, A::PolicySorry, "a strict refusal survives an unfinished audit"),
-        (S::RefusedOnShard, true, Cert::NotAttempted, false, false, A::PolicySorry, "and a diagnostic-only audit"),
+        (S::RefusedForSorry, true, Cert::Unfinished, false, false, A::PolicySorry, "a strict refusal survives an unfinished audit"),
+        (S::RefusedForSorry, true, Cert::NotAttempted, false, false, A::PolicySorry, "and a diagnostic-only audit"),
         (S::NotRun, false, Cert::NotAttempted, false, false, A::PolicySorry, "the shard's own sorry"),
         (S::NoVerdict, true, Cert::Refused, false, false, A::PolicySorry, "a certifying refusal is sorry"),
         (S::NoVerdict, true, Cert::Certified, true, false, A::PolicySorry, "a reported sorry"),
