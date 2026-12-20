@@ -4047,23 +4047,27 @@ impl UnauditedReason {
     }
 }
 
-/// The cause of an unaudited answer, from the answer, the predicate and whether the file is
+/// The cause of an unaudited answer, from the answer, the predicate, whether the file is
 /// clean modulo sorry (`decl_certifiable` needs that for any decl of a file that is not
-/// clean for certification). `None` when the answer is not unaudited. Pinned by
+/// clean for certification) and whether the decl's cone text holds a sorry. A cone sorry is
+/// named before a non-sorry blocker beside it: the decl's proof goes through that sorry,
+/// which the strict check exempts as a host stub, so "no sorry is known" would be false.
+/// `None` when the answer is not unaudited. Pinned by
 /// `allow_sorry_unaudited_reason_names_the_true_cause`.
 pub(super) fn allow_sorry_unaudited_reason(
     answer: &DeclAnswer,
     certifiable: bool,
     file_clean_modulo_sorry: bool,
+    cone_has_sorry: bool,
 ) -> Option<UnauditedReason> {
     if !answer.sorry_unaudited {
         None
     } else if certifiable {
         Some(UnauditedReason::NoVerdict)
-    } else if !file_clean_modulo_sorry {
-        Some(UnauditedReason::FileNotCertifiable)
-    } else {
+    } else if cone_has_sorry || file_clean_modulo_sorry {
         Some(UnauditedReason::ConeHoldsSorry)
+    } else {
+        Some(UnauditedReason::FileNotCertifiable)
     }
 }
 
@@ -4784,9 +4788,15 @@ pub(super) fn check_single_decl(
         let tactic_skeleton = crate::matryoshka::extract_tactic_skeleton(&shard.proof_text);
         let (status_str, sorry_unaudited) = (answer.status, answer.sorry_unaudited);
         // The stated cause of an unaudited answer is the true one: a file that is not
-        // certifiable for a reason other than sorry names that reason, never a sorry.
-        let unaudited_reason =
-            allow_sorry_unaudited_reason(&answer, certifiable, split.hygiene.is_clean_modulo_sorry());
+        // certifiable for a reason other than sorry names that reason, never a sorry, unless
+        // the decl's cone text holds a sorry its proof goes through.
+        let cone_has_sorry = splitter::audit_hygiene(&splitter::strip_lean_comments(&cone_src)).has_sorry;
+        let unaudited_reason = allow_sorry_unaudited_reason(
+            &answer,
+            certifiable,
+            split.hygiene.is_clean_modulo_sorry(),
+            cone_has_sorry,
+        );
         let not_certifiable_items = if unaudited_reason == Some(UnauditedReason::FileNotCertifiable) {
             split.hygiene.disallowed_items_modulo_sorry()
         } else {

@@ -7814,17 +7814,24 @@ fn allow_sorry_unaudited_reason_names_the_true_cause() {
         allow_sorry_decl_answer, allow_sorry_unaudited_reason, ModuloOutcome as M, StrictOutcome as S,
         UnauditedReason as R,
     };
-    let rows: &[(S, M, bool, bool, Option<R>, &str)] = &[
-        (S::Passed, M::NotRun, false, false, Some(R::FileNotCertifiable), "a strict pass in a file blocked by a non-sorry item"),
-        (S::Passed, M::NotRun, false, true, Some(R::ConeHoldsSorry), "a strict pass whose cone holds a sorry"),
-        (S::Unfinished, M::Passed { sorry: false }, true, true, Some(R::NoVerdict), "a certifiable decl with no verdict"),
-        (S::Unfinished, M::Passed { sorry: false }, false, false, Some(R::FileNotCertifiable), "no verdict, in a blocked file"),
-        (S::Passed, M::NotRun, true, true, None, "a stored verify is audited"),
-        (S::RefusedForSorry, M::Passed { sorry: true }, true, true, None, "a found sorry is not unaudited"),
+    // (strict, modulo, certifiable, file clean modulo sorry, cone text holds a sorry) -> cause
+    let rows: &[(S, M, bool, bool, bool, Option<R>, &str)] = &[
+        (S::Passed, M::NotRun, false, false, false, Some(R::FileNotCertifiable), "a strict pass in a file blocked by a non-sorry item"),
+        (S::Passed, M::NotRun, false, true, true, Some(R::ConeHoldsSorry), "a strict pass whose cone holds a sorry"),
+        (S::Passed, M::NotRun, false, false, true, Some(R::ConeHoldsSorry), "a cone sorry beside a non-sorry blocker is named first"),
+        (S::Unfinished, M::Passed { sorry: false }, true, true, false, Some(R::NoVerdict), "a certifiable decl with no verdict"),
+        (S::Unfinished, M::Passed { sorry: false }, false, false, false, Some(R::FileNotCertifiable), "no verdict, in a blocked file"),
+        (S::Unfinished, M::Passed { sorry: false }, false, false, true, Some(R::ConeHoldsSorry), "no verdict, with a cone sorry in a blocked file"),
+        (S::Passed, M::NotRun, true, true, false, None, "a stored verify is audited"),
+        (S::RefusedForSorry, M::Passed { sorry: true }, true, true, false, None, "a found sorry is not unaudited"),
     ];
-    for (strict, modulo, certifiable, clean_modulo_sorry, want, why) in rows {
+    for (strict, modulo, certifiable, clean_modulo_sorry, cone_has_sorry, want, why) in rows {
         let answer = allow_sorry_decl_answer(*strict, *modulo, *certifiable);
-        assert_eq!(allow_sorry_unaudited_reason(&answer, *certifiable, *clean_modulo_sorry), *want, "{why}");
+        assert_eq!(
+            allow_sorry_unaudited_reason(&answer, *certifiable, *clean_modulo_sorry, *cone_has_sorry),
+            *want,
+            "{why}"
+        );
     }
     assert_eq!(R::FileNotCertifiable.as_str(), "file_not_certifiable");
     assert_eq!(R::ConeHoldsSorry.as_str(), "cone_holds_sorry");
@@ -7833,7 +7840,8 @@ fn allow_sorry_unaudited_reason_names_the_true_cause() {
 
 /// A sorry-free decl in a file that is not certifiable for a reason other than sorry (an
 /// `implemented_by`) is answered unaudited under `--allow-sorry` with that reason: no sorry
-/// is attributed, the summary is not labelled modulo sorry, and the items are named.
+/// is attributed, the summary is not labelled modulo sorry, and the items are named. A decl
+/// whose cone holds an in-file sorry lemma beside the same blocker names the cone's sorry.
 #[test]
 fn allow_sorry_decl_arm_names_a_non_sorry_blocker_as_the_cause() -> Result<()> {
     let fixture_root = session_fixture_root();
@@ -7853,6 +7861,19 @@ fn allow_sorry_decl_arm_names_a_non_sorry_blocker_as_the_cause() -> Result<()> {
     fs::write(
         proj.join("lakefile.toml"),
         "name = \"non_sorry_blocker_pkg\"\ndefaultTargets = [\"Mod\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
+    )?;
+    // The same blocker beside an in-file sorry lemma the decl uses: the worker exempts the
+    // lemma as a host stub, so the strict check passes, and only the cone text knows the
+    // decl's proof goes through a sorry. The cause named is the cone's sorry.
+    let sorry_file = proj.join("Mod/ImplBySorry.lean");
+    fs::write(
+        &sorry_file,
+        concat!(
+            "def implG (n : Nat) : Nat := n\n",
+            "@[implemented_by implG] def g (n : Nat) : Nat := n\n",
+            "theorem lemS : 1 = 1 := sorry\n",
+            "theorem usesLemS : 1 = 1 := lemS\n",
+        ),
     )?;
     let file = proj.join("Mod/ImplBy.lean");
     fs::write(
@@ -7898,6 +7919,27 @@ fn allow_sorry_decl_arm_names_a_non_sorry_blocker_as_the_cause() -> Result<()> {
         assert!(summary.starts_with("UNAUDITED "), "the label names no sorry: {summary}");
         assert!(!summary.contains("SORRY"), "{summary}");
         assert_eq!(out["receipts_persisted"], false, "{out}");
+
+        let uses = run_check_command_inner(
+            &mut store,
+            true,
+            true,
+            false,
+            false,
+            sorry_file.clone(),
+            Some("usesLemS".to_string()),
+            proj.clone(),
+            None,
+            false,
+            None,
+            true,
+        )?;
+        assert_eq!(uses["sorry_unaudited"], true, "control: the answer is unaudited: {uses}");
+        assert_eq!(
+            uses["unaudited_reason"], "cone_holds_sorry",
+            "a cone sorry beside a non-sorry blocker is the cause named: {uses}"
+        );
+        assert_eq!(uses["receipts_persisted"], false, "{uses}");
         Ok(())
     }));
     let _ = fs::remove_dir_all(&tmp_dir);
