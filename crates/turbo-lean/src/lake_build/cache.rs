@@ -966,9 +966,10 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
             // dropped entry cannot degrade the key. A relative entry reaches this loop only
             // from an explicit `lean_path`: the caller's own value arrives anchored
             // (`caller_lean_path_utf8` anchors each entry or fails, and that failure
-            // degrades above). Such an entry with no anchor base (no caller cwd in scope, a
-            // bad scoped cwd, an unreadable cwd) fails closed at the anchor read below,
-            // before `accepts` runs.
+            // degrades below, as `DegradeReason::InvalidCallerLeanPath`, before the closure
+            // is called). Such an entry with no anchor base (no caller cwd in scope, a bad
+            // scoped cwd, an unreadable cwd) fails closed at the anchor read below, before
+            // `accepts` runs.
             let joined = if p.is_absolute() {
                 p
             } else {
