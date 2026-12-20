@@ -9457,29 +9457,40 @@ pub(crate) fn apply_offline_lake_git_env(cmd: &mut Command) -> &mut Command {
         )
 }
 
-/// The trusted stock-lake guard: [`ensure_lake_may_load_workspace`], plus no manifest entry whose
-/// package directory is present but holds no config the resolve read. That arm runs Lake under
+/// The trusted stock-lake guard: [`ensure_lake_may_load_workspace`], plus no package Lake would
+/// load from a tree the resolve did not read. That arm runs Lake under
 /// [`apply_offline_lake_git_env`], and Lake reads the manifest as a lockfile, materializing only
 /// the entries a `require` reaches. So an entry whose directory is missing is either never touched
 /// (a stale entry, or one behind a `meta if` that is off) or fails at fetch with nothing cloned
-/// and no config loaded, and it passes here. A present directory with no config is refused: Lake
-/// can check a pinned revision out of that directory's own Git objects, which needs no transport,
-/// and load a config the gate never classed.
+/// and no config loaded, and it passes here. Three shapes need no transport, and each is refused:
+/// - a present package directory with no config: Lake can check a pinned revision out of that
+///   directory's own Git objects and load a config the gate never classed;
+/// - a Git entry whose checkout is present but not at the entry's revision, or whose revision the
+///   gate cannot compare: Lake checks the pinned commit out over the tree the resolve read
+///   (`checkout --detach`) whenever the checkout already holds that commit;
+/// - an entry of `.lake/package-overrides.json` other than a `path` entry onto a package
+///   directory the resolve read: Lake applies that file over the manifest, and the resolve reads
+///   only the manifest. The file the trusted head snapshot writes, which points a pinned package
+///   at its private copy, has exactly that shape.
 ///
 /// Outside this guard: with no `lake-manifest.json`, Lake resolves the root's `require`s itself,
 /// so a `path` require loads a config the resolve never read (a Git or Reservoir `require` fails
-/// at fetch); a `.lake/package-overrides.json`, which Lake applies and the resolve does not read;
-/// a present checkout Lake moves to a different pinned revision; and Lake's HTTP downloads
-/// (Reservoir lookups, prebuilt build archives), which do not go through Git. The Lake
-/// materialization query runs under the same environment and takes the same check, with its own
-/// remedy ([`materialize_lake_recipes`]); the other callers of [`ensure_lake_may_load_workspace`]
-/// keep its narrower answer.
+/// at fetch, a Reservoir one after a lookup over HTTP); the resolve keeps no list of `require`s,
+/// so the guard cannot see one. And Lake's build-cache downloads, which do not go through Git and
+/// bring build outputs, not a config: at Lake 4.37, from three sources (a package's GitHub
+/// release build, a Reservoir build archive, and an artifact cache a package names with
+/// `downloadCacheService`). The Lake materialization query runs under the same environment and
+/// takes the same check, with its own remedy ([`materialize_lake_recipes`]); the other callers of
+/// [`ensure_lake_may_load_workspace`] keep its narrower answer.
 pub(crate) fn ensure_trusted_stock_lake_may_load_workspace(cfg: &ProjectConfig) -> Result<()> {
     ensure_offline_lake_may_load_workspace(cfg, UNREAD_LAKE_PACKAGE_REMEDY)
 }
 
-/// [`ensure_trusted_stock_lake_may_load_workspace`]'s check, naming `remedy` in its refusal of a
-/// package directory with no config.
+/// Where Lake reads package overrides, relative to the workspace root.
+pub(crate) const LAKE_PACKAGE_OVERRIDES_FILE: &str = ".lake/package-overrides.json";
+
+/// [`ensure_trusted_stock_lake_may_load_workspace`]'s check, naming `remedy` in its refusals of a
+/// package directory with no config and of a checkout off its manifest revision.
 fn ensure_offline_lake_may_load_workspace(cfg: &ProjectConfig, remedy: &str) -> Result<()> {
     ensure_lake_may_load_workspace(cfg)?;
     let roots: HashSet<&Path> = cfg.dep_pkgs.iter().map(|p| p.pkg_root.as_path()).collect();
@@ -9494,6 +9505,109 @@ fn ensure_offline_lake_may_load_workspace(cfg: &ProjectConfig, remedy: &str) -> 
             mp.name,
             mp.dir.display()
         );
+    }
+    ensure_manifest_checkouts_at_their_revisions(cfg, remedy)?;
+    ensure_package_overrides_name_read_packages(cfg, &roots)
+}
+
+/// The Git checkout Lake materializes a manifest `git` entry into: the nearest directory from the
+/// entry's package directory upward (a `subDir` entry's package sits inside its checkout) that
+/// holds a `.git`, strictly below the workspace `root`. `None` when the package directory is
+/// missing or no such directory exists; Lake then has to clone or fetch, which the offline
+/// environment stops.
+fn manifest_entry_checkout(root: &Path, dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut cur = dir;
+    while cur != root && cur.starts_with(root) {
+        if fs::symlink_metadata(cur.join(".git")).is_ok() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+/// Every manifest `git` entry whose checkout is present is checked out at the entry's revision.
+/// Lake compares a present checkout's HEAD with that revision and, when they differ and the
+/// checkout holds the pinned commit, checks it out (`checkout --detach`) with no transport, so
+/// it would load a tree the resolve never read. HEAD is read from the checkout's Git files
+/// without running Git; a HEAD that does not resolve to a commit, and a revision that is not a
+/// full commit id, are refused, since the comparison cannot be made.
+fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, remedy: &str) -> Result<()> {
+    let root = cfg.root_pkg.pkg_root.as_path();
+    for mp in cfg.manifest_packages.iter().filter(|mp| mp.pkg_type == "git") {
+        let Some(rev) = mp.rev.as_deref().map(str::trim).filter(|r| !r.is_empty()) else {
+            continue;
+        };
+        let Some(checkout) = manifest_entry_checkout(root, &mp.dir) else {
+            continue;
+        };
+        let refuse = |what: String| {
+            let _ = c_abi::verify_static_lake_config(true, true, false, false);
+            anyhow::anyhow!(
+                "Lake would check dependency `{}` ({}) out at {what}: fail-closed static Lake config gate",
+                mp.name,
+                checkout.display()
+            )
+        };
+        if !matches!(rev.len(), 40 | 64) || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(refuse(format!(
+                "`{rev}`, which its manifest entry names instead of a commit id, so the gate cannot tell which tree Lake would load; record the commit id in lake-manifest.json"
+            )));
+        }
+        match read_git_head_sha_no_exec(&checkout) {
+            Some(Some(head)) if head.eq_ignore_ascii_case(rev) => {}
+            Some(Some(head)) => {
+                return Err(refuse(format!(
+                    "its manifest revision {rev}, a tree the gate never read: the checkout is at {head}; check out {rev} there or record {head} in lake-manifest.json, or {remedy}"
+                )))
+            }
+            _ => {
+                return Err(refuse(format!(
+                    "its manifest revision {rev}, and the gate cannot read which commit the checkout is at; check out {rev} there, or {remedy}"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every entry of [`LAKE_PACKAGE_OVERRIDES_FILE`] is a `path` entry onto a package directory
+/// the resolve read (one of `roots`). Lake applies the file over the manifest's entries, so any
+/// other entry would make Lake load a package, or a revision of one, the resolve never read.
+fn ensure_package_overrides_name_read_packages(cfg: &ProjectConfig, roots: &HashSet<&Path>) -> Result<()> {
+    let file = cfg.root_pkg.pkg_root.join(LAKE_PACKAGE_OVERRIDES_FILE);
+    let refuse = |what: String| {
+        let _ = c_abi::verify_static_lake_config(true, true, false, false);
+        anyhow::anyhow!(
+            "Lake would apply the package overrides in {}, {what}: fail-closed static Lake config gate",
+            file.display()
+        )
+    };
+    let raw = match fs::read_to_string(&file) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(refuse(format!("which the gate cannot read ({e}); remove the file"))),
+    };
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| refuse(format!("which the gate cannot parse ({e}); remove the file")))?;
+    let Some(entries) = val.get("packages").and_then(|v| v.as_array()) else {
+        return Err(refuse("which hold no `packages` list the gate can read; remove the file".to_string()));
+    };
+    for entry in entries {
+        let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let read = (entry.get("type").and_then(|v| v.as_str()) == Some("path"))
+            .then(|| entry.get("dir").and_then(|v| v.as_str()))
+            .flatten()
+            .and_then(|d| canonicalize_dir_cached(&cfg.root_pkg.pkg_root.join(d)))
+            .is_some_and(|d| roots.contains(d.as_path()));
+        if !read {
+            return Err(refuse(format!(
+                "whose entry `{name}` loads a package the gate never read; remove the entry, or make it a `path` entry onto a package directory the manifest checks out"
+            )));
+        }
     }
     Ok(())
 }
@@ -16117,20 +16231,24 @@ mod tests {
         assert_eq!(fx.lake_calls(), expected_lake, "L13: new .lake/packages entry must miss");
         fs::remove_dir_all(&extra_pkg)?;
 
-        // L14: moving recipe dep .git/HEAD away from manifest rev -> miss (never hits or caches).
-        fs::write(
-            fx.recip_dir.join(".git/HEAD"),
-            "9999999999999999999999999999999999999999\n",
-        )?;
-        clear_p4_h1_in_process_memos_for_test();
-        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
-        expected_lake += 1;
-        assert_eq!(fx.lake_calls(), expected_lake, "L14: drifted recipe dep git HEAD must miss");
-        // Second call while still drifted must ALSO miss (never cached when HEAD != manifest rev).
-        clear_p4_h1_in_process_memos_for_test();
-        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
-        expected_lake += 1;
-        assert_eq!(fx.lake_calls(), expected_lake, "L14: drifted HEAD must never be cached");
+        // L14: moving recipe dep .git/HEAD away from manifest rev -> miss, and the query refuses
+        // before Lake runs (Lake would check the manifest revision out over the tree the resolve
+        // read), so a drifted HEAD never hits, caches or reaches Lake, on either call.
+        let drifted = "9".repeat(40);
+        fs::write(fx.recip_dir.join(".git/HEAD"), format!("{drifted}\n"))?;
+        for call in ["first", "second"] {
+            clear_p4_h1_in_process_memos_for_test();
+            let err = match resolve_project_config_with_trust(&fx.proj, false) {
+                Ok(_) => panic!("L14 ({call} call): the query must refuse a checkout off its manifest revision"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                err.contains("`recip`") && err.contains(&"1".repeat(40)) && err.contains(&drifted)
+                    && err.contains(LAKE_MATERIALIZATION_REMEDY) && !err.contains("--mode untrusted"),
+                "L14 ({call} call): {err}"
+            );
+            assert_eq!(fx.lake_calls(), expected_lake, "L14 ({call} call): a drifted HEAD never reaches Lake");
+        }
         fs::write(
             fx.recip_dir.join(".git/HEAD"),
             "1111111111111111111111111111111111111111\n",
@@ -16328,6 +16446,130 @@ mod tests {
             "control: another failure gets no remedy line: {other}"
         );
         assert_eq!(fx.lake_calls(), 2, "control: the query ran again");
+        Ok(())
+    }
+
+    /// Lake compares a present Git checkout's HEAD with its manifest revision and, when they
+    /// differ and the checkout holds the pinned commit, checks that commit out with no transport,
+    /// over the tree the resolve read. The trusted stock-lake guard refuses such a checkout and
+    /// names both commits and what to do; it refuses a HEAD it cannot read and a manifest
+    /// revision that is not a commit id, since neither can be compared. Controls: the workspace
+    /// at its manifest revisions passes, and so does a package directory with no `.git`, which
+    /// Lake would have to clone (the offline environment stops that).
+    #[test]
+    fn trusted_stock_lake_refuses_a_checkout_off_its_manifest_revision() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("off-rev")?;
+        fx.apply_env(&env_guard);
+        clear_p4_h1_in_process_memos_for_test();
+        let pinned = "2".repeat(40);
+        let head = fx.otherdep_dir.join(".git/HEAD");
+        fs::create_dir_all(fx.otherdep_dir.join(".git"))?;
+        fs::write(&head, format!("{pinned}\n"))?;
+        let cfg = resolve_project_config_with_trust(&fx.proj, false)?;
+        assert!(cfg.dep_pkgs.iter().any(|p| p.base_name == "otherdep"), "control: otherdep resolves");
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        let refusal = |cfg: &ProjectConfig, what: &str| match ensure_trusted_stock_lake_may_load_workspace(cfg) {
+            Ok(()) => panic!("trusted stock lake must refuse {what}"),
+            Err(e) => format!("{e:#}"),
+        };
+        let drifted = "9".repeat(40);
+        fs::write(&head, format!("{drifted}\n"))?;
+        let err = refusal(&cfg, "a checkout off its manifest revision");
+        assert!(
+            err.contains("`otherdep`")
+                && err.contains(&format!("its manifest revision {pinned}"))
+                && err.contains(&format!("the checkout is at {drifted}"))
+                && err.contains("lake-manifest.json")
+                && err.contains(UNREAD_LAKE_PACKAGE_REMEDY),
+            "{err}"
+        );
+        fs::write(&head, "ref: refs/heads/nowhere\n")?;
+        let err = refusal(&cfg, "a checkout whose HEAD does not resolve");
+        assert!(
+            err.contains("`otherdep`") && err.contains("cannot read which commit") && err.contains(&pinned),
+            "{err}"
+        );
+        // A manifest revision spelled in capitals names the same commit as the checkout's HEAD.
+        let lettered = "ab".repeat(20);
+        fs::write(&head, format!("{lettered}\n"))?;
+        let mut spelled = cfg.clone();
+        for mp in spelled.manifest_packages.iter_mut().filter(|mp| mp.name == "otherdep") {
+            mp.rev = Some(lettered.to_ascii_uppercase());
+        }
+        ensure_trusted_stock_lake_may_load_workspace(&spelled)?;
+        let mut named = cfg.clone();
+        for mp in named.manifest_packages.iter_mut().filter(|mp| mp.name == "otherdep") {
+            mp.rev = Some("main".to_string());
+        }
+        let err = refusal(&named, "a manifest revision that is not a commit id");
+        assert!(err.contains("`otherdep`") && err.contains("`main`") && err.contains("commit id"), "{err}");
+        fs::remove_dir_all(fx.otherdep_dir.join(".git"))?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        Ok(())
+    }
+
+    /// Lake applies `.lake/package-overrides.json` over the manifest, and the resolve reads only
+    /// the manifest. The trusted stock-lake guard lets an override stand only as a `path` entry
+    /// onto a package directory the resolve read, which is the shape the trusted head snapshot
+    /// writes for a private copy, and refuses every other entry and a file it cannot parse.
+    #[test]
+    fn trusted_stock_lake_refuses_a_package_override_onto_an_unread_package() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("overrides")?;
+        fx.apply_env(&env_guard);
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_with_trust(&fx.proj, false)?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        let overrides = fx.proj.join(LAKE_PACKAGE_OVERRIDES_FILE);
+        let write = |packages: serde_json::Value| {
+            fs::write(&overrides, serde_json::json!({"version": "1.1.0", "packages": packages}).to_string())
+        };
+        write(serde_json::json!([{"type": "path", "name": "otherdep", "dir": ".lake/packages/otherdep", "inherited": false}]))?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        let elsewhere = fx.root.join("elsewhere");
+        fs::create_dir_all(&elsewhere)?;
+        fs::write(
+            elsewhere.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage «otherdep»\nlean_lib «OtherDep»\n",
+        )?;
+        let other_rev = "3".repeat(40);
+        let elsewhere_dir = elsewhere.display().to_string();
+        for (shape, packages) in [
+            (
+                "a path entry onto a package the resolve never read",
+                serde_json::json!([{"type": "path", "name": "otherdep", "dir": elsewhere_dir, "inherited": false}]),
+            ),
+            (
+                "a git entry",
+                serde_json::json!([{"type": "git", "name": "otherdep", "url": "https://example.invalid/otherdep.git", "rev": other_rev, "inherited": false}]),
+            ),
+            ("a path entry with no directory", serde_json::json!([{"type": "path", "name": "otherdep", "inherited": false}])),
+        ] {
+            write(packages)?;
+            let err = match ensure_trusted_stock_lake_may_load_workspace(&cfg) {
+                Ok(()) => panic!("trusted stock lake must refuse {shape}"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                err.contains(LAKE_PACKAGE_OVERRIDES_FILE) && err.contains("`otherdep`") && err.contains("never read"),
+                "{shape}: {err}"
+            );
+        }
+        fs::write(&overrides, "{ not json")?;
+        let err = match ensure_trusted_stock_lake_may_load_workspace(&cfg) {
+            Ok(()) => panic!("trusted stock lake must refuse an overrides file it cannot parse"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains(LAKE_PACKAGE_OVERRIDES_FILE) && err.contains("cannot parse"), "{err}");
+        fs::remove_file(&overrides)?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
         Ok(())
     }
 

@@ -6675,8 +6675,8 @@ fn statement_toolchain_command(
         .join("lib");
     if !is_untrusted {
         // Lake loads the workspace itself. A workspace whose config resolves must pass the
-        // trusted stock-lake guard (the refused-dep check, and no present package directory
-        // without a config the resolve read), and Lake runs with Git's transports off, so a
+        // trusted stock-lake guard (the refused-dep check, and no package Lake would load from a
+        // tree the resolve did not read), and Lake runs with Git's transports off, so a
         // manifest entry it would have to clone fails at fetch with nothing cloned instead of
         // loading a config the gate never classed (the guard's doc names what stays outside
         // both). A guard failure is fatal. A config the static gate cannot model is the case
@@ -18131,6 +18131,104 @@ root = "Spoof"
         assert!(
             !ok && text.contains(LAKE_FETCH_FAILED),
             "planted control: without its Git objects the dependency needs a fetch, which the offline build refuses: {text}"
+        );
+        Ok(())
+    }
+
+    /// Lake compares a present Git checkout's HEAD with its manifest revision and, when the
+    /// checkout holds the pinned commit, checks it out, with Git's transports off as well. So a
+    /// checkout moved off its manifest revision would have Lake build a tree the resolve never
+    /// read, and trusted stock lake refuses it, naming both commits. The mechanism leg builds the
+    /// command while the checkout sits at its revision and moves the checkout afterwards: the
+    /// offline build then succeeds on the manifest revision's sources (the root proves A's value
+    /// by `rfl`) and leaves the checkout back at A.
+    #[test]
+    fn trusted_stock_lake_refuses_a_checkout_lake_would_move_back_to_its_manifest_revision(
+    ) -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("moved_git_checkout_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let tc = include_str!("../../../lean/lean-toolchain");
+        let origin = dir.join("dep-origin");
+        fs::create_dir_all(&origin)?;
+        fs::write(origin.join("lean-toolchain"), tc)?;
+        fs::write(origin.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        fs::write(origin.join("Dep.lean"), "def depVal : Nat := 1\n")?;
+        git_init_and_commit(&origin, "dep_a")?;
+        let rev_a = git_head_sha_for_test(&origin)?;
+        fs::write(origin.join("Dep.lean"), "def depVal : Nat := 2\n")?;
+        git_commit_all(&origin, "dep_b")?;
+        let rev_b = git_head_sha_for_test(&origin)?;
+        let url = origin.display().to_string();
+        let root = dir.join("app");
+        fs::create_dir_all(root.join(".lake/packages"))?;
+        fs::write(root.join("lean-toolchain"), tc)?;
+        fs::write(
+            root.join("lakefile.toml"),
+            format!(
+                "name = \"app\"\n[[require]]\nname = \"dep\"\ngit = \"{url}\"\nrev = \"{rev_a}\"\n[[lean_lib]]\nname = \"App\"\n"
+            ),
+        )?;
+        let manifest = serde_json::json!({
+            "version":"1.1.0", "packagesDir":".lake/packages", "packages":[{
+                "type":"git", "scope":"", "name":"dep", "manifestFile":"lake-manifest.json",
+                "inherited":false, "url":url, "rev":rev_a, "inputRev":rev_a,
+                "subDir":null, "configFile":"lakefile.toml"
+            }]
+        });
+        fs::write(root.join("lake-manifest.json"), manifest.to_string())?;
+        fs::write(root.join("App.lean"), "import Dep\ntheorem pinned : depVal = 1 := rfl\n")?;
+        let dep = root.join(".lake/packages/dep");
+        let st = crate::trusted_tools::git(&root)?
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .args(["clone", "--quiet", "--"])
+            .arg(&origin)
+            .arg(&dep)
+            .status()?;
+        anyhow::ensure!(st.success(), "git clone failed");
+        let checkout = |rev: &str| -> Result<()> {
+            let st = crate::trusted_tools::git(&dep)?
+                .arg("-C")
+                .arg(&dep)
+                .args(["checkout", "--quiet", "--detach", rev])
+                .status()?;
+            anyhow::ensure!(st.success(), "git checkout failed");
+            Ok(())
+        };
+        checkout(&rev_a)?;
+        assert_eq!(git_head_sha_for_test(&dep)?, rev_a, "control: the checkout is at its manifest revision");
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let mut offline = statement_lake_command(&root, false)?;
+        checkout(&rev_b)?;
+        assert_eq!(git_head_sha_for_test(&dep)?, rev_b, "the checkout moved off its manifest revision");
+        let err = match statement_lake_command(&root, false) {
+            Ok(_) => panic!("trusted stock lake must refuse a checkout off its manifest revision"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("`dep`")
+                && err.contains(&format!("its manifest revision {rev_a}"))
+                && err.contains(&format!("the checkout is at {rev_b}"))
+                && err.contains(crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY),
+            "{err}"
+        );
+        let out = offline.args(["build", "App"]).output()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && !text.contains(LAKE_FETCH_FAILED),
+            "mechanism: Lake checks the manifest revision out of the checkout's own objects, offline: {text}"
+        );
+        assert_eq!(
+            git_head_sha_for_test(&dep)?,
+            rev_a,
+            "mechanism: Lake moved the checkout back to its manifest revision"
         );
         Ok(())
     }
