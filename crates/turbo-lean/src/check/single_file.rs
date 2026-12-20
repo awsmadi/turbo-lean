@@ -352,8 +352,11 @@ pub(super) fn check_single_file(
                 split.deps_degraded(),
                 uncached_shards.iter().map(|(k, _)| k.as_str()),
             );
+            // Each class is counted where its verify is decided, never as a remainder, so a
+            // verify no site classed fails the sum check below instead of reading as policy.
             let mut clean_verified = 0usize;
             let mut uncertified_verified = 0usize;
+            let mut policy_verified = 0usize;
             for (shard_key, shard) in &uncached_shards {
                 let shard_has_sorry = shard_text_contains_sorry_or_admit(shard);
                 let rooted_target = shard.rooted_name();
@@ -477,7 +480,13 @@ pub(super) fn check_single_file(
                         || mod_reply.used_sorry
                         || !mod_reply.sorry_decls.is_empty();
                     file_used_sorry |= this_used_sorry;
-                    if strict_unfinished && !this_used_sorry {
+                    if this_used_sorry {
+                        policy_verified += 1;
+                    } else {
+                        // A sorry-free shard reaches the modulo run only after a strict check
+                        // that did not pass; one that refused at its verdict set
+                        // `this_used_sorry`, so this one never reached a verdict.
+                        debug_assert!(strict_unfinished, "a sorry-free modulo pass follows only an unfinished strict check");
                         uncertified_verified += 1;
                     }
                     for sd in mod_reply.sorry_decls {
@@ -576,11 +585,19 @@ pub(super) fn check_single_file(
                         && audit_rep.sorry_decls.is_empty();
                     if audit_clean && !audit_rep.certifies() {
                         // Verified with no sorry, but no certifying verdict: never stored, and
-                        // only a certifying audit that never finished gets here, so this is
-                        // the uncertified class.
-                        if audit_rep.certification == crate::zygote::AuditCertification::Unfinished {
-                            uncertified_verified += 1;
+                        // nothing to blame, so the uncertified class. A clean shard runs
+                        // `CertifyThenDiagnose`, whose certifying outcome is `Certified`,
+                        // `Refused` or `Unfinished` once the compile succeeded (a failed
+                        // compile bailed above, and only `Diagnostic` reads `NotAttempted`), and
+                        // `audit_clean` excludes `Refused`; so only `Unfinished` gets here.
+                        match audit_rep.certification {
+                            crate::zygote::AuditCertification::Unfinished => {}
+                            other => debug_assert!(
+                                false,
+                                "a clean audit with no certifying verdict reads Unfinished, never {other:?}"
+                            ),
                         }
+                        uncertified_verified += 1;
                     } else if audit_clean {
                         clean_verified += 1;
                         if !degraded {
@@ -601,6 +618,7 @@ pub(super) fn check_single_file(
                             ));
                         }
                     } else {
+                        policy_verified += 1;
                         file_used_sorry = true;
                         for sd in audit_rep.sorry_decls {
                             if !file_sorry_decls.contains(&sd) {
@@ -622,7 +640,11 @@ pub(super) fn check_single_file(
             // next run. A degrade blames only the clean class. The batch is empty under a
             // degrade by construction (the mints above never built one), so
             // `clean_shards_cached` says what was stored.
-            let policy_verified = uncached_shards.len() - clean_verified - uncertified_verified;
+            debug_assert_eq!(
+                clean_verified + uncertified_verified + policy_verified,
+                uncached_shards.len(),
+                "every miss is counted in exactly one class"
+            );
             if !clean_batch_items.is_empty() {
                 store.batch_publish_theorem_shards(toolchain, "trusted", &clean_batch_items)?;
             }
