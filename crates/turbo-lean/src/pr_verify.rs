@@ -32589,28 +32589,34 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 materialize_statement_tree(repo, &rev, root, Some(spec), Path::new("lean"), None)
                     .map(|_| ())
             };
-            let seed_repo = |name: &str, lakefile: &str, body: &str| -> Result<PathBuf> {
+            // Outside the package, every repository gets an absolute link and a dangling one that
+            // escapes the checkout. `docs_link` adds an absolute link under the package, away
+            // from its sources.
+            let seed_repo = |name: &str, lakefile: &str, body: &str, docs_link: bool| -> Result<PathBuf> {
                 let repo = dir.join(name);
                 fs::create_dir_all(repo.join("lean/docs"))?;
                 fs::create_dir_all(repo.join("tools"))?;
                 fs::write(repo.join("lean").join(lakefile), body)?;
                 fs::write(repo.join("lean/PlainLib.lean"), "def plainConst : Nat := 1\n")?;
+                fs::write(repo.join("lean/docs/notes.md"), "notes\n")?;
                 fs::write(repo.join("README.md"), "monorepo\n")?;
-                // Outside the package: an absolute link and a dangling one that escapes the
-                // checkout. Under it, away from its sources: an absolute link.
                 symlink(dir.join("elsewhere"), repo.join("tools/abs"))?;
                 symlink("../../outside", repo.join("tools/up"))?;
-                symlink(dir.join("elsewhere"), repo.join("lean/docs/abs"))?;
+                if docs_link {
+                    symlink(dir.join("elsewhere"), repo.join("lean/docs/abs"))?;
+                }
                 git_init_and_commit(&repo, "base")?;
                 Ok(repo)
             };
-            let absolute = |err: anyhow::Error| {
+            // The snapshot refused the absolute link at `rel`, not some other link first.
+            let absolute = |err: anyhow::Error, rel: &str| {
                 let msg = format!("{err:#}");
                 assert!(msg.contains("Absolute symlink in statement snapshot"), "{msg}");
+                assert!(msg.contains(rel), "the refusal names `{rel}`: {msg}");
             };
 
             let toml = "name = \"plainlib\"\n[[lean_lib]]\nname = \"PlainLib\"\n";
-            let pure = seed_repo("pure", "lakefile.toml", toml)?;
+            let pure = seed_repo("pure", "lakefile.toml", toml, true)?;
             let snap = dir.join("snap-pure");
             materialize(&pure, &snap)?;
             assert!(snap.join("lean/PlainLib.lean").is_file(), "the package is materialized");
@@ -32627,11 +32633,14 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             fs::create_dir_all(pure.join("lean/PlainLib"))?;
             symlink(dir.join("elsewhere"), pure.join("lean/PlainLib/data"))?;
             git_commit_all(&pure, "module tree link")?;
-            absolute(materialize(&pure, &dir.join("snap-module")).unwrap_err());
+            absolute(materialize(&pure, &dir.join("snap-module")).unwrap_err(), "lean/PlainLib/data");
 
             let native_lakefile = "import Lake\nopen Lake DSL System\n\npackage «plainlib» {\n  moreLeanArgs := #[\"-DautoImplicit=false\"]\n}\n\nextern_lib libleanffi pkg := do\n  let dst := pkg.staticLibDir / nameToStaticLib \"leanffi\"\n  IO.FS.createDirAll pkg.staticLibDir\n  let bytes ← IO.FS.readBinFile (pkg.dir / \"sha2\" / \"libpre.a\")\n  IO.FS.writeBinFile dst bytes\n  return Job.pure dst\n\n@[default_target]\nlean_lib «PlainLib»\n";
-            let native = seed_repo("native", "lakefile.lean", native_lakefile)?;
-            absolute(materialize(&native, &dir.join("snap-native")).unwrap_err());
+            // Only the links outside the package, so the refusal can come from the outside rule
+            // alone: with it gone, `tools/abs` is left out, `tools/up` is removed, and the seed
+            // succeeds.
+            let native = seed_repo("native", "lakefile.lean", native_lakefile, false)?;
+            absolute(materialize(&native, &dir.join("snap-native")).unwrap_err(), "tools/abs");
             Ok(())
         };
         let res = run();
