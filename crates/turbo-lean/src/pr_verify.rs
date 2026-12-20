@@ -29597,6 +29597,82 @@ end ParityNs
         res
     }
 
+    /// An untrusted build takes the project's tracked Lake output because it clears the project's
+    /// `.lake` and build directory before Lake runs, at its own reading of the build directory:
+    /// after that clear, the snapshot holds none of the entries a trusted build would refuse for
+    /// the project, in `.lake` or in a build directory outside it. The materializer wrote each of
+    /// them first, the control that the clear has something to remove.
+    #[test]
+    fn untrusted_clear_removes_every_project_output_the_materializer_takes() -> Result<()> {
+        let dir = Path::new("/tmp").join(format!(
+            "turbo-lake-untrusted-clear-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws)?;
+        let run = || -> Result<()> {
+            fs::write(ws.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(
+                ws.join("lakefile.toml"),
+                "name = \"ws\"\nbuildDir = \"out\"\ndefaultTargets = [\"Root\"]\n[[lean_lib]]\nname = \"Root\"\n",
+            )?;
+            fs::write(ws.join("Root.lean"), "theorem ok : True := trivial\n")?;
+            let outputs = [
+                ".lake/config/0/lakefile.olean",
+                ".lake/lakefile.olean.trace",
+                ".lake/build/lib/lean/Root.olean",
+                "out/lib/lean/Root.olean",
+                "out/ir/Root.c.trace",
+            ];
+            for path in outputs {
+                let file = ws.join(path);
+                fs::create_dir_all(file.parent().unwrap())?;
+                fs::write(&file, b"compiled\n")?;
+            }
+            git_init_and_commit(&ws, "tracked Lake output")?;
+
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg = crate::module_builder::resolve_project_config(&ws)?;
+            assert_eq!(cfg.root_pkg.build_dir, Path::new("out"), "control: the build directory lies outside `.lake`");
+            let repo = ws.canonicalize()?;
+            let untrusted = statement_lake_output_roots(&repo, Path::new(""), Some(&cfg.root_pkg), Some(&cfg), true);
+            let snap = StatementSnapshot::at_scoped_refusing_lake_output(&repo, "HEAD", Path::new(""), Some(&cfg.root_pkg), &untrusted)
+                .context("untrusted: the project's tracked output is taken, to be cleared")?;
+
+            let tree = Command::new("git").arg("-C").arg(&ws).args(["ls-tree", "-r", "-z", "HEAD"]).output()?;
+            anyhow::ensure!(tree.status.success(), "{}", String::from_utf8_lossy(&tree.stderr));
+            let project_root = crate::module_builder::LakeOutputRoot::of_package(PathBuf::new(), &cfg.root_pkg);
+            let mut classed = Vec::new();
+            for entry in tree.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+                let text = String::from_utf8_lossy(entry);
+                let (header, path) = text.split_once('\t').context("ls-tree entry")?;
+                let mode = header.split(' ').next().unwrap_or("");
+                if project_root.classify(Path::new(path), mode).is_some() {
+                    classed.push(path.to_string());
+                }
+            }
+            classed.sort();
+            let mut expected: Vec<String> = outputs.iter().map(|s| s.to_string()).collect();
+            expected.sort();
+            assert_eq!(classed, expected, "control: a trusted build would refuse each of these");
+            for path in &classed {
+                assert!(snap.path.join(path).is_file(), "control: the materializer wrote {path}");
+            }
+            clear_untrusted_statement_build_products(&snap.path)?;
+            for path in &classed {
+                assert!(
+                    fs::symlink_metadata(snap.path.join(path)).is_err(),
+                    "{path} survived the untrusted clear, so Lake would take it as built"
+                );
+            }
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
     /// T3: edits to `lakefile.lean`, `lakefile.toml`, `lake-manifest.json`, `lean-toolchain`, or
     /// `turbo-lean.toml` must each fail `statement_inputs_identical` and take the slow path.
     #[test]
