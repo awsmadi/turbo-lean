@@ -2100,7 +2100,14 @@ pub(super) fn check_single_file(
         // shard's expected kernel type hash from `attested_kths` alone; the whole-verify
         // fallback below fills a receipt's hash, never the lookup's. A file that is neither
         // eligible for sharding nor in ambiguous scope (one with `#eval`, say) leaves
-        // `attested_kths` empty, so no row this arm writes for it can be served.
+        // `attested_kths` empty, so this arm's own next run serves no row it writes for it,
+        // and it reads `partial`. The write still has a reader: a `--decl` check of the
+        // same theorem goes to the single-decl arm (no ambiguous scope), which keys the
+        // shard the same way (`compute_shard_key_with_args` over the same lean args and
+        // kernel digest) and computes the decl's kernel type hash itself, while the receipt
+        // carries the hash the whole verify reported (`whole_verified_types`). The warm
+        // whole-file lookup invalidates such a row and this loop rewrites it, once per
+        // theorem per run.
         let mut left_unpublished = false;
         // A degraded split pre-skips the shard publishes (economy): its marked keys
         // would be refused at the store's lease and batch gates anyway.
