@@ -5366,9 +5366,11 @@ pub(super) fn commit_staged_module_cas_entry(
             let ingest = (trust_domain == "trusted")
                 .then(|| store.native_ingest_guard())
                 .transpose()?;
-            // The stager's None is its own refusal of a marked lease. Acquire never
-            // mints one (it answers `VerifyOnly` below), so this is belt agreement: a
-            // refusal reads as nothing persisted, never as an empty success.
+            // No degrade-marked key reaches here: acquire answers `VerifyOnly` for one
+            // before any lock or row (`acquire_singleflight`). That is the only guard on
+            // the untrusted path, whose stager gets no lease and so never refuses. On the
+            // trusted path the stager also refuses a marked lease, and its None reads as
+            // nothing persisted, never as an empty success.
             let Some(entries) = store.stage_blob_batch(&blob_items, trust_domain, pin_level, ingest.as_ref().map(|g| (g, &mut lease)))? else {
                 return Ok(None);
             };
