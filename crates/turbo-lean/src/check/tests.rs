@@ -7473,6 +7473,101 @@ fn allow_sorry_file_arm_certifies_only_the_text_it_checked() -> Result<()> {
     }
 }
 
+/// A decl whose own text is clean but that uses an in-file sorry the worker does not exempt
+/// (`:= by sorry`, `admit`, a `decreasing_by sorry` termination proof) takes the
+/// sorry-caused route under `--allow-sorry`: the strict check refuses with the pinned sorry
+/// lines only, so the modulo run gives `verified_modulo_sorry` with the sorry found and
+/// nothing is stored. Reading that refusal as any other strict failure would fail a file
+/// that passed before strict-first; the file entrance reads the same files the same way.
+#[test]
+fn allow_sorry_decl_arm_routes_an_in_file_non_exempt_sorry_as_sorry_caused() -> Result<()> {
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
+    let tmp_dir = fixture_root.join(format!(
+        "turbo_check_non_exempt_sorry_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Mod"))?;
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"non_exempt_pkg\"\ndefaultTargets = [\"Mod\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
+    )?;
+    let cases: [(&str, &str, &str); 3] = [
+        ("Mod/BySorry.lean", "theorem dep_bs : 1 = 1 := by sorry\ntheorem uses_bs : 1 = 1 := dep_bs\n", "uses_bs"),
+        ("Mod/Admit.lean", "theorem dep_ad : 1 = 1 := by admit\ntheorem uses_ad : 1 = 1 := dep_ad\n", "uses_ad"),
+        (
+            "Mod/WfSorry.lean",
+            "def wfF : Nat → Nat\n  | 0 => 0\n  | n + 1 => wfF n\ntermination_by n => n\ndecreasing_by sorry\ntheorem uses_wf : wfF 0 = wfF 0 := rfl\n",
+            "uses_wf",
+        ),
+    ];
+    for (rel, src, _) in &cases {
+        fs::write(proj.join(rel), src)?;
+    }
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
+    else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        for (rel, _, decl) in &cases {
+            let file = proj.join(rel);
+            let out = run_check_command_inner(
+                &mut store,
+                true,
+                true,
+                false,
+                false,
+                file.clone(),
+                Some(decl.to_string()),
+                proj.clone(),
+                None,
+                false,
+                None,
+                true,
+            )?;
+            assert_eq!(out["status"], "verified_modulo_sorry", "{decl}: {out}");
+            assert_eq!(out["used_sorry"], true, "{decl}: the strict refusal is the sorry found: {out}");
+            assert_eq!(out["sorry_unaudited"], false, "{decl}: {out}");
+            assert_eq!(out["receipts_persisted"], false, "{decl}: nothing is stored: {out}");
+            let whole = run_check_command_inner(
+                &mut store,
+                true,
+                true,
+                false,
+                false,
+                file,
+                None,
+                proj.clone(),
+                None,
+                false,
+                None,
+                true,
+            )?;
+            assert_eq!(whole["status"], "verified_modulo_sorry", "{decl}, file entrance: {whole}");
+            assert_eq!(whole["used_sorry"], true, "{decl}, file entrance: {whole}");
+        }
+        Ok(())
+    }));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    match res {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
 /// The `--allow-sorry` decl arm's decision table, end to end: what runs after the strict
 /// check, and the answer every combination of outcomes gives. The integration cell below
 /// exercises the wiring only where Lean is installed; this pins the table itself.

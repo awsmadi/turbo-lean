@@ -13143,3 +13143,62 @@ exec '{real}' "$@"
         assert!(!strict_refusal_is_sorry_caused(&ZygoteEvalReply { crashed: true, ..refused(sorry_only.clone()) }));
         assert!(!strict_refusal_is_sorry_caused(&ZygoteEvalReply { import_ok: false, ..refused(sorry_only) }));
     }
+
+    /// The three strict sorry lines as they reach `reply.errors` from a live worker, the
+    /// wire form the host matches whole-line, not only their source form. The worker appends
+    /// them as raw strings (no position prefix), and under the strict check's admitted stubs
+    /// it drops Lean's own sorry diagnostics, so a refusal caused by an in-file sorry the
+    /// worker does not exempt carries those lines alone: `:= by sorry` (no host stub, since
+    /// the host stubs only a proof that is exactly `sorry`), `admit`, and a
+    /// `decreasing_by sorry` termination proof. Controls: a host stub (`:= sorry`) is exempt,
+    /// so its user passes; a broken proof is not sorry-caused; a clean decl passes.
+    #[test]
+    fn strict_sorry_refusal_lines_match_the_live_reply() {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _budget = guarded_fixture_budget("4608");
+        let (tmp_dir, store, env_vars, lean_bin) =
+            open_test_zygote_env("strict_wire").expect("Lean v4.36.0 toolchain required");
+        let toolchain = "leanprover/lean4:v4.36.0";
+        let strict = |src: &str, target: &str| {
+            eval_with_zygote_pool_for_targets(
+                &store,
+                toolchain,
+                "",
+                &env_vars,
+                &lean_bin,
+                src,
+                &[target.to_string()],
+                None,
+                &[],
+            )
+            .unwrap()
+        };
+        let sorry_caused: &[(&str, &str, &str)] = &[
+            ("theorem dep_bs : 1 = 1 := by sorry\ntheorem tgt_bs : 1 = 1 := dep_bs\n", "tgt_bs", "`:= by sorry`"),
+            ("theorem dep_ad : 1 = 1 := by admit\ntheorem tgt_ad : 1 = 1 := dep_ad\n", "tgt_ad", "admit"),
+            (
+                "def wfF : Nat → Nat\n  | 0 => 0\n  | n + 1 => wfF n\ntermination_by n => n\ndecreasing_by sorry\ntheorem tgt_wf : wfF 0 = wfF 0 := rfl\n",
+                "tgt_wf",
+                "decreasing_by sorry",
+            ),
+        ];
+        for (src, target, why) in sorry_caused {
+            let rep = strict(src, target);
+            assert!(!rep.ok, "{why}: a non-exempt sorry is refused: {:?}", rep.errors);
+            assert!(
+                strict_refusal_is_sorry_caused(&rep),
+                "{why}: every wire line is a pinned sorry line: {:?}",
+                rep.errors
+            );
+        }
+        let stub = strict("theorem dep_st : 1 = 1 := sorry\ntheorem tgt_st : 1 = 1 := dep_st\n", "tgt_st");
+        assert!(stub.ok, "control: a host stub is exempt, so its user passes: {:?}", stub.errors);
+        let broken = strict("theorem tgt_broken : 1 = 2 := rfl\n", "tgt_broken");
+        assert!(!broken.ok, "control: {:?}", broken.errors);
+        assert!(!strict_refusal_is_sorry_caused(&broken), "a broken proof is not sorry-caused: {:?}", broken.errors);
+        let clean = strict("theorem tgt_ok : 1 = 1 := rfl\n", "tgt_ok");
+        assert!(clean.ok, "control: {:?}", clean.errors);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
