@@ -397,20 +397,36 @@ struct UnitStage {
     borrowed: std::collections::HashSet<String>,
 }
 
-/// A leader's lease on one action key. Its key, toolchain and kind are fixed when the
-/// store grants it and are read-only outside the store. The lease-taking writers
+/// A leader's lease on one action key. Its key, toolchain, kind and trust domain are fixed
+/// when the store grants it and are read-only outside the store. The lease-taking writers
 /// (`publish_action`, `publish_action_with_blob`, `commit_inflight_publish_for_lease`)
 /// take the key from the lease, so no caller can point a granted lease at another key; the
 /// inflight commit, whose rows were staged earlier, also refuses a batch with no row under
 /// the lease's key; the worktree publisher, which also takes key, toolchain and kind as
-/// arguments, refuses a lease that does not match all three. (Each publisher draws its own fencing token from
-/// the store's counter; a lease carries none.)
+/// arguments, refuses a lease that does not match all three. The writers that take the
+/// trust domain as an argument (`publish_action`, `publish_action_with_blob` and the
+/// worktree publisher) refuse a domain other than the one the lease was granted in, so a
+/// lease taken in an untrusted domain cannot publish a trusted row. (Each publisher draws
+/// its own fencing token from the store's counter; a lease carries none.)
 pub struct SingleflightLease {
     unit_stage: Option<UnitStage>,
     action_key: String,
     toolchain: String,
     kind: String,
+    trust_domain: String,
     lock_file: File,
+}
+
+/// The publishers' check that a publish runs under the trust domain its lease was granted
+/// in. `writer` names the publish for the error.
+fn ensure_lease_trust_domain(lease: &SingleflightLease, trust_domain: &str, writer: &str) -> Result<()> {
+    anyhow::ensure!(
+        lease.trust_domain == trust_domain,
+        "Refusing to publish {writer} {} in trust domain {trust_domain}: its lease was granted in {}",
+        lease.action_key,
+        lease.trust_domain
+    );
+    Ok(())
 }
 
 impl SingleflightLease {
@@ -2514,6 +2530,7 @@ impl TurboStore {
             action_key: action_key.to_string(),
             toolchain: toolchain.to_string(),
             kind: kind.to_string(),
+            trust_domain: trust_domain.to_string(),
             lock_file,
         }))
     }
@@ -3547,6 +3564,7 @@ impl TurboStore {
         heartbeats: i64,
         trust_domain: &str,
     ) -> Result<Option<String>> {
+        ensure_lease_trust_domain(lease, trust_domain, "action")?;
         // Degraded-persist gate, lease half (belt: no caller feeds a marked lease
         // here today): a marked lease persists nothing, so there is no manifest.
         if crate::lake_build::key_carries_degrade(&lease.action_key) {
@@ -3708,6 +3726,7 @@ impl TurboStore {
         duration_ms: i64,
         trust_domain: &str,
     ) -> Result<Option<String>> {
+        ensure_lease_trust_domain(lease, trust_domain, "action")?;
         // Degraded-persist gate, lease half: a marked lease VERIFIES but persists
         // nothing — no blob, no action row, no `.done` — so there is no manifest to
         // answer with, and `None` says so in the type.
@@ -4437,6 +4456,12 @@ impl TurboStore {
                 lease.toolchain,
                 lease.kind
             );
+        }
+        if let Some(lease) = lease_opt {
+            if let Err(e) = ensure_lease_trust_domain(lease, trust_domain, "ingested action") {
+                self.rollback_cas_journal(false);
+                return Err(e);
+            }
         }
         // Input validation runs BEFORE the degrade gate, so malformed outputs fail the
         // same way on a degraded run as on a healthy one (a refused call must not
@@ -9831,6 +9856,7 @@ mod tests {
                 action_key: key.to_string(),
                 toolchain: "tc".into(),
                 kind: kind.into(),
+                trust_domain: "trusted".into(),
                 lock_file: File::create(dir.join(format!("lease_handle_{handles}")))?,
             })
         };
@@ -10158,6 +10184,62 @@ mod tests {
         Ok(())
     }
 
+    /// A publish runs under the trust domain its lease was granted in: a lease taken in an
+    /// untrusted domain refuses a trusted publish at every writer that takes the domain as
+    /// an argument (`publish_action_with_blob`, `publish_action` and the worktree publisher),
+    /// so a caller that spells the domain wrongly once cannot overwrite a trusted row. No
+    /// trusted row lands; the control publishes in the lease's own domain.
+    #[test]
+    fn a_lease_granted_untrusted_refuses_a_trusted_publish() -> Result<()> {
+        let (dir, mut store) = tmp_store("lease_trust_domain")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let SingleflightOutcome::Leader(lease) =
+            store.acquire_singleflight("lease_td_key", "tc", "module_full", "untrusted:pr")?
+        else {
+            panic!("precondition: a fresh key must lead");
+        };
+        let refused = |err: anyhow::Error, writer: &str| {
+            assert!(
+                format!("{err:#}").contains("in trust domain trusted: its lease was granted in untrusted:pr"),
+                "{writer}: {err:#}"
+            );
+        };
+        let err = store
+            .publish_action_with_blob(&lease, b"lease-td-bytes", "module_full", "out.json", 1, "trusted")
+            .expect_err("a trusted publish under an untrusted lease");
+        refused(err, "publish_action_with_blob");
+        let bytes = b"lease-td-olean";
+        let out = BlobEntry {
+            rel_path: ".lake/build/lib/lean/A.olean".into(),
+            blob_hash: store.store_immutable_blob(bytes, "olean", "untrusted:pr", 0)?,
+            kind: "olean".into(),
+            size_bytes: bytes.len() as u64,
+        };
+        let err = store
+            .publish_action(&lease, std::slice::from_ref(&out), 1, 0, 0, "trusted")
+            .expect_err("a trusted publish under an untrusted lease");
+        refused(err, "publish_action");
+        let err = store
+            .publish_ingested_worktree_action(
+                Some(&lease), "lease_td_key", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
+                1, "trusted", 0, None,
+            )
+            .expect_err("a trusted publish under an untrusted lease");
+        refused(err, "the worktree publisher");
+        assert!(
+            !store.has_cached_action_readonly("lease_td_key", "trusted")?,
+            "no trusted row lands under an untrusted lease"
+        );
+        assert!(
+            store.publish_action(&lease, std::slice::from_ref(&out), 1, 0, 0, "untrusted:pr")?.is_some(),
+            "control: the lease's own domain publishes"
+        );
+        drop(lease);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// The output-manifest hash is persisted in action rows and attested in pack
     /// manifests, so its bytes are pinned here against a hasher written out in the test:
     /// per output, in the given order, `rel_path:blob_hash\n`. Two orders of the same pair
@@ -10299,6 +10381,7 @@ mod tests {
             action_key: marked.clone(),
             toolchain: "tc".into(),
             kind: "zygote".into(),
+            trust_domain: "trusted".into(),
             lock_file: File::create(&handle_path)?,
         };
         let bytes = b"belt-bytes";
@@ -11540,6 +11623,7 @@ mod tests {
                 action_key: key.to_string(),
                 toolchain: "leanprover/lean4:v4.36.0".into(),
                 kind: "theorem_shard".into(),
+                trust_domain: "trusted".into(),
                 lock_file: File::create(tmp_dir.join(format!("{key}.lease_handle")))?,
             })
         };
@@ -11605,6 +11689,7 @@ mod tests {
                 action_key: key.to_string(),
                 toolchain: "leanprover/lean4:v4.36.0".into(),
                 kind: "theorem_shard".into(),
+                trust_domain: "trusted".into(),
                 lock_file: File::create(dir.join(format!("{key}.lease_handle")))?,
             })
         };
@@ -11657,6 +11742,7 @@ mod tests {
                 action_key: "tc_kind_key".to_string(),
                 toolchain: toolchain.into(),
                 kind: kind.into(),
+                trust_domain: "trusted".into(),
                 lock_file: File::create(dir.join(format!("{kind}.lease_handle")))?,
             })
         };
@@ -11704,6 +11790,7 @@ mod tests {
                 action_key: key.to_string(),
                 toolchain: toolchain.into(),
                 kind: "theorem_shard".into(),
+                trust_domain: "trusted".into(),
                 lock_file: File::create(dir.join(format!("{key}.lease_handle")))?,
             })
         };
@@ -15566,6 +15653,7 @@ mod sealpolicy {
             action_key: "lease_key".into(),
             toolchain: "test".into(),
             kind: "module_full".into(),
+            trust_domain: "trusted".into(),
             lock_file: File::create(project.join("lease_handle"))?,
         };
         let rows = stage_one(&s, &a)?;
