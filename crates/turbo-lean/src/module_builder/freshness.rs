@@ -937,23 +937,78 @@ pub(crate) fn checked_toolchain_search_entries(
     Ok((lean_path, ld))
 }
 
+/// The one anchor base a relative entry or project dir joins against (the `caller_env`
+/// rule): the scoped caller's cwd under a daemon serve, the process cwd otherwise. `Some` is
+/// NON-EMPTY and ABSOLUTE, so no join site can mint a relative join that would re-create the
+/// cross-cwd hazard the anchor exists to close. `Ok(None)` means no base is in scope: an
+/// unscoped daemon, or a request that carried no cwd. A scope that carries an empty or
+/// relative cwd is a bad scope, not an absent base, so it is its own `Err` naming the value;
+/// the `/mcp` entrance checks absoluteness before it scopes a request, so that arm is a
+/// belt. An unreadable process cwd is an `Err` too. Callers pick their own disposition:
+/// the strict sites propagate an `Err` and fail closed when a relative input meets no base
+/// (the hash resolver, the project-dir rule, the serving anchor), the tolerant readers fold
+/// both shapes to no base and need one only for a relative entry, and the two MCP launch
+/// sites name their own fallbacks.
 pub(crate) fn default_lean_path_anchor_cwd() -> Result<Option<PathBuf>> {
-    // The base contract every join site relies on: Some is NON-EMPTY and ABSOLUTE.
-    // Enforced once at the source, so a scoped client's empty or relative caller_cwd
-    // reads as NO base — the callers fail closed — instead of minting a relative join
-    // that would re-create the cross-cwd hazard the anchor exists to close. The serving
-    // anchor applies the same filter per entry; this keeps the raw-base join sites
-    // (the hash resolver, the project-dir rule) on the identical contract.
     caller_env(
-        |s| {
-            Ok(s
-                .caller_cwd
-                .clone()
-                .filter(|b| !b.as_os_str().is_empty() && b.is_absolute()))
+        |s| match &s.caller_cwd {
+            Some(b) if b.as_os_str().is_empty() || !b.is_absolute() => Err(anyhow::anyhow!(
+                "the scoped caller cwd `{}` is not an absolute path, so it cannot anchor an entry",
+                b.display()
+            )),
+            carried => Ok(carried.clone()),
         },
         Ok(None),
         || Ok(Some(std::env::current_dir()?)),
     )
+}
+
+#[cfg(test)]
+mod anchor_base_tests {
+    use super::*;
+
+    /// A scope that carries an empty or relative cwd is its own error naming the value,
+    /// never the absent base an unscoped daemon reads as. Controls: a scope with no cwd
+    /// reads as no base, and an absolute one is the base. The scope is thread-local, so
+    /// no env lock is needed.
+    #[test]
+    fn a_scoped_non_absolute_cwd_is_its_own_error() {
+        let scope = |caller_cwd: Option<PathBuf>| {
+            ScopedCallerEnvGuard::new(ScopedCallerEnv {
+                lean_path: None,
+                ld_library_path: None,
+                lean_stack_size_kb: None,
+                caller_cwd,
+            })
+        };
+        {
+            let _s = scope(None);
+            assert!(
+                matches!(default_lean_path_anchor_cwd(), Ok(None)),
+                "control: a scope with no cwd reads as no base"
+            );
+        }
+        {
+            let _s = scope(Some(PathBuf::from("/abs/caller")));
+            assert_eq!(
+                default_lean_path_anchor_cwd().ok().flatten(),
+                Some(PathBuf::from("/abs/caller")),
+                "control: an absolute scoped cwd is the base"
+            );
+        }
+        for bad in [PathBuf::new(), PathBuf::from("rel/caller")] {
+            let _s = scope(Some(bad.clone()));
+            let msg = format!(
+                "{:#}",
+                default_lean_path_anchor_cwd()
+                    .expect_err("a non-absolute scoped cwd must be an error, not an absent base")
+            );
+            assert!(
+                msg.contains("not an absolute path") && msg.contains(&bad.display().to_string()),
+                "{msg}"
+            );
+        }
+    }
 }
 
 pub(crate) fn path_to_utf8_lean_path_entry(p: &Path) -> Result<String> {

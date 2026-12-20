@@ -104,7 +104,7 @@ pub(crate) fn absolute_project_dir(project_dir: &Path) -> Result<ProjectDir> {
     } else {
         // Both no-base shapes (Ok(None), Err) carry the "no absolute Lake env" context.
         let base = crate::module_builder::default_lean_path_anchor_cwd()
-            .and_then(|b| b.context("an unscoped daemon carries no caller cwd"))
+            .and_then(|b| b.context("no caller cwd is in scope (an unscoped daemon, or a request that carried none)"))
             .with_context(|| {
                 format!(
                     "project dir `{}` is relative and no caller cwd can anchor it, so no absolute Lake env can be built",

@@ -1757,6 +1757,10 @@ fn invoke_mcp_fast_check_isolated(
     if cli_bin.file_name().and_then(|s| s.to_str()) != Some("turbo-lean") || !cli_bin.exists() {
         return None;
     }
+    // A bad base declines the isolated run. With no base in scope this falls back to the
+    // process's own cwd: in a stdio server that is the client's, and a daemon's `/mcp`
+    // entrance scopes every request with an absolute cwd, so a served request never takes
+    // the fallback.
     let cwd = crate::module_builder::default_lean_path_anchor_cwd()
         .ok()?
         .or_else(|| std::env::current_dir().ok())?;
@@ -4951,6 +4955,10 @@ pub fn handle_mcp_jsonrpc_request(
                     (res, err)
                 }
                 "turbo_pr_verify" => {
+                    // No base, or a bad one, falls back to the process's own cwd (a served
+                    // request always carries an absolute one), and an unreadable cwd to an
+                    // empty path, so a relative or missing `project_dir` then reaches the
+                    // child unanchored.
                     let cwd = crate::module_builder::default_lean_path_anchor_cwd()
                         .ok()
                         .flatten()

@@ -972,7 +972,7 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
                 // `<daemon cwd>/rel` while Lean searches `<caller cwd>/rel`. Both no-base
                 // shapes (Ok(None), Err) carry the context.
                 crate::module_builder::default_lean_path_anchor_cwd()
-                    .and_then(|b| b.context("an unscoped daemon carries no caller cwd"))
+                    .and_then(|b| b.context("no caller cwd is in scope (an unscoped daemon, or a request that carried none)"))
                     .context("caller LEAN_PATH has a relative entry and no caller cwd can anchor it")?
                     .join(p)
             };
