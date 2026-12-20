@@ -1844,7 +1844,7 @@ mod check_ownership {
             Some(sentinel),
         );
         assert_eq!(
-            hashes.iter().find_map(|h| degrade_reason_in(h)),
+            list_degrade_reason(&hashes),
             Some("remote_search_path_sentinel"),
             "the hash list under an explicit sentinel must carry the remote-sentinel reason: {hashes:?}"
         );
@@ -2058,9 +2058,7 @@ mod check_ownership {
         );
         assert!(split_row_degraded(std::slice::from_ref(&foreign), false));
         assert_eq!(
-            std::slice::from_ref(&foreign)
-                .iter()
-                .find_map(|h| degrade_reason_in(h)),
+            list_degrade_reason(std::slice::from_ref(&foreign)),
             Some(UNKNOWN_DEGRADE_REASON)
         );
         let bare_marker = INVALID_SEARCH_DIRS_PREFIX.to_string();
@@ -2076,12 +2074,7 @@ mod check_ownership {
         );
         assert_eq!(degrade_reason_in("abc123"), None);
         assert!(!split_row_degraded(&["abc123".to_string()], false));
-        assert_eq!(
-            ["abc123".to_string()]
-                .iter()
-                .find_map(|h| degrade_reason_in(h)),
-            None
-        );
+        assert_eq!(list_degrade_reason(&["abc123".to_string()]), None);
     }
 
     /// The split-row persist predicate finds the marker wherever it sits in a dep entry,
@@ -2272,7 +2265,7 @@ mod check_ownership {
                 "an undecoded `.olean` with no source must degrade the {walk} walk's list: {first:?}"
             );
             assert_eq!(
-                first.iter().find_map(|h| degrade_reason_in(h)),
+                list_degrade_reason(&first),
                 Some("undecoded_olean_imports"),
                 "the {walk} walk names the cause: {first:?}"
             );

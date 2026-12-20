@@ -731,6 +731,63 @@ fn directory_note_names_a_reason_for_a_degraded_batch_with_none() {
     assert_eq!(out["degrade_reason"], reason, "the sub-run's reason stands in for the batch's");
 }
 
+/// A marker whose reason tag this build does not know is decided degraded on every side
+/// that decides on the marker, because each side reads the one marker fold and the fold
+/// detects the marker, not the tag: the key predicate, the list fold (which labels it the
+/// unknown reason), the untrusted-cut key (which keeps the marker through its hash), the
+/// remote entrance the file, `--decl` and directory arms share, and the directory note
+/// (which reads a degraded batch as skipped even when the batch stored rows). There is no
+/// separate label rule to drift from the decision. Control: a clean list reads healthy on
+/// every side.
+#[test]
+fn a_foreign_tagged_degrade_marker_is_decided_degraded() {
+    use super::directory::{
+        directory_remote, note_directory_receipts, DirectoryRemote, ShardBatchFacts,
+        WholeRunsPersistence,
+    };
+    use crate::lake_build::{
+        degrade_reason_in, key_carries_degrade, list_degrade_reason, INVALID_SEARCH_DIRS_PREFIX,
+        UNKNOWN_DEGRADE_REASON,
+    };
+    let foreign = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-1:call0");
+    let clean = vec!["abc123".to_string()];
+    let marked = vec!["abc123".to_string(), foreign.clone()];
+    assert!(key_carries_degrade(&foreign), "the key predicate detects the marker: {foreign}");
+    assert!(!key_carries_degrade(&clean[0]), "control: a clean key carries no marker");
+    assert_eq!(list_degrade_reason(&marked), Some(UNKNOWN_DEGRADE_REASON));
+    assert_eq!(list_degrade_reason(&clean), None, "control: a clean list names no reason");
+    let cut = untrusted_cut_store_key("tc", &marked, "env", "step", "src");
+    assert!(key_carries_degrade(&cut), "the cut key keeps the marker: {cut}");
+    assert_eq!(degrade_reason_in(&cut), Some(UNKNOWN_DEGRADE_REASON));
+    let clean_cut = untrusted_cut_store_key("tc", &clean, "env", "step", "src");
+    assert!(!key_carries_degrade(&clean_cut), "control: {clean_cut}");
+    let url = "http://127.0.0.1:1";
+    let degraded = degrade_reason_in(&foreign).is_some();
+    assert_eq!(remote_entrance(Some(url), degraded), RemoteEntrance::DeclinedForDegrade);
+    assert_eq!(
+        directory_remote(Some(url), degraded, ""),
+        DirectoryRemote::DeclinedForDegrade,
+        "the directory declines a foreign-tagged batch the same way"
+    );
+    assert_eq!(
+        remote_entrance(Some(url), degrade_reason_in(&clean[0]).is_some()),
+        RemoteEntrance::Send(url),
+        "control: a clean key goes to the remote"
+    );
+    let batch = ShardBatchFacts {
+        degraded,
+        reason: list_degrade_reason(&marked),
+        unmirrored: 0,
+        stored: true,
+    };
+    let fold = WholeRunsPersistence::default();
+    let mut out = serde_json::json!({});
+    let receipts = note_directory_receipts(&mut out, &fold, 0, batch, Path::new("Dir"));
+    assert!(!receipts.persisted && receipts.shortfall, "{out}");
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], UNKNOWN_DEGRADE_REASON);
+}
+
 /// The zero-miss directory path's human line, read off the same fold and note bool its
 /// JSON carries: a sub-run shortfall (`partial`) says "NOT all persisted" whether or not
 /// the run verified anything, and never "all cached"; a degrade skip says the same; a
