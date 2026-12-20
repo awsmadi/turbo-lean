@@ -5322,6 +5322,23 @@ pub(super) fn read_consistent_module_cas_blobs_locked(
     })
 }
 
+/// The staging pre-check's answer: whether a refusal of this publish is already visible.
+/// The read only spares the staging of a publish it can see being refused, and the
+/// publish's own upsert decides either way, so a failed read (a busy store under
+/// concurrent builders, say) warns and reads as no refusal instead of failing the build.
+/// Every site that reads the refusal before staging goes through here.
+pub(super) fn refusal_foreseen(read: Result<bool>, action_key: &str) -> bool {
+    match read {
+        Ok(refused) => refused,
+        Err(e) => {
+            eprintln!(
+                "[turbo-lean] warning: could not read whether the publish of `{action_key}` would be refused ({e:#}); staging it, and the publish decides"
+            );
+            false
+        }
+    }
+}
+
 pub(super) fn commit_staged_module_cas_entry(
     store: &mut TurboStore,
     mod_action_key: &str,
@@ -5337,8 +5354,12 @@ pub(super) fn commit_staged_module_cas_entry(
             // key that a trusted row already holds, and its publish would be refused. Read
             // that refusal BEFORE staging: blobs staged for it would stay registered and
             // pinned with no action row pointing at them. (The publish's own upsert still
-            // decides, should a trusted row land in between.)
-            if store.publish_would_be_refused(lease.action_key(), trust_domain)? {
+            // decides, should a trusted row land in between, and a failed read stages:
+            // `refusal_foreseen`.)
+            if refusal_foreseen(
+                store.publish_would_be_refused(lease.action_key(), trust_domain),
+                lease.action_key(),
+            ) {
                 return Ok(None);
             }
             let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
@@ -5369,6 +5390,21 @@ pub(super) fn commit_staged_module_cas_entry(
         // today, so this arm is the type-level backstop rather than a live path.
         SingleflightOutcome::VerifyOnly => Ok(None),
         SingleflightOutcome::CacheHit { outputs, .. } => Ok(Some(outputs)),
+    }
+}
+
+#[cfg(test)]
+mod staging_refusal_tests {
+    use super::refusal_foreseen;
+
+    /// The staging pre-check reads a visible refusal as one, and a failed read as no
+    /// refusal: the read only spares a doomed staging, and the publish decides either way,
+    /// so a busy store must not fail the build.
+    #[test]
+    fn a_failed_refusal_read_stages_and_lets_the_publish_decide() {
+        assert!(refusal_foreseen(Ok(true), "k"), "control: a visible refusal stages nothing");
+        assert!(!refusal_foreseen(Ok(false), "k"));
+        assert!(!refusal_foreseen(Err(anyhow::anyhow!("database is locked")), "k"));
     }
 }
 
