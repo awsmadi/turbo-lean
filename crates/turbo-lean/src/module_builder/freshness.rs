@@ -1037,7 +1037,12 @@ mod anchor_base_tests {
             anchor_lean_path_entry(PathBuf::from("rel/entry"))
                 .expect_err("a relative entry under a bad scope must fail closed")
         );
-        assert!(msg.contains("not an absolute path"), "{msg}");
+        assert!(
+            msg.contains(
+                "the scoped caller cwd `rel/caller` is not an absolute path, so it cannot anchor an entry"
+            ),
+            "the relative entry must fail at the base read, naming the bad scope: {msg}"
+        );
     }
 
     /// The process arm reads the base the same way: in an ordinary process (no scope, no

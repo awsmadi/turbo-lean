@@ -6019,7 +6019,9 @@ mod tests {
             assert!(
                 resp["error"]["message"]
                     .as_str()
-                    .is_some_and(|m| m.contains("no caller cwd is in scope")),
+                    .is_some_and(|m| m.contains(
+                        "turbo_pr_verify needs an absolute project_dir or a caller cwd to anchor one, and no caller cwd is in scope"
+                    )),
                 "an unscoped daemon must decline a relative project_dir: {resp}"
             );
         }
@@ -6034,8 +6036,10 @@ mod tests {
         assert!(
             resp["error"]["message"]
                 .as_str()
-                .is_some_and(|m| m.contains("not an absolute path")),
-            "a bad scope must decline a relative project_dir: {resp}"
+                .is_some_and(|m| m.contains(
+                    "the scoped caller cwd `rel/caller` is not an absolute path, so it cannot anchor an entry"
+                )),
+            "a bad scope must decline a relative project_dir, naming the bad scope: {resp}"
         );
         let absolute = std::env::temp_dir().join("nonexistent_pr_verify_repo_anchor_control");
         let resp = call(&absolute.display().to_string());
