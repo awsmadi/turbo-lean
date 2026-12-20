@@ -952,7 +952,9 @@ pub(crate) fn checked_toolchain_search_entries(
 /// and the build's relative-prefix plan. An absolute input never reads it. The zygote
 /// dispatch and audit read it up front, into a cache key and a request base, so a bad scope
 /// fails them whatever the entries. The tolerant readers fold both shapes to no base and
-/// need one only for a relative entry. The two MCP launch sites name their own fallbacks.
+/// need one only for a relative entry. Of the two MCP launch sites, the isolated fast check
+/// declines on a bad base, and pr-verify declines on a bad base and on a missing or
+/// relative project dir with no base.
 pub(crate) fn default_lean_path_anchor_cwd() -> Result<Option<PathBuf>> {
     caller_env(
         |s| match &s.caller_cwd {

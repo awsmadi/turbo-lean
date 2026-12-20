@@ -1746,6 +1746,22 @@ fn normalize_isolated_mcp_paths(
     (req, resolved, cache_dir.map(absolute))
 }
 
+/// The project dir `turbo_pr_verify` hands its child: an absolute dir as given, else the dir
+/// (or, with none, the base itself) joined to the request's anchor base. A bad base, or a
+/// missing or relative dir with no base in scope, is an error, so the child never resolves
+/// the project against this process's own cwd.
+fn pr_verify_project_dir(project_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
+    if let Some(p) = project_dir.filter(|p| p.is_absolute()) {
+        return Ok(p.to_path_buf());
+    }
+    let base = crate::module_builder::default_lean_path_anchor_cwd()?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "turbo_pr_verify needs an absolute project_dir or a caller cwd to anchor one, and no caller cwd is in scope"
+        )
+    })?;
+    Ok(project_dir.map_or_else(|| base.clone(), |p| base.join(p)))
+}
+
 fn invoke_mcp_fast_check_isolated(
     req: &serde_json::Value,
     file: Option<&str>,
@@ -1757,10 +1773,11 @@ fn invoke_mcp_fast_check_isolated(
     if cli_bin.file_name().and_then(|s| s.to_str()) != Some("turbo-lean") || !cli_bin.exists() {
         return None;
     }
-    // A bad base declines the isolated run. With no base in scope this falls back to the
-    // process's own cwd: in a stdio server that is the client's, and a daemon's `/mcp`
-    // entrance scopes every request with an absolute cwd, so a served request never takes
-    // the fallback.
+    // A bad base declines the isolated run. A stdio server's process arm answers its own cwd
+    // or an error, so no base in scope comes from the daemon: unscoped, or under a scope
+    // that carried no cwd, which the `/mcp` entrance never installs (it scopes every served
+    // request with an absolute cwd). The fallback is therefore the daemon's own cwd, and a
+    // served request never takes it.
     let cwd = crate::module_builder::default_lean_path_anchor_cwd()
         .ok()?
         .or_else(|| std::env::current_dir().ok())?;
@@ -4955,19 +4972,14 @@ pub fn handle_mcp_jsonrpc_request(
                     (res, err)
                 }
                 "turbo_pr_verify" => {
-                    // No base, or a bad one, falls back to the process's own cwd (a served
-                    // request always carries an absolute one), and an unreadable cwd to an
-                    // empty path, so a relative or missing `project_dir` then reaches the
-                    // child unanchored.
-                    let cwd = crate::module_builder::default_lean_path_anchor_cwd()
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                    let proj = project_dir.unwrap_or(&cwd);
-                    let proj = if proj.is_absolute() {
-                        proj.to_path_buf()
-                    } else {
-                        cwd.join(proj)
+                    let proj = match pr_verify_project_dir(project_dir) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Some(serde_json::json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "error": {"code": -32602, "message": format!("{e:#}")}
+                            }));
+                        }
                     };
                     let base = args.get("base").and_then(|v| v.as_str()).unwrap_or("HEAD");
                     let mode = args
@@ -5973,6 +5985,64 @@ mod tests {
             .unwrap_or("{}");
         let pr_val: serde_json::Value = serde_json::from_str(pr_text).unwrap();
         assert_eq!(pr_val["ok"], false);
+    }
+
+    /// `turbo_pr_verify` anchors a missing or relative `project_dir` on the request's base and
+    /// declines when it has none: in the daemon outside any scope, and under a scope whose cwd
+    /// is not absolute, the call answers an error naming the cause instead of verifying a
+    /// project resolved against the daemon's own cwd. Control: an absolute `project_dir` under
+    /// the same bad scope needs no base and reaches the tool.
+    #[test]
+    fn test_mcp_pr_verify_declines_without_an_anchor_base() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let call = |project_dir: &str| {
+            handle_mcp_jsonrpc_request(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 94,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "turbo_pr_verify",
+                        "arguments": { "project_dir": project_dir, "base": "INVALID_GIT_REF_XYZ" }
+                    }
+                }),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        {
+            let _daemon = crate::pack::tests::ScopedEnvVar::set("TURBO_LEAN_DAEMON", "1");
+            let resp = call("rel-pr-verify-proj");
+            assert!(
+                resp["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("no caller cwd is in scope")),
+                "an unscoped daemon must decline a relative project_dir: {resp}"
+            );
+        }
+        let _bad_scope =
+            crate::module_builder::ScopedCallerEnvGuard::new(crate::module_builder::ScopedCallerEnv {
+                lean_path: None,
+                ld_library_path: None,
+                lean_stack_size_kb: None,
+                caller_cwd: Some(PathBuf::from("rel/caller")),
+            });
+        let resp = call("rel-pr-verify-proj");
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("not an absolute path")),
+            "a bad scope must decline a relative project_dir: {resp}"
+        );
+        let absolute = std::env::temp_dir().join("nonexistent_pr_verify_repo_anchor_control");
+        let resp = call(&absolute.display().to_string());
+        assert!(
+            resp.get("error").is_none() && resp["result"]["isError"] == true,
+            "control: an absolute project_dir needs no base and reaches the tool: {resp}"
+        );
     }
 
     #[test]
