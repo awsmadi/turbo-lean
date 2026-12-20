@@ -7379,7 +7379,7 @@ fn allow_sorry_strict_outcome_reads_a_reported_sorry() {
 
 /// The `--allow-sorry` file arm's decision table: what the strict check settled, which
 /// budget the shard's modulo run gets, and where a modulo pass is counted. The strict
-/// outcome comes from the decl arm's classifier of the reply (its own table is
+/// outcome comes from the decl arm's reading of the reply (its own table is
 /// `allow_sorry_strict_outcome_reads_a_reported_sorry`), so the two entrances read a reply
 /// the same way; the file arm adds only the text the check ran on. A pass on the cone
 /// certifies the judged text (a certifiable shard's pass is stored; the integration cell
@@ -7394,7 +7394,7 @@ fn allow_sorry_file_arm_decision_table() {
         shard_modulo_on_own_budget, shard_modulo_pass_class, shard_strict_fails_the_check, shard_strict_outcome,
         ShardModuloClass as C, ShardStrict as S,
     };
-    // (the classifier's outcome, on_cone) -> the shard's outcome
+    // (the decl arm's outcome, on_cone) -> the shard's outcome
     let outcomes: &[((Option<O>, bool), S, &str)] = &[
         ((None, false), S::NotRun, "the shard's own sorry: no strict run"),
         ((None, true), S::NotRun, "the shard's own sorry, cone-predicated"),

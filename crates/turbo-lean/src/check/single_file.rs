@@ -146,7 +146,7 @@ pub(super) fn shard_strict_fails_the_check(strict: ShardStrict) -> bool {
     strict == ShardStrict::TimedOut
 }
 
-/// The file arm's strict outcome, from the decl arm's one classifier of a strict reply
+/// The file arm's strict outcome, from the decl arm's one reading of a strict reply
 /// (`single_decl::strict_outcome_of_reply`; `None` when the check did not run) and whether
 /// the check ran on the shard's cone, so the two entrances read a reply the same way. A
 /// refusal on the cone for a reason that is not a sorry is no verdict on the shard; on the
