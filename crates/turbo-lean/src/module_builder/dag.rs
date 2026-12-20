@@ -9671,7 +9671,10 @@ pub(crate) fn offline_lake_packages_dirs(root: &Path, config_packages_dir: &Path
 ///   pinned commit out over the tree the resolve read (`checkout --detach`). The repository is the
 ///   entry's directory under the manifest's packages directory, so a `subDir` entry is checked
 ///   even when its subdirectory is missing at HEAD. A repository that lacks the pinned commit
-///   passes, since Lake would have to fetch it;
+///   passes, since Lake would have to fetch it. And the repository must be the entry's own: a
+///   `.git` naming one outside the entry's directory (a gitfile, a link, a `commondir`) is
+///   refused at any HEAD, since Lake writes that repository's remote before it compares
+///   ([`entry_repository_outside`]);
 /// - a `path` entry that sets `copy` while a copy holding another tree than its read directory
 ///   sits under the manifest's packages directory: Lake loads that copy as it stands. The copy
 ///   Lake itself made of the read directory holds the same tree and passes;
@@ -9956,6 +9959,18 @@ fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, packages_di
             }
             continue;
         }
+        // Lake runs Git in the entry's directory and writes the remote of the repository Git
+        // finds there before it compares HEAD with the revision (Lake 4.37,
+        // `materializeGitRepo`), so that repository must be the entry's own, wherever its HEAD is.
+        if let Some(found) = entry_repository_outside(packages_dir, &checkout) {
+            let _ = c_abi::verify_static_lake_config(true, true, false, false);
+            anyhow::bail!(
+                "Lake would run Git for dependency `{}` in {}, whose `.git` names {found}, not a repository inside that directory, and Lake writes the remote of that repository before it compares any revision; make {} hold its own repository, or remove it: fail-closed static Lake config gate",
+                mp.name,
+                checkout.display(),
+                checkout.display()
+            );
+        }
         let refuse = |what: String| {
             let _ = c_abi::verify_static_lake_config(true, true, false, false);
             anyhow::anyhow!(
@@ -9995,6 +10010,56 @@ fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, packages_di
         }));
     }
     Ok(())
+}
+
+/// What the repository of the Git entry whose directory is `checkout`, directly under
+/// `packages_dir`, resolves to when that lies outside the entry's own directory under the
+/// canonical packages directory, read as Git reads `checkout/.git`: the `.git` directory itself
+/// through any link, or the directory a gitfile names (`gitdir: <path>`, relative to
+/// `checkout`), and the common directory a `commondir` file in it names. `None` when both lie
+/// inside that directory, where Lake's own clone keeps them, and when `.git` is neither a file
+/// nor a directory (a link to nothing, say), which the revision check refuses, since Git
+/// answers none of its probes there. Lake never writes a gitfile there, so one in another form
+/// than Git's own, or one naming a directory that does not resolve, is reported as well: the
+/// gate cannot place it.
+fn entry_repository_outside(packages_dir: &Path, checkout: &Path) -> Option<String> {
+    let dot_git = checkout.join(".git");
+    let meta = fs::metadata(&dot_git).ok()?;
+    let own = match (fs::canonicalize(packages_dir), checkout.file_name()) {
+        (Ok(packages), Some(name)) => packages.join(name),
+        _ => return Some("a repository the gate cannot place under the packages directory".to_string()),
+    };
+    let inside = |dir: &Path| dir.starts_with(&own) && dir != own;
+    let gitdir = if meta.is_dir() {
+        fs::canonicalize(&dot_git)
+    } else if meta.is_file() {
+        let text = fs::read_to_string(&dot_git).ok();
+        // Git writes `gitdir: <path>` and a line break, and reads the path up to it.
+        let named = text.as_deref().and_then(|t| t.strip_prefix("gitdir: ")).map(|rest| rest.trim_end_matches(['\n', '\r']));
+        match named {
+            Some(path) if !path.is_empty() && path.trim() == path => fs::canonicalize(checkout.join(path)),
+            _ => return Some("its repository in a form other than Git's own gitfile".to_string()),
+        }
+    } else {
+        return None;
+    };
+    let Ok(gitdir) = gitdir else {
+        return Some("a repository that does not resolve".to_string());
+    };
+    if !inside(&gitdir) {
+        return Some(format!("the repository {}", gitdir.display()));
+    }
+    let common = match fs::symlink_metadata(gitdir.join("commondir")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Ok(_) => fs::read_to_string(gitdir.join("commondir"))
+            .and_then(|text| fs::canonicalize(gitdir.join(text.trim_end_matches(['\n', '\r'])))),
+        Err(e) => Err(e),
+    };
+    match common {
+        Ok(common) if inside(&common) => None,
+        Ok(common) => Some(format!("the repository {} through its `commondir`", common.display())),
+        Err(_) => Some("a `commondir` that does not resolve".to_string()),
+    }
 }
 
 /// What the off-revision refusal names to do. The repository holds the pinned commit, so a
@@ -17547,9 +17612,10 @@ mod tests {
 
     /// A checkout whose HEAD the no-exec reader cannot resolve is asked of trusted Git before the
     /// guard refuses it, as Lake asks Git (`rev-parse --verify HEAD`). With its `.git` a symlink,
-    /// which the reader does not follow, a checkout at its pinned commit passes, and one off it is
-    /// refused naming the commit Git reads. Control: a checkout whose branch lives only in
-    /// `packed-refs`, which the reader resolves, passes at its pin.
+    /// which the reader does not follow, to a repository inside the entry's own directory, a
+    /// checkout at its pinned commit passes, and one off it is refused naming the commit Git
+    /// reads. Control: a checkout whose branch lives only in `packed-refs`, which the reader
+    /// resolves, passes at its pin.
     #[test]
     fn trusted_stock_lake_reads_a_head_only_git_resolves() -> Result<()> {
         let _env_lock = crate::pack::tests::env_test_lock()
@@ -17598,7 +17664,9 @@ mod tests {
             pinned
         };
         ensure_trusted_stock_lake_may_load_workspace(&pinned_at(&c2))?;
-        let gitdir = fx.root.join("otherdep.git");
+        // Inside the entry's directory: a `.git` naming a repository outside it is refused
+        // wherever its HEAD is (`trusted_stock_lake_refuses_a_git_entry_whose_repository_lies_outside_its_directory`).
+        let gitdir = fx.otherdep_dir.join("repo.git");
         fs::rename(fx.otherdep_dir.join(".git"), &gitdir)?;
         std::os::unix::fs::symlink(&gitdir, fx.otherdep_dir.join(".git"))?;
         assert_eq!(read_git_head_sha_no_exec(&fx.otherdep_dir), None, "premise: the no-exec reader cannot resolve this HEAD");
@@ -17614,6 +17682,95 @@ mod tests {
                 && err.contains(&format!("the checkout is at {c1}")),
             "{err}"
         );
+        Ok(())
+    }
+
+    /// Lake runs Git in a Git entry's directory and, before it compares HEAD with the revision,
+    /// sets or adds the remote of the repository Git finds there (Lake 4.37, `materializeGitRepo`,
+    /// Load/Materialize.lean:44-54). So a `.git` there naming a repository outside the entry's own
+    /// directory is refused even at the pinned commit, where the revision check, which follows the
+    /// same `.git`, passes it: a gitfile or a link to a repository outside the workspace, a gitfile
+    /// to another directory under the packages directory, a `commondir` leading out of the entry,
+    /// and a gitfile in a form Git does not write. Controls: the entry's own `.git` directory at the
+    /// pin passes, and so does a gitfile naming a repository inside the entry's directory.
+    #[test]
+    fn trusted_stock_lake_refuses_a_git_entry_whose_repository_lies_outside_its_directory() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("gitdir-out")?;
+        fx.apply_env(&env_guard);
+        // `otherdep`'s manifest revision, at HEAD in every repository below.
+        let pin = "2".repeat(40);
+        let repository = |dir: &Path| -> Result<()> {
+            fs::create_dir_all(dir.join("objects"))?;
+            fs::create_dir_all(dir.join("refs"))?;
+            fs::write(dir.join("HEAD"), format!("{pin}\n"))?;
+            Ok(())
+        };
+        let dot_git = fx.otherdep_dir.join(".git");
+        repository(&dot_git)?;
+        clear_p4_h1_in_process_memos_for_test();
+        clear_search_dir_canonical_memo();
+        let cfg = resolve_project_config_impl(&fx.proj, false, true)?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        fs::remove_dir_all(&dot_git)?;
+        let outside = fx.root.join("outside.git");
+        let other_entry = fx.proj.join(".lake/packages/elsewhere.git");
+        let inner = fx.otherdep_dir.join("inner.git");
+        let common_out = fx.root.join("common.git");
+        let admin = fx.otherdep_dir.join("admin");
+        for dir in [&outside, &other_entry, &inner, &common_out] {
+            repository(dir)?;
+        }
+        fs::create_dir_all(&admin)?;
+        fs::write(admin.join("HEAD"), format!("{pin}\n"))?;
+        fs::write(admin.join("commondir"), format!("{}\n", common_out.display()))?;
+        fs::write(&dot_git, format!("gitdir: {}\n", inner.display()))?;
+        ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+        fs::remove_file(&dot_git)?;
+        let gitfile = |body: String| move |dot_git: &Path| fs::write(dot_git, &body);
+        let link_target = outside.clone();
+        let shapes: Vec<(&str, Box<dyn Fn(&Path) -> std::io::Result<()>>, String)> = vec![
+            (
+                "a gitfile naming a repository outside the workspace",
+                Box::new(gitfile(format!("gitdir: {}\n", outside.display()))),
+                outside.canonicalize()?.display().to_string(),
+            ),
+            (
+                "a link to a repository outside the workspace",
+                Box::new(move |dot_git: &Path| std::os::unix::fs::symlink(&link_target, dot_git)),
+                outside.canonicalize()?.display().to_string(),
+            ),
+            (
+                "a gitfile naming another directory under the packages directory",
+                Box::new(gitfile(format!("gitdir: {}\n", other_entry.display()))),
+                other_entry.canonicalize()?.display().to_string(),
+            ),
+            (
+                "a gitfile whose `commondir` leads out of the entry",
+                Box::new(gitfile(format!("gitdir: {}\n", admin.display()))),
+                common_out.canonicalize()?.display().to_string(),
+            ),
+            (
+                "a gitfile in a form Git does not write",
+                Box::new(gitfile(format!("gitdir:{}\n", inner.display()))),
+                "a form other than Git's own gitfile".to_string(),
+            ),
+        ];
+        for (shape, make, expected) in shapes {
+            make(&dot_git)?;
+            let err = match ensure_trusted_stock_lake_may_load_workspace(&cfg) {
+                Ok(()) => panic!("trusted stock lake must refuse {shape}"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                err.contains("`otherdep`") && err.contains(&expected) && err.contains("writes the remote"),
+                "{shape}: {err}"
+            );
+            fs::remove_file(&dot_git)?;
+        }
         Ok(())
     }
 
