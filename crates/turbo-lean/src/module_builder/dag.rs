@@ -9713,8 +9713,11 @@ pub(crate) fn offline_lake_packages_dirs(root: &Path, config_packages_dir: &Path
 /// cache's trace matches that text and the toolchain (Lake 4.37, `importConfigFile`): the gate
 /// reads the text, never the compiled form, so a compiled config Lake did not make from that
 /// text is one the gate never read. A cache the workspace's Git tracks, the form a commit
-/// delivers, is refused ([`ensure_no_tracked_lake_output`]); one placed in the workspace
-/// some other way is what remains. And the trusted stock-lake arm's warn-and-run fallback for a config
+/// delivers, is refused ([`ensure_no_tracked_lake_output`]), and so is any other Lake output a
+/// repository tracks of the workspace's packages; one placed in the workspace some other way is
+/// what remains. That check needs Trusted Git wherever a `.git` lies at or above the workspace,
+/// and a workspace there is refused when Trusted Git cannot run. And the trusted stock-lake arm's
+/// warn-and-run fallback for a config
 /// the static model cannot represent, which runs none of these checks. Its one production caller
 /// is `pr-verify`'s statement build (`ci-verify` builds no statement with stock Lake), and no
 /// `pr-verify` route reaches it with such a config, since `pr-verify` resolves the head workspace
@@ -9863,11 +9866,10 @@ impl LakeOutputRoot {
         tracked_lake_output(strip_prefix_ascii_case(rel, &self.dir)?, mode, &self.output_dirs)
     }
 
-    /// The pathspecs under which every entry [`Self::classify`] can class lies, for a tree whose
-    /// top is at `prefix` in the directory Git runs from: the package's `.lake` and the first
-    /// directory of each output directory (a link there can hold the output directory), literal
-    /// and without regard to ASCII case.
-    fn pathspecs(&self, prefix: &Path) -> Vec<std::ffi::OsString> {
+    /// The pathspecs, for Git run at the tree's top, under which every entry [`Self::classify`]
+    /// can class lies: the package's `.lake` and the first directory of each output directory (a
+    /// link there can hold the output directory), literal and without regard to ASCII case.
+    fn pathspecs(&self) -> Vec<std::ffi::OsString> {
         let mut tops: Vec<PathBuf> = vec![PathBuf::from(".lake")];
         for d in &self.output_dirs {
             if let Some(first) = d.iter().next() {
@@ -9879,49 +9881,93 @@ impl LakeOutputRoot {
         tops.into_iter()
             .map(|top| {
                 let mut spec = std::ffi::OsString::from(":(icase,literal)");
-                spec.push(prefix.join(&self.dir).join(top));
+                spec.push(self.dir.join(top));
                 spec
             })
             .collect()
     }
 }
 
+/// How a Git that found no repository it can use reached that answer
+/// ([`git_found_no_repository`]), which decides where the workspace check asks next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitNoRepository {
+    /// Git stopped at a `.git` file naming nothing, and never looked above it.
+    StoppedAtGitfile,
+    /// Git searched and found none: up to `/`, or up to a filesystem boundary, which Trusted Git
+    /// never crosses (it sets no `GIT_DISCOVERY_ACROSS_FILESYSTEM` and no ceiling).
+    FoundNothing,
+}
+
 /// Whether a Git that failed with exit status `status` (`None` when the failure came through a
 /// wrapper that keeps only Git's message) and the message `stderr` found no repository it can
-/// use: Git's fatal exit, 128, with one of the wordings Git gives for that, which differ by
-/// version and by shape. A search that found none ("not a git repository (or any of the parent
-/// directories)", or "... (or any parent up to mount point ...)"), and a `.git` file naming
-/// nothing, which one Git reports as "not a git repository: <path>" and a later one as "gitfile
-/// does not point to a valid repository". Any other failure is not this answer: Git doubting the
-/// repository's ownership, a gitfile it cannot parse, a corrupt repository. The workspace check
-/// ([`ensure_no_tracked_lake_output`]) decides through this alone, for the workspace and for
-/// the repository it asks above it.
-fn git_found_no_repository(status: Option<i32>, stderr: &str) -> bool {
-    const WORDINGS: [&str; 2] = ["fatal: not a git repository", "fatal: gitfile does not point to a valid repository"];
+/// use, and how: Git's fatal exit, 128, with one of the wordings Git gives for that, which differ
+/// by version and by shape. A search that found none ("not a git repository (or any of the
+/// parent directories)", or "... (or any parent up to mount point ...)"), and a `.git` file
+/// naming nothing, which one Git reports as "not a git repository: <path>" and a later one as
+/// "gitfile does not point to a valid repository". Any other failure is not this answer: Git
+/// doubting the repository's ownership, a gitfile it cannot parse, a corrupt repository, and a
+/// wording with neither form. The workspace check ([`ensure_no_tracked_lake_output`]) decides
+/// through this alone, for the workspace and for each repository it asks above it.
+fn git_found_no_repository(status: Option<i32>, stderr: &str) -> Option<GitNoRepository> {
     let text = stderr.to_ascii_lowercase();
-    status.is_none_or(|code| code == 128) && WORDINGS.iter().any(|w| text.contains(w))
+    if !status.is_none_or(|code| code == 128) {
+        return None;
+    }
+    if text.contains("fatal: not a git repository (or any") {
+        Some(GitNoRepository::FoundNothing)
+    } else if text.contains("fatal: not a git repository: ") || text.contains("fatal: gitfile does not point to a valid repository") {
+        Some(GitNoRepository::StoppedAtGitfile)
+    } else {
+        None
+    }
+}
+
+/// Where in `stops` (the directories at and above the workspace, nearest first, whose `.git`
+/// ends Git's search, [`git_search_stops_at`]) the workspace check starts asking, once Git at the
+/// workspace answered `answer`. Git that stopped at a gitfile naming nothing read no repository
+/// at or below it, and never looked above it: the ask starts above the first stop whose `.git`
+/// is a file (`gitfile_at`). Git that found nothing read none of these stops, the nearest above
+/// a filesystem boundary included: the ask starts with the nearest.
+fn first_stop_to_ask(stops: &[&Path], answer: GitNoRepository, gitfile_at: impl Fn(&Path) -> bool) -> usize {
+    match answer {
+        GitNoRepository::FoundNothing => 0,
+        GitNoRepository::StoppedAtGitfile => stops.iter().position(|d| gitfile_at(d)).map_or(0, |i| i + 1),
+    }
+}
+
+/// Whether the workspace check goes past the stop asked, which answered `answer`, to the next
+/// one above it: only when the stop holds a `.git` file (`gitfile_at_stop`) and Git found no
+/// repository there, a gitfile naming nothing, which holds no repository and from which Git
+/// never looked above. A `.git` directory that Git cannot read as a repository is a repository
+/// the check cannot read, and is refused, as is every failure other than that answer.
+fn passes_over_stop(answer: Option<GitNoRepository>, gitfile_at_stop: bool) -> bool {
+    answer.is_some() && gitfile_at_stop
 }
 
 /// The packages of the workspace `cfg` whose Lake output [`ensure_no_tracked_lake_output`] reads,
-/// relative to the workspace root: the root package, and each dependency whose directory lies in
-/// the workspace outside its `.lake` (a `path` dependency kept in the workspace's repository).
-/// The packages Lake keeps under the workspace's `.lake` sit in the root's `.lake`, read with it.
-fn workspace_lake_output_roots(cfg: &ProjectConfig) -> Vec<LakeOutputRoot> {
+/// with directories relative to `top`, the top of the repository asked (the workspace's own at
+/// `physical_root`, or one above it): the root package, and each dependency whose directory
+/// lies under `top`, those Lake keeps under the workspace's `.lake` included. A dependency under
+/// `.lake` is read with the root's `.lake` too, but its build directory can lie outside its own
+/// `.lake` and needs its own root. A `path` dependency beside the workspace (`../shared`) in
+/// the same repository is read; one outside `top` is outside every listing. `None` when the
+/// workspace does not lie under `top`.
+fn workspace_lake_output_roots(cfg: &ProjectConfig, physical_root: &Path, top: &Path) -> Option<Vec<LakeOutputRoot>> {
     let physical = |p: &Path| canonicalize_dir_cached(p).unwrap_or_else(|| p.to_path_buf());
-    let root = physical(&cfg.root_pkg.pkg_root);
-    let mut roots = vec![LakeOutputRoot::of_package(PathBuf::new(), &cfg.root_pkg)];
+    let root_dir = physical_root.strip_prefix(top).ok()?.to_path_buf();
+    let mut roots = vec![LakeOutputRoot::of_package(root_dir, &cfg.root_pkg)];
     for dep in &cfg.dep_pkgs {
         let dep_root = physical(&dep.pkg_root);
-        let Ok(rel) = dep_root.strip_prefix(&root) else {
+        let Ok(rel) = dep_root.strip_prefix(top) else {
             continue;
         };
-        let under_lake = rel.iter().next().is_some_and(|p| p.eq_ignore_ascii_case(".lake"));
-        if rel.as_os_str().is_empty() || under_lake || roots.iter().any(|r| r.dir == rel) {
+        if roots.iter().any(|r| r.dir == rel) {
             continue;
         }
         roots.push(LakeOutputRoot::of_package(rel.to_path_buf(), dep));
     }
-    roots
+    Some(roots)
 }
 
 /// The workspace's Git tracks no Lake output ([`tracked_lake_output`]) of the workspace's
@@ -9934,21 +9980,31 @@ fn workspace_lake_output_roots(cfg: &ProjectConfig) -> Vec<LakeOutputRoot> {
 /// text and those sources, and it could hold anything.
 ///
 /// The verdict reads Git's index only, never what Lake has written since, so a fresh checkout and
-/// the same tree after a Lake run get the same answer. Where no `.git` exists in the workspace
-/// root or any directory above it, Git uses no repository there and nothing tracks the
-/// workspace's files, so it passes without running Git. Otherwise it asks Git itself whether a
-/// repository's work tree holds the workspace (`rev-parse --is-inside-work-tree`), not a reading
-/// of the files above it, which takes repositories Git does not use. None with a work tree there
-/// (inside a bare repository or a `.git`) passes. Whether Git found no repository it can use is
+/// the same tree after a Lake run get the same answer, and so does a tree whose tracked output
+/// was deleted from disk. Where no `.git` exists in the workspace root or any directory above it,
+/// Git uses no repository there and nothing tracks the workspace's files, so it passes without
+/// running Git. Everywhere else it needs Trusted Git, and a host where Trusted Git cannot run is
+/// refused, by choice: a pass read from what is on disk instead (no `.lake`, no build directory)
+/// would change after a Lake run for a tracked output deleted from disk, one tracked under
+/// another ASCII case, or one a sparse checkout left out.
+///
+/// It asks Git itself whether a repository's work tree holds the workspace (`rev-parse
+/// --is-inside-work-tree`), not a reading of the files above it, which takes repositories Git
+/// does not use, and lists from that work tree's top (`--show-toplevel`), so a `path` package
+/// beside the workspace in the same repository is read. None with a work tree there (inside a
+/// bare repository or a `.git`) passes. Whether Git found no repository it can use, and how, is
 /// decided at one place for every Git asked here ([`git_found_no_repository`]: Git's fatal exit
-/// with a wording Git gives for that, under Trusted Git's `LC_ALL=C`). Then Git searched without
-/// finding one, or stopped at a `.git` it could not read, a gitfile naming nothing say, and never
-/// looked above it, while a repository
-/// above that point can still have written the workspace's files: the first directory above it
-/// whose `.git` ends Git's search ([`git_search_stops_at`]) is asked from its own top, for the
-/// same packages under the workspace's path there. A repository there that Git cannot read either
-/// passes, the workspace then has no repository Git uses at two levels; one that tracks Lake
-/// output is refused; any other failure is refused. A Git that cannot answer otherwise (one that
+/// with a wording Git gives for that, under Trusted Git's `LC_ALL=C`). Git then either stopped
+/// at a gitfile naming nothing and never looked above it, or searched and found none, stopping at
+/// a filesystem boundary (Trusted Git crosses none) or at `/`. A repository past that point can
+/// still have written the workspace's files, so the directories at and above the workspace
+/// whose `.git` ends Git's search ([`git_search_stops_at`]) are asked, nearest first, each from
+/// its own top, for the same packages: above the gitfile Git stopped at, or from the nearest one
+/// when Git found nothing ([`first_stop_to_ask`]). The first that lists decides; one that tracks
+/// Lake output is refused. A stop whose `.git` is a gitfile naming nothing holds no repository
+/// and the ask goes on above it ([`passes_over_stop`]); any other stop that cannot list is a
+/// repository the gate cannot read, and is refused. With every stop passed over, no repository
+/// Git can read holds the workspace, and it passes. A Git that cannot answer otherwise (one that
 /// doubts the repository's ownership, a corrupt repository) is refused, since what it tracks is
 /// unknown. Lists are read with literal `icase` pathspecs, as a case-insensitive checkout writes
 /// `.LAKE/Config/...` into the directory Lake reads.
@@ -9970,34 +10026,74 @@ fn ensure_no_tracked_lake_output(cfg: &ProjectConfig) -> Result<()> {
     if no_dot_git_above {
         return Ok(());
     }
-    let roots = workspace_lake_output_roots(cfg);
-    let run = |dir: &Path, args: &[std::ffi::OsString]| -> Result<std::process::Output> {
+    let Some(physical_root) = physical_root.as_deref() else {
+        return Err(refuse(
+            "and the gate cannot resolve the workspace's directory to ask its Git; run the command again from a directory that resolves".to_string(),
+        ));
+    };
+    let run = |dir: &Path, args: &[&str]| -> Result<std::process::Output> {
         let mut git = crate::trusted_tools::git(dir)?;
         Ok(git.arg("-C").arg(dir).args(args).output()?)
     };
-    let list = |dir: &Path, prefix: &Path| -> Result<std::process::Output> {
-        let mut args: Vec<std::ffi::OsString> = ["ls-files", "-z", "-s", "--"].map(std::ffi::OsString::from).to_vec();
-        args.extend(roots.iter().flat_map(|r| r.pathspecs(prefix)));
-        run(dir, &args)
-    };
-    let probe = match run(root, &["rev-parse".into(), "--is-inside-work-tree".into()]) {
-        Ok(out) => Some(out),
-        // Trusted Git reads the repository's config before any command, so a gitfile naming
-        // nothing fails there, keeping Git's message and not its status.
-        Err(e) if git_found_no_repository(None, &format!("{e:#}")) => None,
-        Err(e) => {
-            return Err(refuse(format!(
-                "and the gate cannot run Git to read whether a repository tracks it ({e:#}); run the command again with Git available"
-            )))
+    // What the repository whose work tree has its top at `top` tracks of the workspace's
+    // packages there, read from that top, so every path in the list and in the roots is
+    // relative to it.
+    let list = |top: &Path| -> Result<(Vec<LakeOutputRoot>, std::process::Output)> {
+        let roots = workspace_lake_output_roots(cfg, physical_root, top)
+            .ok_or_else(|| anyhow::anyhow!("the workspace does not lie under {}", top.display()))?;
+        let mut git = crate::trusted_tools::git(top)?;
+        git.arg("-C").arg(top).args(["ls-files", "-z", "-s", "--"]);
+        for r in &roots {
+            git.args(r.pathspecs());
         }
+        Ok((roots, git.output()?))
     };
-    // The repository asked, the directory it is asked from, and the workspace's path there.
-    let (who, place, prefix, out) = match probe {
-        Some(probe) if probe.status.success() => {
+    // Refuses the first entry of `out`, a list `who` gave, that is Lake output of a package in
+    // `roots`; `place` is where the remedy's command runs, the list's top.
+    let check = |who: &str, place: &str, roots: &[LakeOutputRoot], out: &std::process::Output| -> Result<()> {
+        for record in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            // `<mode> <object> <stage>\t<path>`, the path relative to the list's top.
+            let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+                return Err(refuse(format!("and {who} listed an entry the gate cannot read; fix what Git reports")));
+            };
+            let mode = std::str::from_utf8(&record[..tab]).ok().and_then(|h| h.split(' ').next()).unwrap_or("");
+            let path = Path::new(std::ffi::OsStr::from_bytes(&record[tab + 1..]));
+            let Some((owner, output)) = roots.iter().find_map(|r| r.classify(path, mode).map(|o| (r, o))) else {
+                continue;
+            };
+            let tracked = path.display();
+            let command = |p: &Path| shell_word(&p.display().to_string()).into_owned();
+            return Err(refuse(match output {
+                TrackedLakeOutput::CompiledConfig(dir) => format!(
+                    "and {who} tracks `{tracked}`, so a commit supplies that cache, not Lake from that text; remove it from the repository (run `git rm -r --cached -- {}` {place}) so Lake makes its own",
+                    command(&owner.dir.join(dir))
+                ),
+                TrackedLakeOutput::CompiledOutput => format!(
+                    "and {who} tracks `{tracked}`, a compiled Lean file or a file Lake keeps beside one, so a commit supplies it, not Lake from the sources; remove it from the repository (run `git rm --cached -- {}` {place}) so Lake builds its own",
+                    command(path)
+                ),
+                TrackedLakeOutput::Link => format!(
+                    "and {who} tracks `{tracked}`, a link or a submodule where Lake keeps its own files, which brings files the index does not list one by one; remove it from the repository (run `git rm --cached -- {}` {place}) so Lake makes its own",
+                    command(path)
+                ),
+            }));
+        }
+        Ok(())
+    };
+    let answer = match run(root, &["rev-parse", "--is-inside-work-tree"]) {
+        Ok(probe) if probe.status.success() => {
             if String::from_utf8_lossy(&probe.stdout).trim() != "true" {
                 return Ok(());
             }
-            let out = list(root, Path::new("")).map_err(|e| {
+            let top = run(root, &["rev-parse", "--show-toplevel"])
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| {
+                    let text = String::from_utf8(out.stdout).ok()?;
+                    fs::canonicalize(text.trim_end_matches(['\n', '\r'])).ok()
+                })
+                .ok_or_else(|| refuse("and the workspace's Git cannot name the top of its work tree; fix what Git reports".to_string()))?;
+            let (roots, out) = list(&top).map_err(|e| {
                 refuse(format!(
                     "and the gate cannot run Git to read what the workspace's repository tracks there ({e:#}); run the command again with Git available"
                 ))
@@ -10008,83 +10104,58 @@ fn ensure_no_tracked_lake_output(cfg: &ProjectConfig) -> Result<()> {
                     String::from_utf8_lossy(&out.stderr).trim()
                 )));
             }
-            ("the workspace's Git".to_string(), "in the workspace".to_string(), PathBuf::new(), out)
+            let place = if top == physical_root {
+                "in the workspace".to_string()
+            } else {
+                format!("in {}", shell_word(&top.display().to_string()))
+            };
+            return check("the workspace's Git", &place, &roots, &out);
         }
-        Some(probe) if !git_found_no_repository(probe.status.code(), &String::from_utf8_lossy(&probe.stderr)) => {
-            return Err(refuse(format!(
-                "and the workspace's Git cannot say whether a repository holds it ({}); fix what Git reports, or run as the repository's owner if Git doubts its ownership",
-                String::from_utf8_lossy(&probe.stderr).trim()
-            )));
-        }
-        _ => {
-            // Git stopped at the first `.git` at or above the workspace; ask the one above it.
-            let Some(physical_root) = physical_root.as_deref() else {
-                return Err(refuse(
-                    "and the gate cannot resolve the workspace's directory to ask the repository above it; run the command again from a directory that resolves".to_string(),
-                ));
-            };
-            let Some(above) = physical_root.ancestors().filter(|d| git_search_stops_at(d)).nth(1) else {
-                return Ok(());
-            };
-            let prefix = physical_root.strip_prefix(above).map(Path::to_path_buf).unwrap_or_default();
-            let out = match list(above, &prefix) {
-                Ok(out) => out,
-                Err(e) if git_found_no_repository(None, &format!("{e:#}")) => return Ok(()),
-                Err(e) => {
-                    return Err(refuse(format!(
-                        "and the gate cannot run Git to read what the repository at {} above the workspace tracks there ({e:#}); run the command again with Git available",
-                        above.display()
-                    )))
-                }
-            };
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if git_found_no_repository(out.status.code(), &stderr) {
-                    return Ok(());
-                }
+        Ok(probe) => match git_found_no_repository(probe.status.code(), &String::from_utf8_lossy(&probe.stderr)) {
+            Some(answer) => answer,
+            None => {
                 return Err(refuse(format!(
-                    "and the repository at {} above the workspace cannot list what it tracks there ({}); fix what Git reports",
-                    above.display(),
-                    stderr.trim()
-                )));
+                    "and the workspace's Git cannot say whether a repository holds it ({}); fix what Git reports, or run as the repository's owner if Git doubts its ownership",
+                    String::from_utf8_lossy(&probe.stderr).trim()
+                )))
             }
-            (
-                format!("the repository at {} above the workspace", above.display()),
-                format!("in {}", shell_word(&above.display().to_string())),
-                prefix,
-                out,
-            )
-        }
+        },
+        // Trusted Git reads the repository's config before any command, so a gitfile naming
+        // nothing fails there, keeping Git's message and not its status.
+        Err(e) => match git_found_no_repository(None, &format!("{e:#}")) {
+            Some(answer) => answer,
+            None => {
+                return Err(refuse(format!(
+                    "and the gate cannot run Git to read whether a repository tracks it ({e:#}); run the command again with Git available"
+                )))
+            }
+        },
     };
-    for record in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        // `<mode> <object> <stage>\t<path>`, the path relative to the directory Git ran in.
-        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
-            return Err(refuse(format!("and {who} listed an entry the gate cannot read; fix what Git reports")));
+    // Git at the workspace found no repository it can use. Ask the repositories above, nearest
+    // first, from their own tops, until one answers.
+    let gitfile_at = |d: &Path| fs::metadata(d.join(".git")).is_ok_and(|m| m.is_file());
+    let stops: Vec<&Path> = physical_root.ancestors().filter(|d| git_search_stops_at(d)).collect();
+    for above in &stops[first_stop_to_ask(&stops, answer, gitfile_at)..] {
+        let who = format!("the repository at {} above the workspace", above.display());
+        let (answered, text) = match list(above) {
+            Ok((roots, out)) if out.status.success() => {
+                return check(&who, &format!("in {}", shell_word(&above.display().to_string())), &roots, &out);
+            }
+            Ok((_, out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                (git_found_no_repository(out.status.code(), &stderr), stderr)
+            }
+            Err(e) => {
+                let text = format!("{e:#}");
+                (git_found_no_repository(None, &text), text)
+            }
         };
-        let mode = std::str::from_utf8(&record[..tab]).ok().and_then(|h| h.split(' ').next()).unwrap_or("");
-        let listed = Path::new(std::ffi::OsStr::from_bytes(&record[tab + 1..]));
-        let Some(path) = strip_prefix_ascii_case(listed, &prefix) else {
+        if passes_over_stop(answered, gitfile_at(above)) {
             continue;
-        };
-        let Some((owner, output)) = roots.iter().find_map(|r| r.classify(path, mode).map(|o| (r, o))) else {
-            continue;
-        };
-        let tracked = path.display();
-        let command = |dir: &Path| shell_word(&prefix.join(dir).display().to_string()).into_owned();
-        return Err(refuse(match output {
-            TrackedLakeOutput::CompiledConfig(dir) => format!(
-                "and {who} tracks `{tracked}`, so a commit supplies that cache, not Lake from that text; remove it from the repository (run `git rm -r --cached -- {}` {place}) so Lake makes its own",
-                command(&owner.dir.join(dir))
-            ),
-            TrackedLakeOutput::CompiledOutput => format!(
-                "and {who} tracks `{tracked}`, a compiled Lean file or a file Lake keeps beside one, so a commit supplies it, not Lake from the sources; remove it from the repository (run `git rm --cached -- {}` {place}) so Lake builds its own",
-                command(path)
-            ),
-            TrackedLakeOutput::Link => format!(
-                "and {who} tracks `{tracked}`, a link or a submodule where Lake keeps its own files, which brings files the index does not list one by one; remove it from the repository (run `git rm --cached -- {}` {place}) so Lake makes its own",
-                command(path)
-            ),
-        }));
+        }
+        return Err(refuse(format!(
+            "and {who} cannot list what it tracks there ({text}); fix what Git reports, or run the command again with Git available"
+        )));
     }
     Ok(())
 }
@@ -18838,33 +18909,78 @@ mod tests {
 
     /// Git's wordings for finding no repository it can use differ by version and by shape. The
     /// one decision both sites of the workspace check use takes each of them at Git's fatal exit,
-    /// with the status or through a wrapper that keeps only the message, and no other failure.
+    /// with the status or through a wrapper that keeps only the message, names which shape it is
+    /// (a gitfile Git stopped at, or a search that found none), and takes no other failure.
     #[test]
     fn git_found_no_repository_reads_each_wording_and_nothing_else() {
         let no_repository = [
-            "fatal: not a git repository (or any of the parent directories): .git\n",
-            "fatal: not a git repository (or any parent up to mount point /tmp)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
-            "fatal: not a git repository: /w/gone\n",
-            "fatal: gitfile does not point to a valid repository\n",
-            "Cannot isolate repository Git filters: fatal: gitfile does not point to a valid repository\n",
-            "FATAL: Not A Git Repository: /w/gone\n",
+            ("fatal: not a git repository (or any of the parent directories): .git\n", GitNoRepository::FoundNothing),
+            (
+                "fatal: not a git repository (or any parent up to mount point /dev)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+                GitNoRepository::FoundNothing,
+            ),
+            ("fatal: not a git repository: /w/gone\n", GitNoRepository::StoppedAtGitfile),
+            ("fatal: gitfile does not point to a valid repository\n", GitNoRepository::StoppedAtGitfile),
+            (
+                "Cannot isolate repository Git filters: fatal: gitfile does not point to a valid repository\n",
+                GitNoRepository::StoppedAtGitfile,
+            ),
+            ("FATAL: Not A Git Repository: /w/gone\n", GitNoRepository::StoppedAtGitfile),
         ];
-        for text in no_repository {
-            assert!(git_found_no_repository(Some(128), text), "{text}");
-            assert!(git_found_no_repository(None, text), "{text}");
-            assert!(!git_found_no_repository(Some(1), text), "another exit status is another failure: {text}");
+        for (text, shape) in no_repository {
+            assert_eq!(git_found_no_repository(Some(128), text), Some(shape), "{text}");
+            assert_eq!(git_found_no_repository(None, text), Some(shape), "{text}");
+            assert_eq!(git_found_no_repository(Some(1), text), None, "another exit status is another failure: {text}");
         }
         let other = [
             "fatal: detected dubious ownership in repository at '/w'\n",
             "fatal: invalid gitfile format: /w/.git\n",
             "error: object file .git/objects/ab/cd is empty\nfatal: loose object abcd is corrupt\n",
             "not a git repository\n",
+            "fatal: not a git repository\n",
+            "not a git repository: /w/gone\n",
+            "not a git repository (or any of the parent directories): .git\n",
             "",
         ];
         for text in other {
-            assert!(!git_found_no_repository(Some(128), text), "{text}");
-            assert!(!git_found_no_repository(None, text), "{text}");
+            assert_eq!(git_found_no_repository(Some(128), text), None, "{text}");
+            assert_eq!(git_found_no_repository(None, text), None, "{text}");
         }
+    }
+
+    /// Where the workspace check asks after Git found no repository at the workspace, and when it
+    /// goes on past a stop. A gitfile naming nothing at the workspace: the one repository above
+    /// it is asked. Git that found nothing (a filesystem boundary between the workspace and the
+    /// one repository above): that nearest repository is asked, not skipped. A stop holding a
+    /// gitfile that names nothing is passed over; a `.git` directory Git cannot read, or any other
+    /// failure, is not.
+    #[test]
+    fn workspace_check_asks_the_repository_git_did_not_read() {
+        let ws = Path::new("/w/r/ws");
+        let repo = Path::new("/w/r");
+        let gitfile_at = |d: &Path| d == ws;
+        // The workspace's `.git` is a gitfile naming nothing; one repository above.
+        let stops = [ws, repo];
+        assert_eq!(&stops[first_stop_to_ask(&stops, GitNoRepository::StoppedAtGitfile, gitfile_at)..], &[repo]);
+        // Git found nothing up to a filesystem boundary below the one repository above.
+        let stops = [repo];
+        assert_eq!(&stops[first_stop_to_ask(&stops, GitNoRepository::FoundNothing, gitfile_at)..], &[repo]);
+        // A `.git` directory Git searched past, below the gitfile it stopped at, is skipped with
+        // that gitfile.
+        let (below, gitfile) = (Path::new("/w/r/g/m"), Path::new("/w/r/g"));
+        let stops = [below, gitfile, repo];
+        let first = first_stop_to_ask(&stops, GitNoRepository::StoppedAtGitfile, |d: &Path| d == gitfile);
+        assert_eq!(&stops[first..], &[repo]);
+        // No stop at all: nothing to ask.
+        let none: [&Path; 0] = [];
+        assert_eq!(first_stop_to_ask(&none, GitNoRepository::FoundNothing, gitfile_at), 0);
+        // Going on past a stop.
+        assert!(passes_over_stop(Some(GitNoRepository::StoppedAtGitfile), true));
+        assert!(passes_over_stop(Some(GitNoRepository::FoundNothing), true));
+        assert!(!passes_over_stop(Some(GitNoRepository::FoundNothing), false), "a `.git` directory Git cannot read is refused");
+        assert!(!passes_over_stop(Some(GitNoRepository::StoppedAtGitfile), false));
+        assert!(!passes_over_stop(None, true), "any other failure is refused");
+        assert!(!passes_over_stop(None, false));
     }
 
     /// The workspace check's verdict reads Git's index, not what Lake has written, so a fresh
@@ -18872,7 +18988,8 @@ mod tests {
     /// With nothing tracked, the workspace passes with Lake's compiled-config cache absent and
     /// present. A tracked build product is refused with it absent and present: in `.lake` for a
     /// `lakefile.lean`, and for a `lakefile.toml` in a build directory outside `.lake`, with no
-    /// `.lake` on disk at all.
+    /// `.lake` on disk at all. It stays refused once deleted from disk, `.lake` and the build
+    /// directory with it, before and after a Lake run: the index decides, not the disk.
     #[test]
     fn tracked_lake_output_verdict_is_the_same_before_and_after_lake_runs() -> Result<()> {
         let _env_lock = crate::pack::tests::env_test_lock()
@@ -18968,6 +19085,17 @@ mod tests {
                     && before.contains(&format!("git rm --cached -- {output}")),
                 "{format}: {before}"
             );
+            // The tracked output deleted from disk, with no `.lake` and no build directory left:
+            // the index still tracks it, so the verdict stays, before and after a Lake run.
+            for dir in [lake.clone(), fx.proj.join(build_dir)] {
+                if dir.exists() {
+                    fs::remove_dir_all(&dir)?;
+                }
+            }
+            assert!(!file.exists() && !lake.exists(), "control: nothing of it on disk");
+            assert_eq!(verdict().as_deref(), Some(before.as_str()), "{format}: a tracked output deleted from disk is still refused");
+            after_lake_ran()?;
+            assert_eq!(verdict().as_deref(), Some(before.as_str()), "{format}: and after Lake ran");
         }
         Ok(())
     }
@@ -18975,7 +19103,8 @@ mod tests {
     /// A workspace whose own `.git` names nothing (Git stops there and never looks above it) in
     /// a repository that tracks the workspace's Lake output: that repository is asked, from its
     /// own top, and the workspace is refused with the command to run there. With nothing tracked
-    /// it passes, and so it does when the repository above cannot be read either.
+    /// it passes. A repository above that Git cannot read is refused; one whose `.git` is a gitfile
+    /// naming nothing too holds no repository, and the workspace passes.
     #[test]
     fn tracked_lake_output_check_asks_the_repository_above_a_gitfile_naming_nothing() -> Result<()> {
         let _env_lock = crate::pack::tests::env_test_lock()
@@ -19024,16 +19153,161 @@ mod tests {
             Ok(()) => panic!("Lake output the repository above tracks must be refused"),
             Err(e) => format!("{e:#}"),
         };
+        // The list is read from the repository's own top, so the entry and the command name the
+        // path as that index spells it.
         assert!(
-            err.contains(&format!("the repository at {} above the workspace tracks `{output}`", above.display()))
+            err.contains(&format!("the repository at {} above the workspace tracks `proj/{output}`", above.display()))
                 && err.contains(&format!("git rm --cached -- proj/{output}")),
             "{err}"
         );
+
+        // A repository above that Git cannot read (a format this Git does not know) is refused,
+        // not passed over.
+        let config = fx.root.join(".git/config").display().to_string();
+        git_above(&["config", "--file", &config, "core.repositoryformatversion", "99"])?;
+        let err = match ensure_no_tracked_lake_output(&cfg) {
+            Ok(()) => panic!("a repository above the gate cannot read must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains(&format!("the repository at {} above the workspace cannot list", above.display())), "{err}");
+        git_above(&["config", "--file", &config, "core.repositoryformatversion", "0"])?;
 
         // The repository above names nothing either: no repository Git reads holds the workspace.
         fs::rename(fx.root.join(".git"), fx.root.join("above.git"))?;
         fs::write(fx.root.join(".git"), format!("gitdir: {}\n", fx.root.join("gone-too").display()))?;
         ensure_no_tracked_lake_output(&cfg).context("a workspace with no repository Git reads at two levels passes")?;
+        Ok(())
+    }
+
+    /// A `path` package beside the workspace in the same repository (`../shared`), which Lake
+    /// builds in place: the workspace check lists from the repository's top and refuses Lake
+    /// output tracked there, with the command to run at that top. Nothing tracked passes.
+    #[test]
+    fn tracked_lake_output_check_reads_a_path_package_beside_the_workspace() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("beside")?;
+        fx.apply_env(&env_guard);
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&fx.root)? else {
+            return Ok(());
+        };
+        // Restored on exit, so the Git this cell picks does not reach later tests.
+        let git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
+        if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+            git_guard.set("TURBO_LEAN_GIT", &git_bin);
+        }
+        let git_top = |args: &[&str]| -> Result<()> {
+            let out = Command::new(&git_bin)
+                .arg("-C")
+                .arg(&fx.root)
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(())
+        };
+        let shared = fx.root.join("shared");
+        fs::create_dir_all(&shared)?;
+        fs::copy(fx.proj.join("lean-toolchain"), shared.join("lean-toolchain"))?;
+        fs::write(shared.join("lakefile.toml"), "name = \"shared\"\n[[lean_lib]]\nname = \"Shared\"\n")?;
+        fs::write(shared.join("Shared.lean"), "def shared : Nat := 1\n")?;
+        fs::write(
+            fx.proj.join("lake-manifest.json"),
+            r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "shared", "manifestFile": "lake-manifest.json", "inherited": false, "dir": "../shared", "configFile": "lakefile.toml"}]}"#,
+        )?;
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_impl(&fx.proj, false, true)?;
+        let shared = shared.canonicalize()?;
+        assert!(
+            cfg.dep_pkgs.iter().any(|p| p.pkg_root == shared),
+            "control: the resolve reads the package beside the workspace"
+        );
+        git_top(&["init", "-q"])?;
+        ensure_no_tracked_lake_output(&cfg).context("nothing tracked passes")?;
+
+        let output = "shared/.lake/build/lib/lean/Shared.olean";
+        let file = fx.root.join(output);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(&file, b"compiled")?;
+        git_top(&["add", "-f", "--", output])?;
+        let err = match ensure_no_tracked_lake_output(&cfg) {
+            Ok(()) => panic!("Lake output of a package beside the workspace must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        let top = fx.root.canonicalize()?;
+        assert!(
+            err.contains(&format!("the workspace's Git tracks `{output}`"))
+                && err.contains(&format!("git rm --cached -- {output}` in {}", top.display())),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    /// A package the workspace vendors under `.lake/packages` whose build directory lies outside
+    /// its own `.lake`: a tracked link there points Lake at outputs the commit put elsewhere in the
+    /// tree, and is refused through that package's own root. The same tree without the link
+    /// passes, since those outputs lie in no package's Lake output.
+    #[test]
+    fn tracked_lake_output_check_reads_a_vendored_package_build_directory() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("vendored-build")?;
+        fx.apply_env(&env_guard);
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&fx.proj)? else {
+            return Ok(());
+        };
+        // Restored on exit, so the Git this cell picks does not reach later tests.
+        let git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
+        if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+            git_guard.set("TURBO_LEAN_GIT", &git_bin);
+        }
+        let git = |args: &[&str]| -> Result<()> {
+            let out = Command::new(&git_bin)
+                .arg("-C")
+                .arg(&fx.proj)
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(())
+        };
+        let vend = fx.proj.join(".lake/packages/vend");
+        fs::create_dir_all(&vend)?;
+        fs::copy(fx.proj.join("lean-toolchain"), vend.join("lean-toolchain"))?;
+        fs::write(vend.join("lakefile.toml"), "name = \"vend\"\nbuildDir = \"build\"\n[[lean_lib]]\nname = \"Vend\"\n")?;
+        fs::write(vend.join("Vend.lean"), "def vend : Nat := 1\n")?;
+        fs::write(
+            fx.proj.join("lake-manifest.json"),
+            r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "vend", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/vend", "configFile": "lakefile.toml"}]}"#,
+        )?;
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_impl(&fx.proj, false, true)?;
+        assert!(
+            cfg.dep_pkgs.iter().any(|p| p.name == "vend" && p.build_dir == Path::new("build")),
+            "control: the vendored package's build directory lies outside its `.lake`"
+        );
+        git(&["init", "-q"])?;
+        let prebuilt = fx.proj.join("prebuilt/lib/lean");
+        fs::create_dir_all(&prebuilt)?;
+        fs::write(prebuilt.join("Vend.olean"), b"compiled")?;
+        git(&["add", "-f", "--", "prebuilt/lib/lean/Vend.olean"])?;
+        ensure_no_tracked_lake_output(&cfg).context("outputs in no package's Lake output pass")?;
+
+        std::os::unix::fs::symlink("../../../prebuilt", vend.join("build"))?;
+        git(&["add", "-f", "--", ".lake/packages/vend/build"])?;
+        let err = match ensure_no_tracked_lake_output(&cfg) {
+            Ok(()) => panic!("a link at a vendored package's build directory must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("tracks `.lake/packages/vend/build`, a link or a submodule"), "{err}");
         Ok(())
     }
 
