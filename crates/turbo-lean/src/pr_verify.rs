@@ -6275,7 +6275,8 @@ fn materialize_statement_tree(
             );
         }
         let dep = dep_spec.and_then(|spec| spec.dep).or(dep_config.as_ref());
-        // A gitlink that passes is left out of the snapshot and recorded with its pinned commit.
+        // A gitlink that passes is left out of the snapshot and put, with its pinned commit, in
+        // the map this function returns. The dependency seeds that defer gitlinks drop that map.
         for (rel, oid) in &deferred_gitlinks {
             anyhow::ensure!(
                 !statement_gitlink_blocks(rel, pkg_prefix, dep),
@@ -7164,11 +7165,13 @@ fn seed_base_statement_dependencies(
         let local_cand = head_project.join(rel);
         // A manifest subDir names a Lake package, not the root of its Git tree.
         // Clone the entire pin, including sibling inputs used by native recipes.
-        // A submodule outside the package still fails the seed. An absolute,
-        // escaping or dangling symlink fails it when the build can reach it
-        // (`statement_symlink_blocks`): under the package when it touches the
-        // build, and anywhere in the repository when the package has native
-        // inputs; any other such link is left out of the snapshot.
+        // A submodule gitlink, or an absolute, escaping or dangling symlink, fails
+        // the seed only where the build can reach it (`statement_gitlink_blocks`,
+        // `statement_symlink_blocks`): under the package when it touches a Lean or
+        // Lake input (a symlink also when it touches the build), and anywhere in the
+        // repository when the package has native inputs. Any other is left out of
+        // the snapshot, and the gitlinks map the materialization returns is dropped
+        // here.
         let clone_pin = |source: &Path| -> Result<()> {
             let out = crate::trusted_tools::git_with(base_project, &[source])?
                 .env("GIT_ALLOW_PROTOCOL", "file")
@@ -32918,7 +32921,8 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
 
     /// A `subDir` dependency's snapshot judges a submodule gitlink outside its package as it
     /// judges a symlink there. A pure-Lean package builds from its own directory, so a monorepo's
-    /// submodule elsewhere in the repository is left out, recorded with its pinned commit, and
+    /// submodule elsewhere in the repository is left out, returned with its pinned commit in the
+    /// gitlinks map the materialization gives back (the seed itself drops that map), and
     /// the seed goes on. A gitlink inside the package's module tree is still refused, and a
     /// package with native inputs, whose recipe may read any file of its checkout, still refuses
     /// one anywhere.
@@ -32989,7 +32993,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             assert_eq!(
                 gitlinks,
                 BTreeMap::from([(PathBuf::from("vendor/sub"), oid.clone())]),
-                "the left-out gitlink is recorded with its pinned commit"
+                "the left-out gitlink is in the returned map with its pinned commit"
             );
 
             // `PlainLib/sub` is inside the library's module tree, read relative to the package.
