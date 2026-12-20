@@ -6041,14 +6041,12 @@ pub(super) fn check_single_decl(
             // The publishes below ride this key's lease. A degrade-marked key's acquire
             // answers VerifyOnly, so no lease exists for one, and `degraded` (the CAS
             // path's fail-closed binding above: the split flag or that same marker) skips
-            // the publish. `wrote` records whether a lease-backed write landed, and the
-            // summary after it reads that, so it reports what happened.
+            // the publish. `wrote` records whether a lease-backed write landed, as the
+            // store answers it on both branches, and the summary after it reads that, so it
+            // reports what happened.
             let wrote = if inflight_tx_open {
                 match &lease_opt {
-                    Some(lease) => {
-                        store.commit_inflight_publish_for_lease(lease)?;
-                        true
-                    }
+                    Some(lease) => store.commit_inflight_publish_for_lease(lease)?,
                     // The staged batch opens only on an unmarked key, which leads, so a
                     // batch with no lease to commit it is dropped as the reply-failure
                     // path above drops one.

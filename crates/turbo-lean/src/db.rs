@@ -3212,9 +3212,11 @@ impl TurboStore {
         Ok(InflightBegin::Staged)
     }
 
-    fn commit_inflight_publish_inner(&self, lease_action_key: Option<&str>) -> Result<()> {
+    /// Commits the staged batch and answers whether the lease's own row was written
+    /// (always false with no lease). Nothing staged writes nothing.
+    fn commit_inflight_publish_inner(&self, lease_action_key: Option<&str>) -> Result<bool> {
         let Some(staged) = self.inflight_staged_shards.borrow_mut().take() else {
-            return Ok(());
+            return Ok(false);
         };
         // A lease commits only a batch that holds its own key: the waiters sealed, the hit
         // credit and the `.done` below all name the lease's key, so a batch staged for
@@ -3245,6 +3247,9 @@ impl TurboStore {
             .map(|ak| self.seal_singleflight_waiters(ak))
             .unwrap_or(0);
         let mut lease_done_entry: Option<(String, BlobEntry)> = None;
+        // Whether the upsert wrote the lease's own row: an untrusted batch never replaces a
+        // trusted row, so a matching key alone does not say it landed.
+        let mut lease_row_written = false;
 
         let commit_now = now_unix().max(staged.now);
         let res = (|| -> Result<()> {
@@ -3322,6 +3327,7 @@ impl TurboStore {
                 if updated > 0 {
                     del_out.execute(params![row.action_key])?;
                     ins_out.execute(params![row.action_key, rel_path, row.blob_hash])?;
+                    lease_row_written |= lease_action_key == Some(row.action_key.as_str());
                     if staged.trust_domain == "trusted"
                         && lease_action_key == Some(row.action_key.as_str())
                     {
@@ -3352,18 +3358,20 @@ impl TurboStore {
         if let Some((ak, entry)) = lease_done_entry {
             self.write_singleflight_done(&ak, &[entry])?;
         }
-        Ok(())
+        Ok(lease_row_written)
     }
 
     pub fn commit_inflight_publish(&self) -> Result<()> {
-        self.commit_inflight_publish_inner(None)
+        self.commit_inflight_publish_inner(None).map(|_| ())
     }
 
     /// Commits the staged theorem-shard batch for `lease`'s singleflight: the waiters it
     /// seals, the hit count it credits and the `.done` it writes all name the LEASE's key,
     /// so the call cannot complete another key's singleflight. A batch with no row under
     /// the lease's key is refused before anything is sealed, and its staging is dropped.
-    pub fn commit_inflight_publish_for_lease(&self, lease: &SingleflightLease) -> Result<()> {
+    /// Answers whether the lease's own row was written: false when nothing was staged, or
+    /// when the upsert kept a trusted row an untrusted batch could not replace.
+    pub fn commit_inflight_publish_for_lease(&self, lease: &SingleflightLease) -> Result<bool> {
         self.commit_inflight_publish_inner(Some(lease.action_key()))
     }
 
@@ -11470,6 +11478,50 @@ mod tests {
         assert!(store.has_cached_action_readonly("staged_key_b", "trusted")?, "control: its own lease commits it");
         assert!(!locks.join("staged_key_b.waiters").exists(), "control: the commit seals its own key's waiters");
         assert!(locks.join("staged_key_b.done").exists(), "control: and writes its `.done`");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The lease commit answers whether the lease's own row was written, so its caller
+    /// reports what landed instead of assuming it. A trusted batch writes the row (true).
+    /// An untrusted batch over that trusted row writes nothing, because the upsert never
+    /// lets an untrusted run replace a trusted row (false). A commit with nothing staged
+    /// writes nothing (false). The trusted row standing at the end is the control that the
+    /// false cells read a real store.
+    #[test]
+    fn commit_for_lease_answers_whether_the_lease_row_was_written() -> Result<()> {
+        let (dir, store) = tmp_store("inflight_lease_wrote")?;
+        let toolchain = "leanprover/lean4:v4.36.0";
+        let lease = |key: &str| -> Result<SingleflightLease> {
+            Ok(SingleflightLease {
+                unit_stage: None,
+                action_key: key.to_string(),
+                toolchain: toolchain.into(),
+                kind: "theorem_shard".into(),
+                lock_file: File::create(dir.join(format!("{key}.lease_handle")))?,
+            })
+        };
+        let items = vec![(
+            "lease_row_key".to_string(),
+            "thm_lease_row".to_string(),
+            b"{\"decl\":\"thm_lease_row\",\"ok\":true}".to_vec(),
+            2i64,
+        )];
+        assert_eq!(store.begin_inflight_publish_theorem_shards(toolchain, "trusted", &items)?, InflightBegin::Staged);
+        assert!(
+            store.commit_inflight_publish_for_lease(&lease("lease_row_key")?)?,
+            "a trusted batch writes the lease's row"
+        );
+        assert_eq!(store.begin_inflight_publish_theorem_shards(toolchain, "untrusted", &items)?, InflightBegin::Staged);
+        assert!(
+            !store.commit_inflight_publish_for_lease(&lease("lease_row_key")?)?,
+            "an untrusted batch cannot replace the trusted row, so the lease's row was not written"
+        );
+        assert!(
+            !store.commit_inflight_publish_for_lease(&lease("lease_row_key")?)?,
+            "a commit with nothing staged writes nothing"
+        );
+        assert!(store.has_cached_action_readonly("lease_row_key", "trusted")?, "control: the trusted row stands");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
