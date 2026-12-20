@@ -17959,6 +17959,83 @@ root = "Spoof"
         Ok(())
     }
 
+    /// The guard-level pair, read through `statement_lake_command` itself, the fallback
+    /// direction: a root config the static model cannot represent (an unknown TOML key, which
+    /// carries the `UnmodeledLakeConfig` marker) warns and still builds the trusted stock-lake
+    /// command, since Lake loads that workspace itself. An unfetched manifest entry is not this
+    /// case: the resolve skips it, and the command over it is pinned by
+    /// `trusted_stock_lake_fails_closed_at_fetch_for_an_unfetched_required_dependency`.
+    #[test]
+    fn trusted_stock_lake_guard_runs_over_a_config_the_model_cannot_represent() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Set, the strict toolchain switch fails the resolve at the toolchain, before the
+        // lakefile model runs, so the control below would read the wrong refusal.
+        let _strict = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_STRICT_TOOLCHAIN");
+        let dir = fixture_root.join(format!("guard_unmodeled_config_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\nzzz_unknown_key = 1\n")?;
+        let err = crate::module_builder::resolve_project_config(&dir)
+            .expect_err("control: the unknown key refuses the resolve");
+        assert!(
+            err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_some(),
+            "control: the refusal carries the can't-model marker: {err:#}"
+        );
+        // The command resolves the toolchain's executables before the guard runs.
+        if !crate::pack::tests::skip_unless_toolchain(&dir) {
+            return Ok(());
+        }
+        if let Err(e) = statement_lake_command(&dir, false) {
+            panic!("a config the model cannot represent must take the warn-and-run fallback: {e:#}");
+        }
+        Ok(())
+    }
+
+    /// The guard-level pair, the fatal direction: a lakefile.lean that fails at the read,
+    /// before the lexical guard sees a byte (invalid UTF-8 here), is an unclassified error, not
+    /// a can't-model case, so the trusted stock-lake command is refused with the resolve's own
+    /// cause under the guard's context instead of running Lake over a config nobody read.
+    #[test]
+    fn trusted_stock_lake_guard_stays_fatal_over_a_lakefile_it_cannot_read() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _strict = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_STRICT_TOOLCHAIN");
+        let dir = fixture_root.join(format!("guard_unreadable_lakefile_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+        fs::write(
+            dir.join("lakefile.lean"),
+            b"import Lake\nopen Lake DSL\npackage app\n-- \xff\n",
+        )?;
+        let err = crate::module_builder::resolve_project_config(&dir)
+            .expect_err("control: a lakefile that is not UTF-8 refuses the resolve");
+        assert!(
+            err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_none(),
+            "control: a read failure carries no can't-model marker: {err:#}"
+        );
+        let cause = format!("{err:#}");
+        if !crate::pack::tests::skip_unless_toolchain(&dir) {
+            return Ok(());
+        }
+        let text = match statement_lake_command(&dir, false) {
+            Ok(_) => panic!("trusted stock lake must refuse a lakefile the resolve could not read"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            text.contains("resolving the project config for the trusted stock-lake guard")
+                && text.contains(&cause),
+            "the refusal must carry the guard's context over the resolve's own cause: {text}"
+        );
+        Ok(())
+    }
+
     /// A property pin, not a red-first proof of a fix: nothing is being fixed, the property
     /// already holds, and this cell keeps it. When a change bumps a Git dependency (the base
     /// manifest pins A, the head pins B), base seeding writes the dependency into the base
