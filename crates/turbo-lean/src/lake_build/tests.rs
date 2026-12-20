@@ -2224,9 +2224,11 @@ mod check_ownership {
     }
 
     /// The degrade reason spellings are wire and store format, so they are pinned here as
-    /// hand-written literals, never read back from the enum or the array: adding or
-    /// renaming a variant fails this test until a human extends the list on purpose. The
-    /// unknown reason is not mintable, and a segment parse is exact.
+    /// hand-written literals, never read back from the enum or the array: renaming a
+    /// variant, or adding one to `ALL`, fails this test until a human extends the list on
+    /// purpose. A variant left out of `ALL` is not caught here; it parses as unknown, which
+    /// still reads as degraded. The unknown reason is not mintable, and a segment parse is
+    /// exact.
     #[test]
     fn degrade_reason_spellings_are_wire_format() {
         let wire = [

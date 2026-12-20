@@ -728,14 +728,15 @@ pub(crate) fn key_carries_degrade(key: &str) -> bool {
 
 /// The reasons a degrade marker can carry, as a closed type: those `invalid_search_dirs_key`
 /// mints, and the interface walk's own undecoded-imports entry
-/// (`undecoded_olean_imports_entry`). A new degrade arm cannot exist without adding a variant,
-/// `as_str` cannot compile without the variant's
-/// spelling (the match is exhaustive), and the reason parse's allowlist derives from
-/// `ALL`, so membership is compiler-enforced end to end. What the compiler cannot know is
-/// the store's bytes: every spelling is wire and store format (persisted keys and stderr
-/// lines already carry it) and stderr surface, so treat each as frozen. The drift test
-/// pins the spellings against a hand-written literal list, which makes changing or adding
-/// one a deliberate act.
+/// (`undecoded_olean_imports_entry`). A new degrade arm cannot mint a reason without adding a
+/// variant, and `as_str` cannot compile without the variant's spelling (the match is
+/// exhaustive). `ALL` is a hand list the compiler does not check against the variants: the
+/// reason parse reads only its members, so a variant left out of it parses as unknown,
+/// which still reads as degraded, never as healthy. What the compiler cannot know is the
+/// store's bytes: every spelling is wire and store format (persisted keys and stderr lines
+/// already carry it) and stderr surface, so treat each as frozen. The drift test pins
+/// `ALL`'s spellings against a hand-written literal list, which makes changing one, or
+/// adding one to `ALL`, a deliberate act.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DegradeReason {
     /// Every failure of the caller's own `LEAN_PATH` read (`caller_lean_path_utf8`), which
