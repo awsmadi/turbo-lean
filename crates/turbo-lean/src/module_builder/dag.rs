@@ -9697,7 +9697,11 @@ pub(crate) fn offline_lake_packages_dirs(root: &Path, config_packages_dir: &Path
 /// so the guard cannot see one. And Lake's build-cache downloads, which do not go through Git and
 /// bring build outputs, not a config: at Lake 4.37, from three sources (a package's GitHub
 /// release build, a Reservoir build archive, and an artifact cache a package names with
-/// `downloadCacheService`). And the trusted stock-lake arm's warn-and-run fallback for a config
+/// `downloadCacheService`). And a package's compiled config, which Lake caches under the
+/// workspace's `.lake/config/<package index>/` and imports in place of the config text when the
+/// cache's trace matches that text and the toolchain (Lake 4.37, `importConfigFile`): the gate
+/// reads the text, never the compiled form, so a compiled config Lake did not make from that
+/// text is one the gate never read. And the trusted stock-lake arm's warn-and-run fallback for a config
 /// the static model cannot represent, which runs none of these checks. Its one production caller
 /// is `pr-verify`'s statement build (`ci-verify` builds no statement with stock Lake), and no
 /// `pr-verify` route reaches it with such a config, since `pr-verify` resolves the head workspace
@@ -10015,6 +10019,13 @@ fn path_entry_copies(entry: &serde_json::Value) -> std::result::Result<bool, ()>
 /// ([`non_lake_tree_digest`], leaving out `.lake`, `.git` and the build directory, where Lake
 /// keeps its own outputs), not by path. A copy holding another tree (one made before `dir`
 /// changed included), and a path there that cannot be compared, count as elsewhere.
+///
+/// Leaving `.lake` out leaves out no config Lake loads: Lake 4.35 to 4.37 keep a
+/// `lakefile.lean` package's compiled config under the workspace's `.lake/config/<package
+/// index>/` (`LoadConfig.configDir` is built from the workspace directory), never in the
+/// package's own `.lake`. What Lake takes from the copy's build directory, outputs whose trace
+/// matches the inputs Lake hashes, it takes the same way from the read directory's own: build
+/// outputs, not a config, which the guard reads for no package.
 fn copied_path_entry_loads_elsewhere(cfg: &ProjectConfig, packages_dir: &Path, dir_name: &str, dir: &Path) -> bool {
     let copy = packages_dir.join(dir_name);
     match fs::symlink_metadata(&copy) {
@@ -17805,7 +17816,8 @@ mod tests {
 
     /// The copy Lake makes of a `path` entry that sets `copy`, on its first run, is the tree the
     /// resolve read, so the trusted stock-lake guard passes it on every later run, with Lake's
-    /// build outputs in the copy's `.lake` and under an override that sets `copy` too; and the
+    /// build outputs in the copy's `.lake`, beside a compiled config there that Lake never reads,
+    /// and under an override that sets `copy` too; and the
     /// whole trusted resolve, whose materialization query runs the same check, succeeds over it.
     /// Once the read directory changes, the copy Lake would load as it stands is stale, and the
     /// guard refuses it.
@@ -17855,6 +17867,11 @@ mod tests {
             fs::write(copy.join(name), body)?;
         }
         fs::write(copy.join(".lake/build/lib/Vendored.olean"), b"built by Lake")?;
+        // Lake keeps compiled configs under the workspace's `.lake/config/`, so one in the copy's
+        // own `.lake` is never read
+        // (`lake_reads_a_dependencys_compiled_config_from_the_workspace_never_its_own_lake_dir`).
+        fs::write(copy.join(".lake/lakefile.olean"), b"never read")?;
+        fs::write(copy.join(".lake/lakefile.olean.trace"), b"{}")?;
         ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
         fs::write(
             fx.proj.join(LAKE_PACKAGE_OVERRIDES_FILE),
@@ -17874,6 +17891,132 @@ mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(err.contains("`vendored`") && err.contains("from its copy") && err.contains("another tree"), "{err}");
+        Ok(())
+    }
+
+    /// The Lake fact the copy check's tree compare rests on when it leaves a package's own `.lake`
+    /// out: Lake keeps a `lakefile.lean` package's compiled config under the workspace's
+    /// `.lake/config/<package index>/` (`LoadConfig.configDir` is built from the workspace
+    /// directory) and never reads one from the package's own `.lake`. A compiled config with
+    /// garbage in place of its module, beside the trace Lake wrote for it, changes nothing in the
+    /// package's own `.lake`; in the workspace's directory it stops the build, since Lake imports
+    /// it in place of the config text the trace matches. That second leg is the control that the
+    /// first could see an import, and it shows the workspace's cache is what the guard names as
+    /// outside it. It runs the pinned toolchain's `lake` by path with a cleared environment, as
+    /// `lake_builds_a_lean_config_dependency_without_writes_outside_its_build_dir` does, and says
+    /// so and passes when that toolchain is not installed or its `lake` cannot be spawned.
+    #[cfg(unix)]
+    #[test]
+    fn lake_reads_a_dependencys_compiled_config_from_the_workspace_never_its_own_lake_dir() -> Result<()> {
+        let toolchain = include_str!("../../../../lean/lean-toolchain");
+        let tc_dir_name = toolchain.trim().replace('/', "--").replace(':', "---");
+        // The environment is read under the lock and released before the builds: the child's
+        // environment is built from these values alone.
+        let (base, tc_bin, path) = {
+            let _guard = crate::pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let elan_roots = [
+                std::env::var_os("ELAN_HOME").map(PathBuf::from),
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")),
+            ];
+            let tc_bin = elan_roots
+                .into_iter()
+                .flatten()
+                .map(|root| root.join("toolchains").join(&tc_dir_name).join("bin"))
+                .find(|bin| bin.join("lake").is_file() && bin.join("lean").is_file());
+            let base = std::env::temp_dir().join(format!(
+                "turbo_lean_config_place_{}_{}",
+                std::process::id(),
+                crate::pack::next_tmp_id()
+            ));
+            (base, tc_bin, std::env::var_os("PATH").unwrap_or_default())
+        };
+        let Some(tc_bin) = tc_bin else {
+            eprintln!(
+                "skipping: toolchain `{}` is not installed under ELAN_HOME or $HOME/.elan",
+                toolchain.trim()
+            );
+            return Ok(());
+        };
+        let mut child_path = vec![tc_bin.clone()];
+        child_path.extend(std::env::split_paths(&path));
+        let child_path = std::env::join_paths(child_path)?;
+        let _ = fs::remove_dir_all(&base);
+        let _cleanup = crate::pack::tests::RemoveOnDrop(base.clone());
+        let ws = base.join("ws");
+        let dep = ws.join("vendor/dep");
+        fs::create_dir_all(&dep)?;
+        for (path, body) in [
+            (ws.join("lean-toolchain"), toolchain),
+            (
+                ws.join("lakefile.toml"),
+                "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n[[lean_lib]]\nname = \"App\"\n",
+            ),
+            (ws.join("App.lean"), "import Dep\ndef app : Nat := dep + 1\n"),
+            (dep.join("lean-toolchain"), toolchain),
+            (
+                dep.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage dep\n@[default_target]\nlean_lib Dep\n",
+            ),
+            (dep.join("Dep.lean"), "def dep : Nat := 1\n"),
+        ] {
+            fs::write(path, body)?;
+        }
+        let lake_build = || {
+            Command::new(tc_bin.join("lake"))
+                .arg("build")
+                .current_dir(&ws)
+                .env_clear()
+                .env("PATH", &child_path)
+                .output()
+        };
+        let shown = |out: &std::process::Output| {
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+        };
+        let first = match lake_build() {
+            Ok(out) => out,
+            Err(e) => {
+                eprintln!("skipping: `{}` could not be spawned: {e}", tc_bin.join("lake").display());
+                return Ok(());
+            }
+        };
+        anyhow::ensure!(first.status.success(), "lake build: {}", shown(&first));
+        // The one `lakefile.lean` package's compiled config, which the build cached in the
+        // workspace beside the trace Lake checks it by.
+        let config_dir = ws.join(".lake/config");
+        let mut slots = Vec::new();
+        for entry in fs::read_dir(&config_dir)? {
+            let slot = entry?.path();
+            if slot.join("lakefile.olean").is_file() {
+                slots.push(slot);
+            }
+        }
+        assert_eq!(slots.len(), 1, "control: the dependency's compiled config is cached in the workspace: {slots:?}");
+        let slot = slots.remove(0);
+        assert!(slot.join("lakefile.olean.trace").is_file(), "control: Lake wrote the trace beside it");
+        // The same pair in the dependency's own `.lake`, garbage in place of the module, and
+        // none in the workspace: Lake elaborates the config text again and builds.
+        let own = dep.join(".lake");
+        fs::create_dir_all(&own)?;
+        fs::copy(slot.join("lakefile.olean.trace"), own.join("lakefile.olean.trace"))?;
+        fs::write(own.join("lakefile.olean"), b"not a module")?;
+        fs::remove_dir_all(&config_dir)?;
+        let second = lake_build()?;
+        assert!(
+            second.status.success(),
+            "a compiled config in the dependency's own `.lake` must not be read: {}",
+            shown(&second)
+        );
+        assert!(slot.join("lakefile.olean").is_file(), "control: Lake cached the config in the workspace again");
+        // The garbage in the workspace's directory, beside the trace Lake wrote for the text.
+        fs::write(slot.join("lakefile.olean"), b"not a module")?;
+        let third = lake_build()?;
+        assert!(
+            !third.status.success(),
+            "control: Lake imports the workspace's compiled config when its trace matches the text: {}",
+            shown(&third)
+        );
         Ok(())
     }
 
