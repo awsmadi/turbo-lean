@@ -292,7 +292,17 @@ fn spawn_lake_env_with_pairs(canon_proj: &ProjectDir) -> Result<SpawnedLakeEnv> 
         &tc_lib,
         "a Lake env",
     )?;
-    lean_path_parts.extend(tc_lean_path);
+    // The hard arm answers `None` only for an empty conversion, which `lib/lean` under the
+    // toolchain root never is; it has no absent-skip (that wrapper is the module builder's).
+    // A LEAN_PATH without the toolchain entry would still be cached under a key that never
+    // changes, so a `None` fails the spawn with the dir named instead.
+    let tc_lean_path = tc_lean_path.with_context(|| {
+        format!(
+            "`{}` cannot be a LEAN_PATH entry: the toolchain entry converted to nothing",
+            tc_lib_lean.display()
+        )
+    })?;
+    lean_path_parts.push(tc_lean_path);
     for s in tc_ld {
         if !ld_parts.contains(&s) {
             ld_parts.push(s);
