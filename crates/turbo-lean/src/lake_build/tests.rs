@@ -1446,6 +1446,20 @@ mod check_ownership {
              oleans: {}",
             moved["LD_LIBRARY_PATH"]
         );
+        // Position as well as presence, in the LEAN_PATH order pins' form (the leading
+        // entries, in order): the loader takes the first dir that holds a name, so with the
+        // default layout's dir first a stale library there would shadow the configured
+        // root's while LEAN_PATH serves that root's oleans.
+        let moved_lead = [dir.join("out/lib"), dir.join(".lake/build/lib")];
+        assert_eq!(
+            std::env::split_paths(&moved["LD_LIBRARY_PATH"])
+                .take(moved_lead.len())
+                .collect::<Vec<_>>(),
+            moved_lead,
+            "the custom build root's native-library dir must lead LD_LIBRARY_PATH, ahead of \
+             the default layout's: {}",
+            moved["LD_LIBRARY_PATH"]
+        );
         // A configured `nativeLibDir`, and a manifest dependency with its own `buildDir`: the
         // configured dirs come from each package's own build root, and the project's come
         // BEFORE its default-layout dir, since the loader takes the first dir that holds a
@@ -1486,10 +1500,20 @@ mod check_ownership {
             "the configured nativeLibDir, the build root's lib, the default-layout dir and the \
              dependency's own build-root lib must all be on LD_LIBRARY_PATH: {ld:?}"
         );
-        assert!(
-            native < stale && lib < stale,
-            "the project's configured native-library dirs must come before its default-layout \
-             dir, which would otherwise shadow them: {ld:?}"
+        // The leading entries in order, in the LEAN_PATH order pins' form: the project's
+        // configured dirs, then its default-layout dir, which would otherwise shadow them,
+        // then the declared dependency's.
+        let configured_lead = [
+            dir.join("out/native"),
+            dir.join("out/lib"),
+            dir.join(".lake/build/lib"),
+            dep_root.join("dbuild/lib"),
+        ];
+        assert_eq!(
+            ld.iter().take(configured_lead.len()).cloned().collect::<Vec<_>>(),
+            configured_lead,
+            "the project's configured native-library dirs must lead LD_LIBRARY_PATH, then its \
+             default-layout dir, then the dependency's: {ld:?}"
         );
         Ok(())
     }
