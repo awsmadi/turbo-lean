@@ -4312,9 +4312,11 @@ impl TurboStore {
     }
 
     /// Rolls back the journal entries for `hashes` only. The journal belongs to the whole
-    /// store, and a refusal that answers like a success (the caller carries on) must not
-    /// unlink another key's staging that is still waiting for its own publish. A blob two
-    /// callers staged under one hash has one entry, which goes with this call.
+    /// store, and a refusal of one call must not unlink another key's staging that is
+    /// still waiting for its own publish. `hashes` is what the call registered, never its
+    /// outputs: an output can carry the same bytes as another key's staged blob without
+    /// this call having staged it. A blob two callers both registered under one hash has
+    /// one entry, which goes with this call.
     fn rollback_cas_journal_for(&self, hashes: &std::collections::HashSet<&str>, already_fenced: bool) {
         let mine = {
             let mut journal = self.cas_rollback_journal.borrow_mut();
@@ -4367,13 +4369,19 @@ impl TurboStore {
         // complete the wrong singleflight. It must also match the toolchain and kind the
         // row is written with: the row's kind decides what the borrow check admits (a
         // `module_unit` row is borrowable with no attestation). Refused like any other bad
-        // input, with the journal rolled back.
+        // input, with this call's own journal entries rolled back.
+        //
+        // This call's own blobs are what it registered, the only journal entries an input
+        // refusal may roll back: the journal is store-wide, a caller may hold staging for
+        // another key that is still waiting for its publish, and an output may carry the
+        // bytes of a blob another key staged.
+        let own_hashes: std::collections::HashSet<&str> = reg_blobs.iter().map(|b| b.0.as_str()).collect();
         if let Some(lease) = lease_opt.filter(|l| l.action_key() != action_key) {
-            self.rollback_cas_journal(false);
+            self.rollback_cas_journal_for(&own_hashes, false);
             anyhow::bail!("Refusing to publish ingested action {action_key}: its lease leads {}", lease.action_key());
         }
         if let Some(lease) = lease_opt.filter(|l| l.toolchain != toolchain || l.kind != kind) {
-            self.rollback_cas_journal(false);
+            self.rollback_cas_journal_for(&own_hashes, false);
             anyhow::bail!(
                 "Refusing to publish ingested action {action_key} as ({toolchain}, {kind}): its lease was granted for ({}, {})",
                 lease.toolchain,
@@ -4389,15 +4397,7 @@ impl TurboStore {
         // check skips the content read of a trace that is not in the CAS and keeps
         // the path shape: the healthy shape answers `Degraded` below, not an error.
         let marked = crate::lake_build::key_carries_degrade(action_key);
-        // This call's own blobs, the only journal entries a refusal that answers
-        // `None` may roll back: the journal is store-wide, and a caller may hold
-        // staging for another key that is still waiting for its publish.
-        let own_hashes: std::collections::HashSet<&str> = reg_blobs
-            .iter()
-            .map(|b| b.0.as_str())
-            .chain(outputs.iter().map(|o| o.blob_hash.as_str()))
-            .collect();
-        self.check_cas_trace_companions(outputs, marked).inspect_err(|_| self.rollback_cas_journal(false))?;
+        self.check_cas_trace_companions(outputs, marked).inspect_err(|_| self.rollback_cas_journal_for(&own_hashes, false))?;
         // Degraded-persist gate, ahead of the publication guard: a marked key does not
         // take the guard in this call (the guard file itself already exists, since the
         // store's open takes the guard once), gets no blob registration, no
@@ -15307,7 +15307,9 @@ mod sealpolicy {
 
     /// A marked refusal answers like a success, so it rolls back only its own staging: a
     /// clean key's blob, staged and still uncommitted when the marked call arrives,
-    /// survives it and publishes afterwards (stage A, refuse marked B, publish A).
+    /// survives it and publishes afterwards (stage A, refuse marked B, publish A). It also
+    /// survives a marked call whose outputs carry A's bytes (the same artifact in two
+    /// modules) but which registered none of them.
     #[test]
     fn marked_worktree_refusal_leaves_another_keys_staging() -> Result<()> {
         let (mut s, mut batch, mut rows, a) = (store("markedother")?, PreparedNativeBatch::default(), Vec::new(), entry());
@@ -15323,8 +15325,61 @@ mod sealpolicy {
         assert_eq!(answer, WorktreePublish::Degraded, "the marked publish answers Degraded");
         assert!(s.blob_path(&a.blob_hash).exists(), "A's staged blob survives the marked refusal");
         assert!(!s.cas_rollback_journal.borrow().is_empty(), "A's journal entry stays for A's publish");
+        let same_bytes = BlobEntry { rel_path: "other.ir.sig".into(), ..a.clone() };
+        let marked_same = format!("{}:test_reason:same_bytes", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
+        let answer = s.publish_ingested_worktree_action(None, &marked_same, "test", "module_full", &project, "fixture", &[], std::slice::from_ref(&same_bytes), 0, "trusted", 1, None)?;
+        assert_eq!(answer, WorktreePublish::Degraded, "the marked publish of A's bytes answers Degraded");
+        assert!(
+            s.blob_path(&a.blob_hash).exists() && !s.cas_rollback_journal.borrow().is_empty(),
+            "A's staging survives a marked call that names its bytes but registered none of them"
+        );
         let published = s.publish_ingested_worktree_action(None, "clean_a", "test", "module_full", &project, "fixture", &rows, std::slice::from_ref(&a), 0, "trusted", 1, None)?;
         assert!(published.published().is_some(), "A publishes after the marked refusal");
+        Ok(())
+    }
+
+    /// An input refusal of one call (a lease that leads another key, or a trace it cannot
+    /// read) fails that call and rolls back only what it registered: a clean key's blob,
+    /// staged and still uncommitted, survives both and publishes afterwards.
+    #[test]
+    fn worktree_input_refusals_leave_another_keys_staging() -> Result<()> {
+        let (mut s, mut batch, mut rows, a) = (store("inputrefusal")?, PreparedNativeBatch::default(), Vec::new(), entry());
+        let (_gc, project) = (acquire_cas_publication_guard(&s.root)?, s.root.join("fixture"));
+        fs::create_dir_all(&project)?;
+        fs::write(project.join(&a.rel_path), DATA)?;
+        batch.prepare(&s, &a, DATA)?;
+        let guard = s.native_ingest_guard()?;
+        batch.publish(&s, &guard, &mut rows)?;
+        let staged = |s: &TurboStore| s.blob_path(&a.blob_hash).exists() && !s.cas_rollback_journal.borrow().is_empty();
+        assert!(rows.len() == 1 && staged(&s), "precondition: A is staged and uncommitted");
+        let lease = SingleflightLease {
+            unit_stage: None,
+            action_key: "lease_key".into(),
+            toolchain: "test".into(),
+            kind: "module_full".into(),
+            lock_file: File::create(project.join("lease_handle"))?,
+        };
+        let led = s
+            .publish_ingested_worktree_action(Some(&lease), "other_key", "test", "module_full", &project, "fixture", &[], &[], 0, "trusted", 1, None)
+            .unwrap_err();
+        assert!(format!("{led:#}").contains("its lease leads lease_key"), "{led:#}");
+        assert!(staged(&s), "A's staging survives a lease refusal of another call");
+        let unread: Vec<BlobEntry> = [("lib/lean/Sub/M.trace", "trace", &br#"{"outputs":null}"#[..]), ("ir/Sub/M.c.hash", "hash", b"orphan-c-hash")]
+            .into_iter()
+            .map(|(rel, kind, b)| BlobEntry {
+                blob_hash: blake3::hash(b).to_hex().to_string(),
+                size_bytes: b.len() as u64,
+                kind: kind.into(),
+                rel_path: format!(".lake/build/{rel}"),
+            })
+            .collect();
+        let trace = s
+            .publish_ingested_worktree_action(None, "trace_key", "test", "module_full", &project, "fixture", &[], &unread, 0, "trusted", 1, None)
+            .unwrap_err();
+        assert!(format!("{trace:#}").contains("Cannot verify trace"), "{trace:#}");
+        assert!(staged(&s), "A's staging survives a trace refusal of another call");
+        let published = s.publish_ingested_worktree_action(None, "clean_a", "test", "module_full", &project, "fixture", &rows, std::slice::from_ref(&a), 0, "trusted", 1, None)?;
+        assert!(published.published().is_some(), "A publishes after both refusals");
         Ok(())
     }
 
