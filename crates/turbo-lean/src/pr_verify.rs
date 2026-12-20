@@ -6050,11 +6050,41 @@ struct StatementDependencySpec<'a> {
     config_file: Option<&'a str>,
 }
 
+/// Whether a dependency builds native code (an `extern_lib`), whose recipe may read any file
+/// of its checkout, not only its package directory.
+fn dependency_has_native_inputs(dep: &crate::module_builder::PackageConfig) -> bool {
+    !dep.extern_libs.is_empty()
+}
+
+/// Whether a symlink at `rel`, relative to the dependency's package directory, can reach its
+/// build.
 fn dependency_symlink_touches_build(
     rel: &Path,
     dep: &crate::module_builder::PackageConfig,
 ) -> bool {
-    !dep.extern_libs.is_empty() || package_gitlink_touches_lean(rel, dep)
+    dependency_has_native_inputs(dep) || package_gitlink_touches_lean(rel, dep)
+}
+
+/// Whether a symlink the snapshot cannot keep (absolute, escaping or dangling) at `rel`,
+/// relative to the checkout root, fails the materialization. With no resolved package config
+/// every such link fails. Under the package directory (`pkg_prefix`, empty for a package at
+/// the checkout root) one fails when it can reach the build, read relative to the package.
+/// Outside it, in the rest of a `subDir` package's repository, one fails only when the package
+/// has native inputs: the static Lake config gate keeps every directory field of a dependency
+/// inside its package (`lake_rel_path`), so a pure-Lean package builds from its own directory
+/// and the link is left out of the snapshot.
+fn statement_symlink_blocks(
+    rel: &Path,
+    pkg_prefix: &Path,
+    dep: Option<&crate::module_builder::PackageConfig>,
+) -> bool {
+    let Some(dep) = dep else {
+        return true;
+    };
+    match rel.strip_prefix(pkg_prefix) {
+        Ok(pkg_rel) => dependency_symlink_touches_build(pkg_rel, dep),
+        Err(_) => dependency_has_native_inputs(dep),
+    }
 }
 
 fn materialize_statement_tree(
@@ -6236,7 +6266,7 @@ fn materialize_statement_tree(
         // including link chains and `..` traversing another symlink.
         for (rel, target, link) in &links {
             if link.is_absolute() {
-                if !pkg_prefix.as_os_str().is_empty() || dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
+                if statement_symlink_blocks(rel, pkg_prefix, dep) {
                     anyhow::bail!(
                         "Absolute symlink in statement snapshot: {}",
                         target.display()
@@ -6259,7 +6289,7 @@ fn materialize_statement_tree(
                     res => {
                         let _ = fs::remove_file(target);
                         removed = true;
-                        if !pkg_prefix.as_os_str().is_empty() || dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
+                        if statement_symlink_blocks(rel, pkg_prefix, dep) {
                             match res {
                                 Ok(_) => anyhow::bail!(
                                     "Symlink escapes statement snapshot: {}",
@@ -7111,9 +7141,11 @@ fn seed_base_statement_dependencies(
         let local_cand = head_project.join(rel);
         // A manifest subDir names a Lake package, not the root of its Git tree.
         // Clone the entire pin, including sibling inputs used by native recipes.
-        // With a subDir the whole tree is held to the snapshot rules, so an
-        // absolute, escaping or dangling symlink anywhere in the repository, or
-        // a submodule outside the package, still fails the seed.
+        // A submodule outside the package still fails the seed. An absolute,
+        // escaping or dangling symlink fails it when the build can reach it
+        // (`statement_symlink_blocks`): under the package when it touches the
+        // build, and anywhere in the repository when the package has native
+        // inputs; any other such link is left out of the snapshot.
         let clone_pin = |source: &Path| -> Result<()> {
             let out = crate::trusted_tools::git_with(base_project, &[source])?
                 .env("GIT_ALLOW_PROTOCOL", "file")
@@ -32376,5 +32408,75 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             .file_type()
             .is_symlink());
         Ok(())
+    }
+
+    /// A `subDir` dependency's snapshot fails on a symlink it cannot keep (absolute, escaping
+    /// or dangling) only where the build can reach it. A pure-Lean package builds from its own
+    /// directory, so such a link elsewhere in its repository, or under the package away from
+    /// its sources, is left out and the seed goes on. Under the package, a link inside a
+    /// library's module tree (read relative to the package, not the checkout) still fails it,
+    /// and a package with native inputs, whose recipe may read any file of its checkout, still
+    /// fails on one anywhere.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_snapshot_leaves_out_an_unrelated_symlink_of_a_pure_lean_package() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = make_temp_test_dir("subdir_snapshot_symlink");
+        let run = || -> Result<()> {
+            let materialize = |repo: &Path, root: &Path| -> Result<()> {
+                fs::create_dir_all(root)?;
+                let rev = git_head_sha_for_test(repo)?;
+                let spec = StatementDependencySpec { dep: None, config_file: None };
+                materialize_statement_tree(repo, &rev, root, Some(spec), Path::new("lean"), None)
+                    .map(|_| ())
+            };
+            let seed_repo = |name: &str, lakefile: &str, body: &str| -> Result<PathBuf> {
+                let repo = dir.join(name);
+                fs::create_dir_all(repo.join("lean/docs"))?;
+                fs::create_dir_all(repo.join("tools"))?;
+                fs::write(repo.join("lean").join(lakefile), body)?;
+                fs::write(repo.join("lean/PlainLib.lean"), "def plainConst : Nat := 1\n")?;
+                fs::write(repo.join("README.md"), "monorepo\n")?;
+                // Outside the package: an absolute link and a dangling one that escapes the
+                // checkout. Under it, away from its sources: an absolute link.
+                symlink(dir.join("elsewhere"), repo.join("tools/abs"))?;
+                symlink("../../outside", repo.join("tools/up"))?;
+                symlink(dir.join("elsewhere"), repo.join("lean/docs/abs"))?;
+                git_init_and_commit(&repo, "base")?;
+                Ok(repo)
+            };
+            let absolute = |err: anyhow::Error| {
+                let msg = format!("{err:#}");
+                assert!(msg.contains("Absolute symlink in statement snapshot"), "{msg}");
+            };
+
+            let toml = "name = \"plainlib\"\n[[lean_lib]]\nname = \"PlainLib\"\n";
+            let pure = seed_repo("pure", "lakefile.toml", toml)?;
+            let snap = dir.join("snap-pure");
+            materialize(&pure, &snap)?;
+            assert!(snap.join("lean/PlainLib.lean").is_file(), "the package is materialized");
+            assert!(snap.join("README.md").is_file(), "so is the rest of its checkout");
+            for link in ["tools/abs", "tools/up", "lean/docs/abs"] {
+                assert!(
+                    fs::symlink_metadata(snap.join(link)).is_err(),
+                    "`{link}` is left out of the snapshot"
+                );
+            }
+
+            // `PlainLib/data` is inside the library's module tree only when read relative to
+            // the package: from the checkout root it is `lean/PlainLib/data`.
+            fs::create_dir_all(pure.join("lean/PlainLib"))?;
+            symlink(dir.join("elsewhere"), pure.join("lean/PlainLib/data"))?;
+            git_commit_all(&pure, "module tree link")?;
+            absolute(materialize(&pure, &dir.join("snap-module")).unwrap_err());
+
+            let native_lakefile = "import Lake\nopen Lake DSL System\n\npackage «plainlib» {\n  moreLeanArgs := #[\"-DautoImplicit=false\"]\n}\n\nextern_lib libleanffi pkg := do\n  let dst := pkg.staticLibDir / nameToStaticLib \"leanffi\"\n  IO.FS.createDirAll pkg.staticLibDir\n  let bytes ← IO.FS.readBinFile (pkg.dir / \"sha2\" / \"libpre.a\")\n  IO.FS.writeBinFile dst bytes\n  return Job.pure dst\n\n@[default_target]\nlean_lib «PlainLib»\n";
+            let native = seed_repo("native", "lakefile.lean", native_lakefile)?;
+            absolute(materialize(&native, &dir.join("snap-native")).unwrap_err());
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 }
