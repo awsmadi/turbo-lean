@@ -128,19 +128,30 @@ pub(super) enum ShardStrict {
     /// at its verdict on the shard's own text (the modulo run differs only in
     /// `--allow-sorry`), or a pass that reports a sorry (`ok` alone is not proof of no sorry).
     RefusedForSorry,
-    /// No verdict on the shard's own text: the check crashed, timed out or failed its
-    /// import, or it ran on the shard's cone and refused there for a reason that is not a
-    /// sorry. The cone is a heuristic subset of the shard's text, and a dependency it missed
-    /// fails to elaborate in it, which says nothing about the shard: the modulo run of the
-    /// shard's own text decides, and the verify is never stored.
+    /// No verdict on the shard's own text: the check crashed or failed its import, or it ran
+    /// on the shard's cone and refused there for a reason that is not a sorry. The cone is a
+    /// heuristic subset of the shard's text, and a dependency it missed fails to elaborate in
+    /// it, which says nothing about the shard: the modulo run of the shard's own text
+    /// decides, and the verify is never stored.
     NoVerdict,
+    /// It timed out: the check fails with the strict reply's errors, as the decl arm's does.
+    /// A modulo run after it would start on a fresh budget, so the file would lose its time
+    /// limit one shard at a time; no status run starts on a spent budget.
+    TimedOut,
+}
+
+/// Whether the strict outcome ends the file's check: only a timeout does
+/// (`ShardStrict::TimedOut`).
+pub(super) fn shard_strict_fails_the_check(strict: ShardStrict) -> bool {
+    strict == ShardStrict::TimedOut
 }
 
 /// The file arm's strict outcome, from the decl arm's one classifier of a strict reply
 /// (`single_decl::strict_outcome_of_reply`; `None` when the check did not run) and whether
 /// the check ran on the shard's cone, so the two entrances read a reply the same way. A
 /// refusal on the cone for a reason that is not a sorry is no verdict on the shard; on the
-/// shard's own text it is sorry in the closure. Pinned by `allow_sorry_file_arm_decision_table`.
+/// shard's own text it is sorry in the closure; a timeout on either fails the check. Pinned by
+/// `allow_sorry_file_arm_decision_table`.
 pub(super) fn shard_strict_outcome(
     strict: Option<super::single_decl::StrictOutcome>,
     on_cone: bool,
@@ -150,7 +161,8 @@ pub(super) fn shard_strict_outcome(
         None | Some(O::NotRunOwnSorry) => ShardStrict::NotRun,
         Some(O::Passed) => ShardStrict::Passed,
         Some(O::RefusedForSorry) => ShardStrict::RefusedForSorry,
-        Some(O::TimedOut | O::Unfinished) => ShardStrict::NoVerdict,
+        Some(O::TimedOut) => ShardStrict::TimedOut,
+        Some(O::Unfinished) => ShardStrict::NoVerdict,
         Some(O::RefusedOther) if on_cone => ShardStrict::NoVerdict,
         Some(O::RefusedOther) => ShardStrict::RefusedForSorry,
     }
@@ -742,6 +754,31 @@ pub(super) fn check_single_file(
                         Some(super::single_decl::strict_outcome_of_reply(&strict_reply, strict_passed)),
                         strict_on_cone,
                     );
+                    if shard_strict_fails_the_check(strict) {
+                        let raw_err = strict_reply
+                            .errors
+                            .join("\n")
+                            .replace("<zygote-decl>", &orig_display)
+                            .replace("<zygote-shard>", &orig_display);
+                        let h_fmt = crate::zygote::format_hotspot_diagnostics(
+                            &strict_reply.timeout_hotspots,
+                            &strict_reply.simp_hotspots,
+                        );
+                        let h_suffix = if h_fmt.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n{h_fmt}")
+                        };
+                        anyhow::bail!(
+                            "Check failed for `{}` in {} (lines {}..={}): the strict check timed out\n{}{}",
+                            shard.decl_name(),
+                            orig_display,
+                            shard.start_line,
+                            shard.end_line,
+                            raw_err,
+                            h_suffix
+                        );
+                    }
                     if strict == ShardStrict::Passed {
                         if !expected_pair.is_empty() {
                             crate::zygote::verify_attested_decl_types(

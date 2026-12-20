@@ -7385,8 +7385,8 @@ fn allow_sorry_strict_outcome_reads_a_reported_sorry() {
 fn allow_sorry_file_arm_decision_table() {
     use super::single_decl::StrictOutcome as O;
     use super::single_file::{
-        shard_modulo_on_own_budget, shard_modulo_pass_class, shard_strict_outcome, ShardModuloClass as C,
-        ShardStrict as S,
+        shard_modulo_on_own_budget, shard_modulo_pass_class, shard_strict_fails_the_check, shard_strict_outcome,
+        ShardModuloClass as C, ShardStrict as S,
     };
     // (the classifier's outcome, on_cone) -> the shard's outcome
     let outcomes: &[((Option<O>, bool), S, &str)] = &[
@@ -7400,11 +7400,20 @@ fn allow_sorry_file_arm_decision_table() {
         ((Some(O::RefusedOther), true), S::NoVerdict, "any other refusal of the cone check is no verdict on the shard"),
         ((Some(O::Unfinished), false), S::NoVerdict, "an unfinished check"),
         ((Some(O::Unfinished), true), S::NoVerdict, "an unfinished cone check"),
-        ((Some(O::TimedOut), false), S::NoVerdict, "a timed-out check"),
-        ((Some(O::TimedOut), true), S::NoVerdict, "a timed-out cone check"),
+        ((Some(O::TimedOut), false), S::TimedOut, "a timed-out check"),
+        ((Some(O::TimedOut), true), S::TimedOut, "a timed-out cone check"),
     ];
     for ((strict, on_cone), want, why) in outcomes {
         assert_eq!(shard_strict_outcome(*strict, *on_cone), *want, "{why}");
+    }
+    // A timeout fails the check, as the decl arm's does: a modulo run after it would start on
+    // a fresh budget, so the file would lose its time limit. Nothing else ends it here.
+    for strict in [S::NotRun, S::Passed, S::RefusedForSorry, S::NoVerdict, S::TimedOut] {
+        assert_eq!(
+            shard_strict_fails_the_check(strict),
+            strict == S::TimedOut,
+            "{strict:?}"
+        );
     }
     assert!(!shard_modulo_on_own_budget(S::NotRun), "no strict run came first: the run's budget");
     for strict in [S::RefusedForSorry, S::NoVerdict] {
