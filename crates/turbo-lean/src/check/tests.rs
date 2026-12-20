@@ -374,13 +374,20 @@ fn receipts_outcome_by_class_lets_a_degrade_blame_only_the_storable_class() {
     }
 }
 
-/// The read-back rule both lease-publishing arms (the whole-file shard loop and the
-/// `--decl` CAS path) report by, all sixteen cells: a publish that left no row turns only
-/// the gate's `stored` into `partial`, and leaves every state that already claims no store
-/// as it was. This is coverage of the predicate alone. No current input reaches the
-/// flag end to end (only a degrade-marked key goes without a lease or writes nothing,
-/// and both arms skip their publishes on a degrade), so the cells are green by design and
-/// make no red-first claim; `receipts_outcome_after_publish`'s doc names the belt.
+/// The after-publish rule, all sixteen cells: a verify the gate expected to store that left
+/// no row the next run's lookup serves turns only the gate's `stored` into `partial`, and
+/// leaves every state that already claims no store as it was. The whole-file shard loop, the
+/// `--decl` CAS path, the parallel arm and the sharded modulo-sorry arm report by it. This is
+/// coverage of the predicate alone, so it makes no red-first claim. The flag itself is live:
+/// a row the lookup cannot serve drives it end to end through the whole-file arm
+/// (`whole_file_arm_reports_partial_for_a_row_its_lookup_cannot_serve`), and a receipt minted
+/// with no kernel type hash drives it through the publish helpers of the parallel and sharded
+/// modulo-sorry arms (`parallel_deferral_reads_partial_for_a_receipt_with_no_kernel_type_hash`,
+/// `parallel_batch_reads_partial_for_a_receipt_with_no_kernel_type_hash`,
+/// `sharded_modulo_arm_reads_partial_for_a_clean_receipt_with_no_kernel_type_hash`). Only its
+/// lease and empty-write causes are belts no cell drives (only a degrade-marked key goes
+/// without a lease or writes nothing, and both lease-publishing arms skip their publishes on a
+/// degrade); for those causes these cells are green by design.
 #[test]
 fn receipts_outcome_after_publish_turns_only_an_unbacked_store_into_partial() {
     for owed in [false, true] {
