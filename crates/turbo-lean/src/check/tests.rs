@@ -8098,6 +8098,19 @@ fn allow_sorry_names_a_non_sorry_blocker_whatever_the_cause() {
 /// is attributed, the summary is not labelled modulo sorry, and the items are named. A decl
 /// whose cone holds an in-file sorry lemma beside the same blocker names the cone's sorry as
 /// the cause and still names the blocking items.
+///
+/// Where the design reaches that answer: only where the blocker is outside the text the decl's
+/// runs elaborate. That text is the decl's cone (`build_cone_scoped_decl_audit_source`), which
+/// keeps every implicit dependency at or before the decl, an `implemented_by` or `csimp` decl
+/// among them (`has_synthesis_attribute`), and after the decl keeps only an attachment that
+/// names a decl the cone needs (`test_cone_post_target_runtime_attachments`). The worker's
+/// kernel gate audits every declaration a run adds (`auditNewKernelDecls`, which
+/// `--allow-sorry` relaxes for `sorryAx` alone), so a blocker before the decl refuses the
+/// strict run itself, and the check fails loud through the gate; the decl arm screens only
+/// the decl's own lines before running (`target_hygiene_violations`). So the naming cases
+/// put an unrelated blocker after the decl, and a third case keeps it before the decl and
+/// asserts the gate's refusal, which is load-bearing: a run never verifies a text that adds
+/// an `implemented_by`.
 #[test]
 fn allow_sorry_decl_arm_names_a_non_sorry_blocker_as_the_cause() -> Result<()> {
     let fixture_root = session_fixture_root();
@@ -8118,23 +8131,32 @@ fn allow_sorry_decl_arm_names_a_non_sorry_blocker_as_the_cause() -> Result<()> {
         proj.join("lakefile.toml"),
         "name = \"non_sorry_blocker_pkg\"\ndefaultTargets = [\"Mod\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
     )?;
-    // The same blocker beside an in-file sorry lemma the decl uses: the worker exempts the
-    // lemma as a host stub, so the strict check passes, and only the cone text knows the
-    // decl's proof goes through a sorry. The cause named is the cone's sorry.
+    // The same blocker, after the decl, beside an in-file sorry lemma the decl uses: the worker
+    // exempts the lemma as a host stub, so the strict check passes, and only the cone text
+    // knows the decl's proof goes through a sorry. The cause named is the cone's sorry.
     let sorry_file = proj.join("Mod/ImplBySorry.lean");
     fs::write(
         &sorry_file,
         concat!(
-            "def implG (n : Nat) : Nat := n\n",
-            "@[implemented_by implG] def g (n : Nat) : Nat := n\n",
             "theorem lemS : 1 = 1 := sorry\n",
             "theorem usesLemS : 1 = 1 := lemS\n",
+            "def implG (n : Nat) : Nat := n\n",
+            "@[implemented_by implG] def g (n : Nat) : Nat := n\n",
         ),
     )?;
+    // An unrelated blocker after the decl: outside its cone, so the strict run passes and only
+    // the file's hygiene names the blocker.
     let file = proj.join("Mod/ImplBy.lean");
     fs::write(
         &file,
-        "def implF (n : Nat) : Nat := n\n@[implemented_by implF] def f (n : Nat) : Nat := n\ntheorem two : 2 + 2 = 4 := rfl\n",
+        "theorem two : 2 + 2 = 4 := rfl\ndef implF (n : Nat) : Nat := n\n@[implemented_by implF] def f (n : Nat) : Nat := n\n",
+    )?;
+    // The blocker before the decl: kept in its cone as an implicit dependency, so the kernel
+    // gate refuses the run.
+    let gated_file = proj.join("Mod/ImplByFirst.lean");
+    fs::write(
+        &gated_file,
+        "def implH (n : Nat) : Nat := n\n@[implemented_by implH] def h (n : Nat) : Nat := n\ntheorem three : 3 = 3 := rfl\n",
     )?;
     let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
     let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
@@ -8149,6 +8171,27 @@ fn allow_sorry_decl_arm_names_a_non_sorry_blocker_as_the_cause() -> Result<()> {
         return Ok(());
     }
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        let gated = run_check_command_inner(
+            &mut store,
+            true,
+            true,
+            false,
+            false,
+            gated_file.clone(),
+            Some("three".to_string()),
+            proj.clone(),
+            None,
+            false,
+            None,
+            true,
+        )
+        .expect_err("a shard that adds an implemented_by never verifies");
+        let gated = format!("{gated:#}");
+        assert!(
+            gated.contains("[TurboLean.KernelGate] extern/implemented_by bypass on `h`"),
+            "the kernel gate refuses the run and names the blocker: {gated}"
+        );
+
         let out = run_check_command_inner(
             &mut store,
             true,

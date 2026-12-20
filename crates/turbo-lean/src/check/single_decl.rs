@@ -4091,7 +4091,11 @@ pub(super) fn strict_outcome_of_reply(r: &crate::zygote::ZygoteEvalReply, passed
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UnauditedReason {
     /// The file is not certifiable for reasons other than sorry (an `extern` or an
-    /// `implemented_by`, say), so no verdict of this arm certifies any decl in it.
+    /// `implemented_by`, say), so no verdict of this arm certifies any decl in it. A run
+    /// reaches this answer only when the blocker is outside the decl's cone (an unrelated
+    /// blocker after the decl): the cone keeps every earlier `implemented_by` or `csimp` decl as
+    /// an implicit dependency, and the worker's kernel gate refuses a run that adds one, so the
+    /// check fails naming it.
     FileNotCertifiable,
     /// The decl's dependency cone holds a sorry, which the strict check exempts as a host
     /// stub, so its pass certifies nothing.
