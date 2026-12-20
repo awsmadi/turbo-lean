@@ -9862,12 +9862,32 @@ impl LakeOutputRoot {
     }
 
     /// What the tracked entry `rel`, relative to the tree's top, is in this package's Lake output.
-    /// The package directory is a resolved path and is matched as spelled: on a case-sensitive
-    /// filesystem a directory spelled in another case is another directory. What lies below it
-    /// is read without regard to ASCII case ([`tracked_lake_output`]), as a case-insensitive
-    /// checkout writes it.
-    pub(crate) fn classify(&self, rel: &Path, mode: &str) -> Option<TrackedLakeOutput> {
-        tracked_lake_output(rel.strip_prefix(&self.dir).ok()?, mode, &self.output_dirs)
+    /// The package directory is a resolved path. An entry that spells it as resolved is read as
+    /// the package's. One that spells it only in another ASCII case is read as the package's when
+    /// `same_dir`, asked with the entry's own spelling of the directory ([`Self::listed_dir`]),
+    /// says that spelling names the package directory itself, as on a filesystem that folds
+    /// case, where Lake reads the entry there; otherwise it is another directory, a sibling such
+    /// as `PROJ/` beside `proj/` on a case-sensitive filesystem, and not the package's. What lies
+    /// below the directory is read without regard to ASCII case ([`tracked_lake_output`]), as a
+    /// case-insensitive checkout writes it.
+    pub(crate) fn classify(&self, rel: &Path, mode: &str, same_dir: &dyn Fn(&Path) -> bool) -> Option<TrackedLakeOutput> {
+        let rest = match rel.strip_prefix(&self.dir) {
+            Ok(rest) => rest,
+            Err(_) => {
+                let rest = strip_prefix_ascii_case(rel, &self.dir)?;
+                if !same_dir(&self.listed_dir(rel)) {
+                    return None;
+                }
+                rest
+            }
+        };
+        tracked_lake_output(rest, mode, &self.output_dirs)
+    }
+
+    /// The package directory as the entry `rel` spells it: its first components, as many as the
+    /// directory has. A remedy names this spelling, the one the index holds.
+    pub(crate) fn listed_dir(&self, rel: &Path) -> PathBuf {
+        rel.iter().take(self.dir.components().count()).collect()
     }
 
     /// The pathspecs, for Git run at the tree's top, under which every entry [`Self::classify`]
@@ -9890,6 +9910,41 @@ impl LakeOutputRoot {
             })
             .collect()
     }
+}
+
+/// Whether `spelled` names the directory `dir` itself, read without changing anything: both
+/// resolve to one directory (the same device and inode). `spelled` not existing is a "no":
+/// `dir` exists, so a filesystem that folds case would find it under that spelling. Any other
+/// failure is a "yes", since which directory `spelled` names is unknown.
+pub(crate) fn names_same_directory(spelled: &Path, dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(spelled), fs::metadata(dir)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        (Err(e), Ok(_)) if e.kind() == std::io::ErrorKind::NotFound => false,
+        _ => true,
+    }
+}
+
+/// Whether the entries of the directory `dir` fold ASCII case, read without changing anything:
+/// `dir`'s own name with its ASCII letters' case swapped is looked up beside it, and names `dir`
+/// ([`names_same_directory`]) when the parent folds case. A directory made in one that folds
+/// folds as well (a case-insensitive volume folds throughout; a casefold directory passes the
+/// flag to the directories made in it), so the parent's answer holds for `dir`. A name with no
+/// ASCII letter cannot be asked this way, and counts as folding.
+pub(crate) fn directory_folds_ascii_case(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(name) = dir.file_name() else {
+        return true;
+    };
+    let swapped: Vec<u8> = name
+        .as_bytes()
+        .iter()
+        .map(|b| if b.is_ascii_lowercase() { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() })
+        .collect();
+    if swapped == name.as_bytes() {
+        return true;
+    }
+    names_same_directory(&dir.with_file_name(std::ffi::OsStr::from_bytes(&swapped)), dir)
 }
 
 /// How a Git that found no repository it can use reached that answer
@@ -10011,9 +10066,12 @@ fn workspace_lake_output_roots(cfg: &ProjectConfig, physical_root: &Path, top: &
 /// Git can read holds the workspace, and it passes. A Git that cannot answer otherwise (one that
 /// doubts the repository's ownership, a corrupt repository) is refused, since what it tracks is
 /// unknown. Lists are read with literal `icase` pathspecs, as a case-insensitive checkout writes
-/// `.LAKE/Config/...` into the directory Lake reads; an entry counts only under a package
-/// directory spelled as resolved ([`LakeOutputRoot::classify`]), so a sibling spelled in another
-/// case is not the workspace's, and each remedy names the path as the index spells it.
+/// `.LAKE/Config/...` into the directory Lake reads. An entry counts under a package directory
+/// spelled as resolved, or spelled in another ASCII case where that spelling names the same
+/// directory in the checkout, as on a filesystem that folds case ([`LakeOutputRoot::classify`],
+/// [`names_same_directory`]); a sibling spelled in another case on a case-sensitive filesystem
+/// is another directory and not the workspace's. Each remedy names the path as the index spells
+/// it.
 fn ensure_no_tracked_lake_output(cfg: &ProjectConfig) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let root = cfg.root_pkg.pkg_root.as_path();
@@ -10054,9 +10112,11 @@ fn ensure_no_tracked_lake_output(cfg: &ProjectConfig) -> Result<()> {
         }
         Ok((roots, git.output()?))
     };
-    // Refuses the first entry of `out`, a list `who` gave, that is Lake output of a package in
-    // `roots`; `place` is where the remedy's command runs, the list's top.
-    let check = |who: &str, place: &str, roots: &[LakeOutputRoot], out: &std::process::Output| -> Result<()> {
+    // Refuses the first entry of `out`, a list `who` gave from the work tree's top `top`, that is
+    // Lake output of a package in `roots`; `place` is where the remedy's command runs, that top.
+    // An entry that spells a package directory in another ASCII case is the package's when that
+    // spelling names the same directory in the checkout, as where the filesystem folds case.
+    let check = |who: &str, place: &str, top: &Path, roots: &[LakeOutputRoot], out: &std::process::Output| -> Result<()> {
         for record in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
             // `<mode> <object> <stage>\t<path>`, the path relative to the list's top.
             let Some(tab) = record.iter().position(|&b| b == b'\t') else {
@@ -10064,7 +10124,10 @@ fn ensure_no_tracked_lake_output(cfg: &ProjectConfig) -> Result<()> {
             };
             let mode = std::str::from_utf8(&record[..tab]).ok().and_then(|h| h.split(' ').next()).unwrap_or("");
             let path = Path::new(std::ffi::OsStr::from_bytes(&record[tab + 1..]));
-            let Some((owner, output)) = roots.iter().find_map(|r| r.classify(path, mode).map(|o| (r, o))) else {
+            let Some((owner, output)) = roots.iter().find_map(|r| {
+                r.classify(path, mode, &|spelled: &Path| names_same_directory(&top.join(spelled), &top.join(&r.dir)))
+                    .map(|o| (r, o))
+            }) else {
                 continue;
             };
             let tracked = path.display();
@@ -10072,7 +10135,7 @@ fn ensure_no_tracked_lake_output(cfg: &ProjectConfig) -> Result<()> {
             return Err(refuse(match output {
                 TrackedLakeOutput::CompiledConfig(dir) => format!(
                     "and {who} tracks `{tracked}`, so a commit supplies that cache, not Lake from that text; remove it from the repository (run `git rm -r --cached -- {}` {place}) so Lake makes its own",
-                    command(&owner.dir.join(dir))
+                    command(&owner.listed_dir(path).join(dir))
                 ),
                 TrackedLakeOutput::CompiledOutput => format!(
                     "and {who} tracks `{tracked}`, a compiled Lean file or a file Lake keeps beside one, so a commit supplies it, not Lake from the sources; remove it from the repository (run `git rm --cached -- {}` {place}) so Lake builds its own",
@@ -10113,7 +10176,7 @@ fn ensure_no_tracked_lake_output(cfg: &ProjectConfig) -> Result<()> {
             } else {
                 format!("in {}", shell_word(&top.display().to_string()))
             };
-            return check("the workspace's Git", &place, &roots, &out);
+            return check("the workspace's Git", &place, &top, &roots, &out);
         }
         Ok(probe) => match git_found_no_repository(probe.status.code(), &String::from_utf8_lossy(&probe.stderr)) {
             Some(answer) => answer,
@@ -10143,7 +10206,7 @@ fn ensure_no_tracked_lake_output(cfg: &ProjectConfig) -> Result<()> {
         let who = format!("the repository at {} above the workspace", above.display());
         let (answered, text) = match list(above) {
             Ok((roots, out)) if out.status.success() => {
-                return check(&who, &format!("in {}", shell_word(&above.display().to_string())), &roots, &out);
+                return check(&who, &format!("in {}", shell_word(&above.display().to_string())), above, &roots, &out);
             }
             Ok((_, out)) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -18726,7 +18789,8 @@ mod tests {
     /// relative to the package directory, so a `.lake` deeper in the package's sources is not
     /// its own. With build output directories, a build product there, a link or submodule at or
     /// under one, and a link at a directory that holds one are output; the package's sources
-    /// beside them are not. A rooted package's own directory is matched as spelled.
+    /// beside them are not. A rooted package's own directory is matched as spelled, or in
+    /// another ASCII case when that spelling names the same directory.
     #[test]
     fn tracked_lake_output_classifies_each_form() {
         let class_in = |rel: &str, mode: &str, output_dirs: &[PathBuf]| match tracked_lake_output(Path::new(rel), mode, output_dirs) {
@@ -18789,16 +18853,32 @@ mod tests {
         let mut pkg = mk_test_pkg(PathBuf::from("/nonexistent-turbo-lake-output-root"));
         pkg.build_dir = PathBuf::from(".");
         let root = LakeOutputRoot::of_package(PathBuf::from("deps/foo"), &pkg);
-        let rooted = |rel: &str, mode: &str| match root.classify(Path::new(rel), mode) {
-            None => "none",
-            Some(TrackedLakeOutput::Link) => "link",
-            Some(TrackedLakeOutput::CompiledConfig(_)) => "config",
-            Some(TrackedLakeOutput::CompiledOutput) => "output",
+        // `same_dir` answers for the entry's spelling of the package directory; it is asked
+        // only for a spelling that differs from the resolved one in ASCII case alone.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let rooted_where = |rel: &str, mode: &str, folds: bool| {
+            match root.classify(Path::new(rel), mode, &|spelled: &Path| {
+                asked.borrow_mut().push(spelled.to_path_buf());
+                folds
+            }) {
+                None => "none",
+                Some(TrackedLakeOutput::Link) => "link",
+                Some(TrackedLakeOutput::CompiledConfig(_)) => "config",
+                Some(TrackedLakeOutput::CompiledOutput) => "output",
+            }
         };
+        let rooted = |rel: &str, mode: &str| rooted_where(rel, mode, false);
         assert_eq!(rooted("deps/foo/lib/lean/A.olean", "100644"), "output");
         // The package directory as resolved; below it, any ASCII case.
         assert_eq!(rooted("deps/foo/.LAKE/Config/0/lakefile.olean", "100644"), "config");
+        assert!(asked.borrow().is_empty(), "an exact spelling asks nothing");
+        // Another spelling of the directory is another directory unless it names the same one.
         assert_eq!(rooted("Deps/Foo/.lake/config/0/lakefile.olean", "100644"), "none");
+        assert_eq!(rooted_where("Deps/Foo/.lake/config/0/lakefile.olean", "100644", true), "config");
+        assert_eq!(*asked.borrow(), vec![PathBuf::from("Deps/Foo"), PathBuf::from("Deps/Foo")]);
+        assert_eq!(root.listed_dir(Path::new("Deps/Foo/.lake/config/0/lakefile.olean")), PathBuf::from("Deps/Foo"));
+        assert_eq!(rooted_where("deps/bar/.lake/config/0/lakefile.olean", "100644", true), "none");
+        assert_eq!(asked.borrow().len(), 2, "a spelling that differs beyond case asks nothing");
         assert_eq!(rooted("deps/foo/A.olean", "100644"), "none");
         assert_eq!(rooted("deps/foo/Foo.lean", "100644"), "none");
         assert_eq!(rooted("deps/foo/lib", "120000"), "link");
@@ -18808,8 +18888,11 @@ mod tests {
         // A build directory outside the package directory names no output directory here.
         pkg.build_dir = PathBuf::from("../shared-build");
         let outside = LakeOutputRoot::of_package(PathBuf::new(), &pkg);
-        assert!(outside.classify(Path::new("shared-build/lib/lean/A.olean"), "100644").is_none());
-        assert!(matches!(outside.classify(Path::new(".lake/build/lib/lean/A.olean"), "100644"), Some(TrackedLakeOutput::CompiledOutput)));
+        assert!(outside.classify(Path::new("shared-build/lib/lean/A.olean"), "100644", &|_: &Path| false).is_none());
+        assert!(matches!(
+            outside.classify(Path::new(".lake/build/lib/lean/A.olean"), "100644", &|_: &Path| false),
+            Some(TrackedLakeOutput::CompiledOutput)
+        ));
     }
 
     /// A remedy that prints a command naming a directory a commit chose quotes it, so pasting the
@@ -19450,6 +19533,111 @@ mod tests {
             "{err}"
         );
         Ok(())
+    }
+
+    /// A tree that spells the workspace's directory in another ASCII case (`MY PROJ/` for
+    /// `my proj/`) on a filesystem that folds case puts what it tracks under that spelling into
+    /// the workspace's own directory, where Lake reads it: a compiled config tracked that way is
+    /// refused, and the command names the directory as the index spells it, quoted. This
+    /// filesystem keeps case, so a symlink from that spelling to the workspace stands in for the
+    /// folding. That is the simulation: both spellings resolve to one directory, which is what the
+    /// check reads. The same index entry with a distinct directory under that spelling passes, as
+    /// a sibling on a case-sensitive filesystem does. The config is resolved at the fixture's own
+    /// path and pointed at the moved workspace, so the cell reads the check alone.
+    #[test]
+    fn tracked_lake_output_check_refuses_a_spelling_that_names_the_workspace_directory() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("dir-fold")?;
+        fx.apply_env(&env_guard);
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&fx.root)? else {
+            return Ok(());
+        };
+        // Restored on exit, so the Git this cell picks does not reach later tests.
+        let git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
+        if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+            git_guard.set("TURBO_LEAN_GIT", &git_bin);
+        }
+        let git_top = |args: &[&str]| -> Result<String> {
+            let out = Command::new(&git_bin)
+                .arg("-C")
+                .arg(&fx.root)
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(String::from_utf8(out.stdout)?)
+        };
+        clear_p4_h1_in_process_memos_for_test();
+        let mut cfg = resolve_project_config_impl(&fx.proj, false, true)?;
+        let proj = fx.root.join("my proj");
+        fs::rename(&fx.proj, &proj)?;
+        cfg.root_pkg.pkg_root = proj.clone();
+        git_top(&["init", "-q"])?;
+        fs::write(fx.root.join("blob"), b"compiled")?;
+        let oid = git_top(&["hash-object", "-w", "--", "blob"])?;
+        let entry = "MY PROJ/.lake/config/0/lakefile.olean";
+        git_top(&["update-index", "--add", "--cacheinfo", &format!("100644,{},{entry}", oid.trim())])?;
+        let spelled = fx.root.join("MY PROJ");
+
+        fs::create_dir(&spelled)?;
+        ensure_no_tracked_lake_output(&cfg).context("a distinct directory under another spelling is not the workspace's")?;
+        fs::remove_dir(&spelled)?;
+
+        // The simulation of a folding filesystem: that spelling resolves to the workspace.
+        std::os::unix::fs::symlink("my proj", &spelled)?;
+        let err = match ensure_no_tracked_lake_output(&cfg) {
+            Ok(()) => panic!("a spelling that names the workspace's directory must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        let top = fx.root.canonicalize()?;
+        assert!(
+            err.contains(&format!("the workspace's Git tracks `{entry}`"))
+                && err.contains(&format!("git rm -r --cached -- 'MY PROJ/.lake/config'` in {}", top.display())),
+            "{err}"
+        );
+        fs::remove_file(&spelled)?;
+        fs::rename(&proj, &fx.proj)?;
+        Ok(())
+    }
+
+    /// The two probes the case-folding reads use, read without changing anything. This
+    /// filesystem keeps case, so a symlink stands in for a spelling a folding filesystem resolves
+    /// to the same directory (the simulation): the probes see one directory under two names, as
+    /// they would there.
+    #[test]
+    fn names_same_directory_and_case_folding_read_the_filesystem() -> Result<()> {
+        let dir = Path::new("/tmp").join(format!(
+            "turbo-lake-same-dir-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let proj = dir.join("proj");
+        fs::create_dir_all(&proj)?;
+        let run = || -> Result<()> {
+            assert!(!names_same_directory(&dir.join("PROJ"), &proj), "a spelling that names nothing is another directory");
+            fs::create_dir(dir.join("Proj"))?;
+            assert!(!names_same_directory(&dir.join("Proj"), &proj), "a distinct directory is another directory");
+            std::os::unix::fs::symlink("proj", dir.join("PROJ"))?;
+            assert!(names_same_directory(&dir.join("PROJ"), &proj), "simulated folding: one directory under two spellings");
+            assert!(names_same_directory(&dir.join("PROJ"), &dir.join("gone")), "an unreadable side counts as the same directory");
+            let snap = dir.join("snap");
+            fs::create_dir(&snap)?;
+            assert!(!directory_folds_ascii_case(&snap), "no other spelling beside it: no folding");
+            std::os::unix::fs::symlink("snap", dir.join("SNAP"))?;
+            assert!(directory_folds_ascii_case(&snap), "simulated folding: the swapped spelling names it");
+            let digits = dir.join("1234");
+            fs::create_dir(&digits)?;
+            assert!(directory_folds_ascii_case(&digits), "a name with no ASCII letter cannot be asked, and counts as folding");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 
     /// A flank pinning a known limit, not a fix: with no `lake-manifest.json`, Lake resolves the

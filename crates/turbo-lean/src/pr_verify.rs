@@ -6188,6 +6188,7 @@ fn materialize_statement_tree_refusing_lake_output(
     let mut gitlinks = BTreeMap::new();
     let mut deferred_gitlinks: Vec<(PathBuf, String)> = Vec::new();
     let mut entries = Vec::new();
+    let snapshot_folds = std::cell::OnceCell::new();
     for entry in tree.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let (header, path) = entry.split_at(
             entry
@@ -6208,10 +6209,17 @@ fn materialize_statement_tree_refusing_lake_output(
         );
         // A statement snapshot's own tree never supplies Lake output Lake would take as its own:
         // entries of every mode are read here, a submodule included, before the rules below skip
-        // or keep them.
+        // or keep them. An entry that spells a package directory in another ASCII case lands in
+        // that package's directory when the snapshot folds case, and is read as the package's
+        // then; the snapshot is still empty here, so its folding is read from its own name.
         if let Some((owner, output)) = lake_roots
             .iter()
-            .find_map(|r| r.classify(rel, fields[0]).map(|o| (r, o)))
+            .find_map(|r| {
+                r.classify(rel, fields[0], &|_: &Path| {
+                    *snapshot_folds.get_or_init(|| crate::module_builder::directory_folds_ascii_case(root))
+                })
+                .map(|o| (r, o))
+            })
         {
             return Err(tracked_lake_output_refusal(rev, owner, rel, output));
         }
@@ -7143,7 +7151,9 @@ fn tracked_lake_output_refusal(
     };
     match output {
         TrackedLakeOutput::CompiledConfig(dir) => {
-            let dir = owner.dir.join(dir);
+            // The package directory as the tree spells it, which can differ in case from the
+            // resolved one ([`crate::module_builder::LakeOutputRoot::classify`]).
+            let dir = owner.listed_dir(rel).join(dir);
             anyhow::anyhow!(
                 "{label} tracks `{}`, Lake's compiled-config cache, so Lake would load the compiled config that commit supplies instead of the configuration the snapshot holds; remove `{}` from the {branch} (run `git rm -r --cached -- {}` at the repository's top) so Lake makes its own: fail-closed static Lake config gate",
                 dir.display(),
@@ -29597,6 +29607,65 @@ end ParityNs
         res
     }
 
+    /// A tree that spells the project's directory in another ASCII case (`MY PROJ/` for
+    /// `my proj/`) puts what it tracks under that spelling into the project's own directory when
+    /// the snapshot folds case, where Lake reads it: a compiled config tracked that way is
+    /// refused before any file is written, and the command names the directory as the tree
+    /// spells it, quoted. This `/tmp` keeps case, so a symlink from the snapshot root's
+    /// case-swapped name to the root stands in for a folding one. That is the simulation: the
+    /// probe reads one directory under both names. Without it the snapshot keeps the two
+    /// spellings apart and takes the tree, and the config lands beside the project, not in it.
+    #[test]
+    fn statement_snapshot_refuses_a_spelling_the_snapshot_folds_into_the_project() -> Result<()> {
+        let dir = Path::new("/tmp").join(format!(
+            "turbo-lake-fold-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let repo = dir.join("repo");
+        let proj = repo.join("my proj");
+        fs::create_dir_all(&proj)?;
+        let run = || -> Result<()> {
+            fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(proj.join("lakefile.toml"), "name = \"ws\"\n[[lean_lib]]\nname = \"Root\"\n")?;
+            fs::write(proj.join("Root.lean"), "theorem ok : True := trivial\n")?;
+            let cache = repo.join("MY PROJ/.lake/config/0/lakefile.olean");
+            fs::create_dir_all(cache.parent().unwrap())?;
+            fs::write(&cache, b"compiled\n")?;
+            git_init_and_commit(&repo, "two spellings of the project directory")?;
+            let roots = [crate::module_builder::LakeOutputRoot::lake_only(PathBuf::from("my proj"))];
+            let materialize = |root: &Path| {
+                materialize_statement_tree_refusing_lake_output(&repo, "HEAD", root, None, Path::new("my proj"), None, &roots)
+            };
+
+            let folded = dir.join("snap");
+            fs::create_dir(&folded)?;
+            // The simulation of a folding snapshot: its case-swapped name names it.
+            std::os::unix::fs::symlink("snap", dir.join("SNAP"))?;
+            let err = materialize(&folded)
+                .err()
+                .context("a spelling the snapshot folds into the project must be refused")?;
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("HEAD tracks `MY PROJ/.lake/config`")
+                    && msg.contains("git rm -r --cached -- 'MY PROJ/.lake/config'"),
+                "{msg}"
+            );
+            assert!(fs::read_dir(&folded)?.next().is_none(), "refused before any file is written");
+
+            let plain = dir.join("plain");
+            fs::create_dir(&plain)?;
+            materialize(&plain).context("a snapshot that keeps case takes the tree")?;
+            assert!(plain.join("my proj/Root.lean").is_file(), "control: the project was written");
+            assert!(plain.join("MY PROJ/.lake/config/0/lakefile.olean").is_file(), "control: so was the other spelling");
+            assert!(!plain.join("my proj/.lake").exists(), "the config lands beside the project, not in it");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
     /// An untrusted build takes the project's tracked Lake output because it clears the project's
     /// `.lake` and build directory before Lake runs, at its own reading of the build directory:
     /// after that clear, the snapshot holds none of the entries a trusted build would refuse for
@@ -29648,7 +29717,7 @@ end ParityNs
                 let text = String::from_utf8_lossy(entry);
                 let (header, path) = text.split_once('\t').context("ls-tree entry")?;
                 let mode = header.split(' ').next().unwrap_or("");
-                if project_root.classify(Path::new(path), mode).is_some() {
+                if project_root.classify(Path::new(path), mode, &|_: &Path| false).is_some() {
                     classed.push(path.to_string());
                 }
             }
