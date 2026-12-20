@@ -1408,7 +1408,9 @@ mod check_ownership {
 
     /// The spawn's `LD_LIBRARY_PATH` derives from the same resolved build root as its
     /// `LEAN_PATH` entry, as the module-compile builder's does: under a custom `buildDir` the
-    /// project's native-library dir moves with its oleans. Control: the default layout's dir
+    /// project's native-library dir moves with its oleans. A configured `nativeLibDir` and a
+    /// manifest dependency under its own `buildDir` follow the same rule, and the project's
+    /// configured dirs come before its default-layout dir. Control: the default layout's dir
     /// is on `LD_LIBRARY_PATH` before the config changes.
     #[cfg(unix)]
     #[test]
@@ -1438,6 +1440,51 @@ mod check_ownership {
             "the custom build root's native-library dir must be on LD_LIBRARY_PATH beside its \
              oleans: {}",
             moved["LD_LIBRARY_PATH"]
+        );
+        // A configured `nativeLibDir`, and a manifest dependency with its own `buildDir`: the
+        // configured dirs come from each package's own build root, and the project's come
+        // BEFORE its default-layout dir, since the loader takes the first dir that holds a
+        // name and a stale default must not shadow the configured one.
+        fs::create_dir_all(dir.join("vendor/dep"))?;
+        fs::write(
+            dir.join("vendor/dep/lakefile.toml"),
+            "name = \"dep\"\nbuildDir = \"dbuild\"\n[[lean_lib]]\nname = \"Dep\"\n",
+        )?;
+        fs::write(dir.join("vendor/dep/Dep.lean"), "def depValue : Nat := 2\n")?;
+        fs::write(
+            dir.join("lakefile.toml"),
+            "name = \"app\"\nbuildDir = \"out\"\nnativeLibDir = \"native\"\n[[lean_lib]]\nname = \"App\"\n\
+             [[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n",
+        )?;
+        fs::write(
+            dir.join("lake-manifest.json"),
+            "{\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"name\":\"dep\",\"dir\":\"vendor/dep\",\"configFile\":\"lakefile.toml\",\"inherited\":false}],\"name\":\"app\"}\n",
+        )?;
+        let configured = spawn_lake_env(&dir)?;
+        let ld: Vec<PathBuf> = std::env::split_paths(&configured["LD_LIBRARY_PATH"]).collect();
+        let at = |want: &Path| ld.iter().position(|p| p == want);
+        let dep_root = dir.join("vendor/dep").canonicalize()?;
+        assert!(
+            std::env::split_paths(&configured["LEAN_PATH"])
+                .any(|p| p == dep_root.join("dbuild/lib/lean")),
+            "premise: the dependency's own build root holds its LEAN_PATH entry: {}",
+            configured["LEAN_PATH"]
+        );
+        let (native, lib, stale, dep_lib) = (
+            at(&dir.join("out/native")),
+            at(&dir.join("out/lib")),
+            at(&dir.join(".lake/build/lib")),
+            at(&dep_root.join("dbuild/lib")),
+        );
+        assert!(
+            native.is_some() && lib.is_some() && stale.is_some() && dep_lib.is_some(),
+            "the configured nativeLibDir, the build root's lib, the default-layout dir and the \
+             dependency's own build-root lib must all be on LD_LIBRARY_PATH: {ld:?}"
+        );
+        assert!(
+            native < stale && lib < stale,
+            "the project's configured native-library dirs must come before its default-layout \
+             dir, which would otherwise shadow them: {ld:?}"
         );
         Ok(())
     }
