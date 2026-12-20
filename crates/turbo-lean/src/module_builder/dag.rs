@@ -9601,8 +9601,9 @@ fn manifest_entry_checkout(packages_dir: &Path, dir: &Path) -> Option<PathBuf> {
 /// Lake has to fetch, which the offline environment stops, and an entry no `require` reaches is
 /// never touched; that passes here.
 ///
-/// HEAD is read from the repository's Git files without running Git; whether the repository
-/// holds the commit is asked of trusted Git ([`checkout_lacks_commit`]). A HEAD that does not
+/// HEAD is read from the repository's Git files without running Git, and from trusted Git when
+/// those files do not resolve it ([`checkout_head_by_git`]); whether the repository holds the
+/// commit is asked of trusted Git ([`checkout_lacks_commit`]). A HEAD that does not
 /// resolve to a commit and a revision that is not a full commit id are refused unless the
 /// repository lacks the revision, since the comparison cannot be made; an entry that names no
 /// revision is refused outright. The guard cannot tell a stale entry from one a `require`
@@ -9650,8 +9651,11 @@ fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, remedy: &st
             ));
         };
         let is_commit_id = matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit());
-        let head = read_git_head_sha_no_exec(&checkout);
-        if is_commit_id && matches!(&head, Some(Some(h)) if h.eq_ignore_ascii_case(rev)) {
+        let head = match read_git_head_sha_no_exec(&checkout) {
+            Some(Some(head)) => Some(head),
+            _ => checkout_head_by_git(&checkout),
+        };
+        if is_commit_id && head.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(rev)) {
             continue;
         }
         if checkout_lacks_commit(&checkout, rev) {
@@ -9661,15 +9665,31 @@ fn ensure_manifest_checkouts_at_their_revisions(cfg: &ProjectConfig, remedy: &st
             _ if !is_commit_id => format!(
                 "`{rev}`, which its manifest entry names instead of a commit id, so the gate cannot tell which tree Lake would load; record the commit id in lake-manifest.json"
             ),
-            Some(Some(head)) => format!(
+            Some(head) => format!(
                 "its manifest revision {rev}, a tree the gate never read: the checkout is at {head}; check out {rev} there or record {head} in lake-manifest.json, or {remedy}"
             ),
-            _ => format!(
+            None => format!(
                 "its manifest revision {rev}, and the gate cannot read which commit the checkout is at; check out {rev} there, or {remedy}"
             ),
         }));
     }
     Ok(())
+}
+
+/// The commit trusted Git reads at HEAD of the repository at `checkout/.git`, for a HEAD the
+/// no-exec reader ([`read_git_head_sha_no_exec`]) cannot resolve, such as a reftable
+/// repository, a symlinked `.git`, or a symbolic ref that names another. It asks what Lake asks
+/// (`rev-parse --verify HEAD`, `getHeadRevision?` at Lake 4.37), with the same isolation as
+/// [`checkout_lacks_commit`]. `None` when Git gives no commit id.
+fn checkout_head_by_git(checkout: &Path) -> Option<String> {
+    let mut git = crate::trusted_tools::git(checkout).ok()?;
+    git.arg("--git-dir")
+        .arg(checkout.join(".git"))
+        .args(["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD"])
+        .current_dir("/");
+    let out = git.output().ok()?;
+    let head = String::from_utf8(out.stdout).ok()?.trim().to_ascii_lowercase();
+    (out.status.success() && matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit())).then_some(head)
 }
 
 /// Whether trusted Git, asked about the repository at `checkout/.git`, finds no commit `rev`
@@ -16729,9 +16749,9 @@ mod tests {
             return Ok(());
         };
         // Restored on exit, so the Git this cell picks does not reach later tests.
-        let _git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
+        let git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
         if std::env::var_os("TURBO_LEAN_GIT").is_none() {
-            std::env::set_var("TURBO_LEAN_GIT", &git_bin);
+            git_guard.set("TURBO_LEAN_GIT", &git_bin);
         }
         let git = |args: &[&str]| -> Result<String> {
             let out = Command::new(&git_bin)
@@ -16806,6 +16826,78 @@ mod tests {
             "{err}"
         );
         ensure_trusted_stock_lake_may_load_workspace(&in_sub(&c1))?;
+        Ok(())
+    }
+
+    /// A checkout whose HEAD the no-exec reader cannot resolve is asked of trusted Git before the
+    /// guard refuses it, as Lake asks Git (`rev-parse --verify HEAD`). With its `.git` a symlink,
+    /// which the reader does not follow, a checkout at its pinned commit passes, and one off it is
+    /// refused naming the commit Git reads. Control: a checkout whose branch lives only in
+    /// `packed-refs`, which the reader resolves, passes at its pin.
+    #[test]
+    fn trusted_stock_lake_reads_a_head_only_git_resolves() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&P4_H1_ENV_KEYS);
+        let fx = P4H1LakeFixture::new("git-head")?;
+        fx.apply_env(&env_guard);
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&fx.proj)? else {
+            return Ok(());
+        };
+        let git_guard = P4H1EnvGuard::new(&["TURBO_LEAN_GIT"]);
+        if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+            git_guard.set("TURBO_LEAN_GIT", &git_bin);
+        }
+        let git = |args: &[&str]| -> Result<String> {
+            let out = Command::new(&git_bin)
+                .arg("-C")
+                .arg(&fx.otherdep_dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"])
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        git(&["init", "-q"])?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-q", "-m", "c1"])?;
+        let c1 = git(&["rev-parse", "HEAD"])?;
+        fs::write(fx.otherdep_dir.join("Extra.lean"), "def e := 1\n")?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-q", "-m", "c2"])?;
+        let c2 = git(&["rev-parse", "HEAD"])?;
+        git(&["pack-refs", "--all"])?;
+        assert!(!fx.otherdep_dir.join(".git/refs/heads/main").exists(), "premise: the branch lives only in packed-refs");
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg = resolve_project_config_with_trust(&fx.proj, false)?;
+        let pinned_at = |rev: &str| {
+            let mut pinned = cfg.clone();
+            for mp in pinned.manifest_packages.iter_mut().filter(|mp| mp.name == "otherdep") {
+                mp.rev = Some(rev.to_string());
+            }
+            pinned
+        };
+        ensure_trusted_stock_lake_may_load_workspace(&pinned_at(&c2))?;
+        let gitdir = fx.root.join("otherdep.git");
+        fs::rename(fx.otherdep_dir.join(".git"), &gitdir)?;
+        std::os::unix::fs::symlink(&gitdir, fx.otherdep_dir.join(".git"))?;
+        assert_eq!(read_git_head_sha_no_exec(&fx.otherdep_dir), None, "premise: the no-exec reader cannot resolve this HEAD");
+        ensure_trusted_stock_lake_may_load_workspace(&pinned_at(&c2))?;
+        git(&["checkout", "-q", "--detach", &c1])?;
+        let err = match ensure_trusted_stock_lake_may_load_workspace(&pinned_at(&c2)) {
+            Ok(()) => panic!("a checkout off its pinned commit must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("`otherdep`")
+                && err.contains(&format!("its manifest revision {c2}"))
+                && err.contains(&format!("the checkout is at {c1}")),
+            "{err}"
+        );
         Ok(())
     }
 
