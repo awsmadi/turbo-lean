@@ -6768,6 +6768,9 @@ fn statement_toolchain_command(
         .context("Kernel statement builds require a working bubblewrap sandbox")?;
     let prefix = lib.parent().context("Missing stock toolchain prefix")?;
     let mut command = Command::new(bwrap);
+    // The stack pins the shared default, as the untrusted compile and the sandbox probe do, and
+    // as the trusted arm resolves to with no override: a statement that elaborates there must not
+    // overflow here alone, and no caller's override reaches the sandbox.
     command
         .args([
             "--unshare-all",
@@ -6782,7 +6785,7 @@ fn statement_toolchain_command(
             "2",
             "--setenv",
             "LEAN_STACK_SIZE_KB",
-            "65536",
+            crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB,
             "--setenv",
             "PATH",
         ])
@@ -18352,6 +18355,39 @@ root = "Spoof"
                 && pr_err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_some(),
             "the full resolve stops it, on the marker, before any statement build: {pr_err:#}"
         );
+        Ok(())
+    }
+
+    /// The untrusted stock-toolchain statement command pins the shared default stack in its
+    /// sandbox, as the untrusted compile and the sandbox probe do, whatever stack the caller's
+    /// environment asks for.
+    #[test]
+    fn untrusted_statement_command_pins_the_shared_default_stack() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("untrusted_stack_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        if !crate::pack::tests::skip_unless_toolchain(&dir)
+            || crate::module_builder::probe_bwrap_sandbox(&dir).is_none()
+        {
+            return Ok(());
+        }
+        let _stack = crate::pack::tests::ScopedEnvVar::set("LEAN_STACK_SIZE_KB", "424242");
+        let command = statement_lake_command(&dir, true)?;
+        let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let pinned = args
+            .windows(3)
+            .find(|w| w[0] == "--setenv" && w[1] == "LEAN_STACK_SIZE_KB")
+            .map(|w| w[2].clone());
+        assert_eq!(pinned.as_deref(), Some(crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB), "{args:?}");
         Ok(())
     }
 
