@@ -1600,9 +1600,14 @@ fn warn_remote_sentinel_once(dir: &Path, e: &anyhow::Error) {
         format!("{:?}\u{0}{e:#}", dir.as_os_str()),
         "remote-sentinel",
     ) {
+        // The cause can carry caller-supplied entry text, so it is cut like any caller value
+        // a warning echoes.
+        let cause = format!("{e:#}");
         eprintln!(
-            "[turbo-lean] warning: serving the remote search-path SENTINEL for `{}`: {e:#}",
-            dir.display()
+            "[turbo-lean] warning: serving the remote search-path SENTINEL for `{}`: {}{}",
+            dir.display(),
+            crate::module_builder::warn_echo(&cause),
+            crate::module_builder::warn_echo_note(&cause)
         );
     }
 }

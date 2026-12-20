@@ -1014,9 +1014,14 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
             format!("{:?}\u{0}{e:#}", project_dir.as_os_str()),
             "degraded-search-dir-resolve",
         ) {
+            // The cause can carry caller-supplied entry text, so it is cut like any
+            // caller value a warning echoes.
+            let cause = format!("{e:#}");
             eprintln!(
-                "[turbo-lean] warning: olean search dirs for `{}` did not resolve ({reason}); split and shard results are not cached while this cause holds (named once per process): {e:#}",
-                project_dir.display()
+                "[turbo-lean] warning: olean search dirs for `{}` did not resolve ({reason}); split and shard results are not cached while this cause holds (named once per process): {}{}",
+                project_dir.display(),
+                crate::module_builder::warn_echo(&cause),
+                crate::module_builder::warn_echo_note(&cause)
             );
         }
     };
