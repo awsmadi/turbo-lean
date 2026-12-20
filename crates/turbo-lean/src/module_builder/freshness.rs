@@ -845,8 +845,8 @@ pub(crate) fn resolved_lean_stack_size_kb() -> String {
 
 /// The one spelling of the default module-compile stack size, shared by the chokepoint
 /// above, the untrusted pin (`ModuleCompileEnv::from_paths`), its enforcement belt in the
-/// command builder, and the tests that assert the fallback — so the value cannot drift
-/// between the rule and its pins.
+/// command builder, the identity probes' sandbox pins, and the tests that assert the
+/// fallback — so the value cannot drift between the rule and its pins.
 pub(crate) const DEFAULT_LEAN_STACK_SIZE_KB: &str = "262144";
 
 /// The hard LEAN_PATH entry arm shared by every builder that mints its own entries (the

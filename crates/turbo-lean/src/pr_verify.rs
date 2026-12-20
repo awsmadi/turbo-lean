@@ -4674,7 +4674,7 @@ fn run_lean_temp_file(
             "4",
             "--setenv",
             "LEAN_STACK_SIZE_KB",
-            "262144",
+            crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB,
             "--setenv",
             "TURBO_LEAN_PROBE_NONCE",
             &nonce,
@@ -6399,20 +6399,31 @@ pub(crate) fn statement_lean_command_with_binds(
 }
 
 /// The project configuration, `LEAN_PATH` and `LD_LIBRARY_PATH` the declaration-identity probe
-/// compiles `project` under: the `lean-toolchain` it pins, its statically resolved (or bare)
-/// configuration and the search path built from that alone when `is_untrusted` (no caller
-/// `LEAN_PATH`). Callers that must elaborate in the same environment as the probe resolve it here.
+/// compiles `project` under: its two halves below, composed. Callers that must elaborate in the
+/// same environment as the probe resolve it here.
 pub(crate) fn probe_lean_project_env(
     project: &Path,
     is_untrusted: bool,
 ) -> Result<(crate::module_builder::ProjectConfig, String, String)> {
-    let toolchain = detect_toolchain(project);
-    let cfg = resolve_static_or_bare_project_config(project, &toolchain)?;
-    // The FALLIBLE builder: a failed search path must propagate rather than feed the NUL
-    // sentinel into an untrusted env map, where the probe would verify against nothing.
-    let (lean_path, ld_library_path) =
-        crate::module_builder::try_build_lean_search_path(&cfg, is_untrusted)?;
+    let cfg = probe_lean_project_config(project)?;
+    let (lean_path, ld_library_path) = probe_lean_search_paths(&cfg, is_untrusted)?;
     Ok((cfg, lean_path, ld_library_path))
+}
+
+/// The probe's configuration half: the `lean-toolchain` `project` pins and its statically
+/// resolved (or bare) configuration.
+fn probe_lean_project_config(project: &Path) -> Result<crate::module_builder::ProjectConfig> {
+    resolve_static_or_bare_project_config(project, &detect_toolchain(project))
+}
+
+/// The probe's search-path half, built from `cfg` alone when `is_untrusted` (no caller
+/// `LEAN_PATH`). The FALLIBLE builder: a failed search path must propagate rather than feed
+/// the NUL sentinel into an env map, where the probe would verify against nothing.
+fn probe_lean_search_paths(
+    cfg: &crate::module_builder::ProjectConfig,
+    is_untrusted: bool,
+) -> Result<(String, String)> {
+    crate::module_builder::try_build_lean_search_path(cfg, is_untrusted)
 }
 
 /// Once per (project, cause): the trusted probe dropping from the bwrap sandbox to DAC
@@ -6463,11 +6474,10 @@ pub(crate) fn probe_lean_ro_bwrap_command(
         });
         return Ok(None);
     };
-    // The probe's two steps split by cause: a config-resolve failure may downgrade to DAC
-    // (permission bits isolate without a static model), while a search-path failure
+    // The probe env's two halves split by cause: a config-resolve failure may downgrade to
+    // DAC (permission bits isolate without a static model), while a search-path failure
     // propagates in both modes, since the broken dir breaks DAC and bwrap alike.
-    let toolchain = detect_toolchain(project);
-    let cfg = match resolve_static_or_bare_project_config(project, &toolchain) {
+    let cfg = match probe_lean_project_config(project) {
         Ok(cfg) => cfg,
         Err(e) if require_sandbox => return Err(e),
         Err(e) => {
@@ -6480,11 +6490,10 @@ pub(crate) fn probe_lean_ro_bwrap_command(
             return Ok(None);
         }
     };
-    // The FALLIBLE builder: a failed search path must propagate rather than feed the
-    // NUL sentinel (or a silent DAC downgrade) into a probe that would verify against
-    // a path nothing can serve.
+    // Never a silent DAC downgrade either: a probe over a path nothing can serve
+    // verifies nothing in any posture.
     let (base_lean_path_env, ld_library_path_env) =
-        crate::module_builder::try_build_lean_search_path(&cfg, require_sandbox)?;
+        probe_lean_search_paths(&cfg, require_sandbox)?;
     let tc_prefix = cfg
         .toolchain_lib
         .parent()
@@ -6513,6 +6522,9 @@ pub(crate) fn probe_lean_ro_bwrap_command(
     }
     let lean_path_env = lp_parts.join(":");
     let mut command = Command::new(bwrap);
+    // The stack pins the shared default in both modes, as the untrusted compile does
+    // (`ModuleCompileEnv::from_paths`): the probe's verdict must not depend on a caller's
+    // stack override.
     command
         .args([
             "--unshare-all",
@@ -6527,7 +6539,7 @@ pub(crate) fn probe_lean_ro_bwrap_command(
             "4",
             "--setenv",
             "LEAN_STACK_SIZE_KB",
-            "262144",
+            crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB,
             "--setenv",
             "TURBO_LEAN_PROBE_NONCE",
             probe_nonce,
@@ -6695,10 +6707,9 @@ fn statement_toolchain_command(
             .env("PATH", tools.path())
             .env_remove("LEAN_PATH")
             .env_remove("LEAN_SRC_PATH")
-            // The one chokepoint spells the stack size: a caller override is validated
-            // and re-spelled canonically (garbage falls back to the default, warned
-            // once), instead of this arm forwarding whatever bytes sit in the process
-            // env beside its own copy of the default literal.
+            // The stack comes from the chokepoint: a caller override is validated and
+            // re-spelled canonically (garbage falls back to the default, warned once),
+            // instead of this arm forwarding whatever bytes sit in the process env.
             .env(
                 "LEAN_STACK_SIZE_KB",
                 crate::module_builder::resolved_lean_stack_size_kb(),
