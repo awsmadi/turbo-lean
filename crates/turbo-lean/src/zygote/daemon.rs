@@ -2159,9 +2159,10 @@ pub(crate) struct McpCallerCarry {
     pub(crate) lean_stack_size_kb: Option<String>,
 }
 
-/// The WHOLE wire body of a forwarded `/mcp` request: the carry plus the request's other
-/// five fields, ONE struct the client serializes and the server handler deserializes, so
-/// every wire name lives in exactly one place (`McpCallerCarry`'s doc).
+/// The part of a forwarded `/mcp` request's wire body that the server handler reads: the
+/// carry plus the request's other four fields, ONE struct the client serializes (inside
+/// [`McpForwardWire`]) and the server handler deserializes, so every name it carries lives
+/// in exactly one place (`McpCallerCarry`'s doc).
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct McpForwardBody {
     #[serde(flatten)]
@@ -2170,17 +2171,24 @@ pub(crate) struct McpForwardBody {
     #[serde(default)]
     pub(crate) project_dir: Option<PathBuf>,
     pub(crate) cache_dir: PathBuf,
-    /// Written by the client, never read back through this struct: the server's raw-body
-    /// peek (`inbound_policy_from_body`, which serves every POST path) is the one read of
-    /// the policy, so the handler skips the key on deserialize and no second read can
-    /// disagree with the peek. A deserialized body therefore always holds an EMPTY map
-    /// here: serve-side code reads the installed inbound policy, never this field.
-    #[serde(skip_deserializing)]
-    pub(crate) policy_tags: std::collections::BTreeMap<String, String>,
-    /// Same leniency: the raw peek tolerates `"timeout_ms": "5000"`, `-1` or `1.5` by
-    /// reading its default, so the typed field does too.
+    /// The raw peek tolerates `"timeout_ms": "5000"`, `-1` or `1.5` by reading its default,
+    /// so the typed field does too.
     #[serde(default, deserialize_with = "lenient_timeout_ms")]
     pub(crate) timeout_ms: Option<u64>,
+}
+
+/// The WHOLE wire body of a forwarded `/mcp` request, as the client writes it: the shared
+/// [`McpForwardBody`] plus `policy_tags`, the one field no typed reader takes. It is
+/// serialize-only and the server's struct has no such field, so serve-side code cannot
+/// read the policy through a type: the server's raw-body peek (`inbound_policy_from_body`,
+/// which serves every POST path) is its one read, and no second read can disagree with
+/// it. Each wire name lives in exactly one place: `policy_tags` here, the rest in the
+/// shared struct.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpForwardWire {
+    #[serde(flatten)]
+    pub(crate) body: McpForwardBody,
+    pub(crate) policy_tags: std::collections::BTreeMap<String, String>,
 }
 
 /// The policy-tags leniency is DELIBERATE and fail-safe: an unreadable map reads as
@@ -2215,17 +2223,19 @@ pub(crate) fn mcp_forward_body(
     project_dir: Option<PathBuf>,
     cache_dir: PathBuf,
     carry: McpCallerCarry,
-) -> McpForwardBody {
-    McpForwardBody {
-        carry,
-        request: req.clone(),
-        project_dir,
-        cache_dir,
+) -> McpForwardWire {
+    McpForwardWire {
+        body: McpForwardBody {
+            carry,
+            request: req.clone(),
+            project_dir,
+            cache_dir,
+            timeout_ms: req
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .or_else(invocation_timeout_ms),
+        },
         policy_tags: super::mcp_caller_policy(),
-        timeout_ms: req
-            .get("timeout_ms")
-            .and_then(|v| v.as_u64())
-            .or_else(invocation_timeout_ms),
     }
 }
 
@@ -2272,7 +2282,8 @@ pub(crate) fn forward_mcp_request(
     // stays None: "the client had no value" must not become a carried default.
     let caller_lean_stack_size_kb = crate::module_builder::inherited_lean_stack_size_kb()
         .map(|_| crate::module_builder::resolved_lean_stack_size_kb());
-    // The whole wire body goes through the ONE shared struct (its doc has the why).
+    // The whole wire body goes through the one wire type (`McpForwardWire`; the docs there
+    // and on the shared struct have the why).
     let forward = mcp_forward_body(
         req,
         project_dir.map(absolute).transpose()?,
@@ -2287,7 +2298,7 @@ pub(crate) fn forward_mcp_request(
     let body = serde_json::to_vec(&forward)?;
     // The HTTP deadline is the BODY's own timeout field: one derivation, so it cannot
     // drift from what the server was told.
-    let timeout = forward.timeout_ms;
+    let timeout = forward.body.timeout_ms;
     let route = LocalDaemonRoute {
         home: cache_root,
         store_dir: cache_dir.map(Path::to_path_buf),

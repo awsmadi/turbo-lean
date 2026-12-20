@@ -12987,12 +12987,13 @@ exec '{real}' "$@"
         Ok(())
     }
 
-    /// The forwarded request's WHOLE body crosses the client/server boundary through ONE
-    /// shared struct; this builds a body with the forwarder's own ungated helper (the
-    /// forwarder itself is compiled out of tests), serializes it the way the wire sees it,
-    /// and deserializes it as `crate::zygote::McpForwardBody`, the SERVER handler's exact
-    /// type and call shape. The nine wire names (the four carry fields flatten to the top
-    /// level) are the pinned contract.
+    /// The forwarded request's body crosses the client/server boundary through ONE shared
+    /// struct, which the client's wire type wraps with `policy_tags`; this builds the wire
+    /// body with the forwarder's own ungated helper (the forwarder itself is compiled out of
+    /// tests), serializes it the way the wire sees it, and deserializes it as
+    /// `crate::zygote::McpForwardBody`, the SERVER handler's exact type and call shape. The
+    /// nine wire names (the four carry fields flatten to the top level) are the pinned
+    /// contract.
     #[test]
     fn mcp_caller_carry_round_trips_its_wire_names() {
         let carry = super::daemon::McpCallerCarry {
@@ -13004,18 +13005,18 @@ exec '{real}' "$@"
         // The request carries its own timeout, so the helper's env-read fallback
         // (`invocation_timeout_ms`) is never consulted and the body is deterministic.
         let req = serde_json::json!({"method": "tools/list", "timeout_ms": 7});
-        let body = super::daemon::mcp_forward_body(
+        let forward = super::daemon::mcp_forward_body(
             &req,
             Some(PathBuf::from("/p")),
             PathBuf::from("/c"),
             carry,
         );
         assert_eq!(
-            body.timeout_ms,
+            forward.body.timeout_ms,
             Some(7),
             "the body's timeout field is the request's own (it is also the forwarder's HTTP deadline)"
         );
-        let wire = serde_json::to_vec(&body).expect("the body serializes");
+        let wire = serde_json::to_vec(&forward).expect("the body serializes");
         let v: serde_json::Value = serde_json::from_slice(&wire).expect("the wire is JSON");
         let obj = v.as_object().expect("the body serializes to an object");
         let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
@@ -13074,17 +13075,13 @@ exec '{real}' "$@"
             r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c","policy_tags":{"trust":"untrusted","depth":3}}"#,
         )
         .expect("a malformed policy_tags must not fail the typed read");
-        // ONE read of the policy on the serve side: the raw-body peek. The typed struct
-        // never consumes `policy_tags`, so even a well-formed map on the wire reads empty
-        // here, and no second read can disagree with the peek.
-        let tagged: crate::zygote::McpForwardBody = serde_json::from_str(
+        // ONE read of the policy on the serve side: the raw-body peek. The server's struct
+        // has no `policy_tags` field (only the client's serialize-only wire type does), so
+        // no typed read of it can compile, and a well-formed map on the wire is ignored.
+        serde_json::from_str::<crate::zygote::McpForwardBody>(
             r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c","policy_tags":{"trust":"untrusted"}}"#,
         )
         .expect("a well-formed policy_tags deserializes");
-        assert!(
-            tagged.policy_tags.is_empty(),
-            "the typed read must not consume policy_tags (the peek is its one read)"
-        );
     }
 
     /// The three strict-refusal lines the sorry-caused gate admits are the worker's own,

@@ -1211,12 +1211,12 @@ pub fn serve_cas_http_with_auth(
 
             match (method, path) {
                 ("POST", "/mcp") if local_transport && token_verified => {
-                    // The whole body comes through the ONE shared struct the client
-                    // serializes (`McpForwardBody`, the carry flattened inside it), so
-                    // none of the wire names can drift between the two sides. Its
-                    // `policy_tags` and `timeout_ms` are consumed by the raw-body peeks
-                    // above this match, which serve every POST path; the handler reads
-                    // the rest.
+                    // The body comes through the ONE shared struct the client serializes
+                    // (`McpForwardBody`, the carry flattened inside it), so none of its
+                    // wire names can drift between the two sides. `policy_tags` (which
+                    // only the client's wire type carries) and `timeout_ms` are consumed
+                    // by the raw-body peeks above this match, which serve every POST
+                    // path; the handler reads the rest.
                     let handled = serde_json::from_slice::<crate::zygote::McpForwardBody>(&body).map_err(anyhow::Error::from).and_then(|mut req| {
                         anyhow::ensure!(req.carry.caller_cwd.is_absolute(), "MCP caller_cwd must be absolute");
                         crate::module_builder::path_to_utf8_lean_path_entry(&req.carry.caller_cwd)?;
