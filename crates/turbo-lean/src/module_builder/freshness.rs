@@ -3049,6 +3049,14 @@ enum PinScope<'a> {
     /// else in the whole checkout must be clean, since the pin covers the whole repository.
     /// `dir` must also be a tree of the pinned commit. The whole verdict shares one memo entry,
     /// so every module of the package after the first runs no Git.
+    ///
+    /// Only `dir/<buildDir>` is exempt, nothing else under `dir/.lake`. That covers a built
+    /// `lakefile.lean` package too: Lake 4.35 to 4.37 cache the compiled config (`.olean`,
+    /// `.olean.trace`, `.olean.lock`) under the workspace's own `.lake/config/<package index>/`
+    /// (`LoadConfig.configDir` is built from the workspace directory, not the package's), and
+    /// leave only an empty `.lake` directory in the package, which `git status` does not list.
+    /// The pin fixtures below use `lakefile.toml`, so they do not observe that case; the Lake
+    /// test `lake_builds_a_lean_config_dependency_without_writes_outside_its_build_dir` does.
     SubDir {
         dir: &'a Path,
         pkg: Option<&'a PackageConfig>,
@@ -12303,5 +12311,87 @@ lean_lib Smoke where
             "a new memo window reads Git again"
         );
         Ok(())
+    }
+
+    /// The Lake fact the `subDir` pin check rests on: building a dependency whose config is a
+    /// `lakefile.lean` writes no file into the dependency's directory outside its build dir. Lake
+    /// caches the compiled config under the workspace's `.lake/config/`. Runs the project's
+    /// toolchain through `lake`, like the module's other Lake builds.
+    #[cfg(unix)]
+    #[test]
+    fn lake_builds_a_lean_config_dependency_without_writes_outside_its_build_dir() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!(
+            "turbo_lean_config_cache_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let dep = ws.join("vendor/dep");
+        fs::create_dir_all(&dep)?;
+        let toolchain = include_str!("../../../../lean/lean-toolchain");
+        for (path, body) in [
+            (ws.join("lean-toolchain"), toolchain),
+            (
+                ws.join("lakefile.toml"),
+                "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n[[lean_lib]]\nname = \"App\"\n",
+            ),
+            (ws.join("App.lean"), "import Dep\ndef app : Nat := dep + 1\n"),
+            (dep.join("lean-toolchain"), toolchain),
+            (
+                dep.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage dep\n@[default_target]\nlean_lib Dep\n",
+            ),
+            (dep.join("Dep.lean"), "def dep : Nat := 1\n"),
+        ] {
+            fs::write(path, body)?;
+        }
+        let files_under = |root: &Path| -> Result<BTreeSet<PathBuf>> {
+            let mut out = BTreeSet::new();
+            for entry in walkdir::WalkDir::new(root) {
+                let entry = entry?;
+                if !entry.file_type().is_dir() {
+                    out.insert(entry.path().strip_prefix(root)?.to_path_buf());
+                }
+            }
+            Ok(out)
+        };
+        let sources = files_under(&dep)?;
+        let out = std::process::Command::new("lake")
+            .arg("build")
+            .current_dir(&ws)
+            .output()?;
+        let res = (|| -> Result<()> {
+            anyhow::ensure!(
+                out.status.success(),
+                "lake build: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let after = files_under(&dep)?;
+            assert!(
+                after.contains(Path::new(".lake/build/lib/lean/Dep.olean")),
+                "control: the dependency was built into its own build dir: {after:?}"
+            );
+            let outside: Vec<&PathBuf> = after
+                .iter()
+                .filter(|p| !sources.contains(*p) && !p.starts_with(".lake/build"))
+                .collect();
+            assert!(
+                outside.is_empty(),
+                "Lake wrote into the dependency outside its build dir: {outside:?}"
+            );
+            let cached = files_under(&ws.join(".lake/config"))?;
+            assert!(
+                cached.iter().any(|p| p.file_name().is_some_and(|n| n == "lakefile.olean")),
+                "control: the compiled `lakefile.lean` is cached in the workspace: {cached:?}"
+            );
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&base);
+        res
     }
 }
