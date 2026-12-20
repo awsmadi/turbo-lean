@@ -2160,6 +2160,42 @@ mod check_ownership {
         Ok(())
     }
 
+    /// A flag-only row (what an older binary wrote for a degraded split: the flag, no
+    /// recorded reason, shard keys still marked) stays degraded when this binary reads it
+    /// and writes it again: the rewrite carries the flag, invents no reason, and the row
+    /// read back still reads degraded. Without the flag on the rewrite the row would read
+    /// healthy beside marked keys. Control: a healthy row rewrites healthy, with no flag.
+    #[test]
+    fn split_result_keeps_a_flag_only_row_degraded_through_a_rewrite() -> Result<()> {
+        let src = "import App\ndef x : Nat := 1\n";
+        let known = format!("{INVALID_SEARCH_DIRS_PREFIX}:invalid_project_lib_dirs:feed-1:call0");
+        let degraded = crate::splitter::split_lean_source(src, std::slice::from_ref(&known));
+        let mut row = serde_json::to_value(&degraded)?;
+        let obj = row.as_object_mut().expect("a split serializes as an object");
+        assert!(obj.remove("deps_degrade_reason").is_some(), "fixture: a fresh row records it");
+        obj.insert("deps_degraded".to_string(), serde_json::Value::Bool(true));
+        let legacy: crate::splitter::SplitResult = serde_json::from_value(row)?;
+        assert!(legacy.deps_degraded(), "fixture: the flag-only row reads degraded");
+        assert_eq!(legacy.deps_degrade_reason(), None, "fixture: no recorded reason");
+        let rewritten = serde_json::to_value(&legacy)?;
+        assert_eq!(
+            rewritten.get("deps_degraded"),
+            Some(&serde_json::Value::Bool(true)),
+            "the rewrite carries the flag: {rewritten}"
+        );
+        assert!(rewritten.get("deps_degrade_reason").is_none(), "no reason is invented");
+        let back: crate::splitter::SplitResult = serde_json::from_value(rewritten)?;
+        assert!(back.deps_degraded(), "the rewritten row must not read healthy");
+        assert_eq!(back.deps_degrade_reason(), None);
+        let healthy = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
+        let healthy_back: crate::splitter::SplitResult =
+            serde_json::from_value(serde_json::to_value(&healthy)?)?;
+        let rewritten_healthy = serde_json::to_value(&healthy_back)?;
+        assert!(rewritten_healthy.get("deps_degraded").is_none(), "control: {rewritten_healthy}");
+        assert!(!healthy_back.deps_degraded(), "control: a healthy row rewrites healthy");
+        Ok(())
+    }
+
     /// The one list fold every side reads a hash list through: a healthy list carries no
     /// reason, a list names its FIRST marked entry's reason, the split-persist predicate is
     /// that fold's `is_some()` (or the split's own flag), and the reason the splitter
