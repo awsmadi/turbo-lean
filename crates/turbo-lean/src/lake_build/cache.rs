@@ -801,8 +801,10 @@ impl std::fmt::Display for DegradeReason {
     }
 }
 
-/// The spellings of [`DegradeReason::ALL`], in order: the text view the tests read. It
-/// derives from the enum, so it cannot drift from what the mint sites mint. The reason
+/// The spellings of [`DegradeReason::ALL`], in order: the text view the tests read. Each
+/// entry is a variant's `as_str`, so no spelling can drift from what the mint sites mint,
+/// but the list itself is written by hand, a third list beside `ALL` and `as_str`'s match;
+/// `degrade_reason_spellings_are_wire_format` holds it and `ALL` to the wire literals. The reason
 /// parse names only these, so a marked string whose second segment is a digest (a
 /// derivation's re-prepended marker) reads as unknown, never as a cause.
 #[cfg(test)]
@@ -2053,9 +2055,10 @@ pub(crate) fn shm_file_splits_dir(store: &TurboStore) -> PathBuf {
 // row set may persist"), not whether the best-effort write succeeded: callers key the
 // store put on it, and a serialization failure must not change what the store holds.
 
-/// The fields of one `st_` row, named at every call site: the two hex strings and the
-/// flag are positional nowhere, so a swap cannot compile (a swapped `src_blake3` would
-/// silently miss every read that filters on it).
+/// The fields of one `st_` row, named at every call site, so a swap is visible in review:
+/// the two hex strings and the flag are positional nowhere. The compiler does not catch a
+/// swap of the two `String` fields, and a swapped `src_blake3` would silently miss every
+/// read that filters on it.
 pub(crate) struct ShmCachedSplitRow<'a> {
     pub split_key: String,
     pub src_blake3: String,
