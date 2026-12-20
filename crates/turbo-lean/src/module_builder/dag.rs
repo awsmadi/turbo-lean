@@ -9453,20 +9453,30 @@ fn lake_materialization_fetch_hint(output: &str) -> Option<String> {
 /// Turns Git's transports off for a Lake run that loads a workspace the gate read, so Lake can
 /// neither clone nor fetch a package source. Every Git process Lake starts inherits these: an
 /// empty `GIT_ALLOW_PROTOCOL` allows no transport, local paths included, and a repository's
-/// `protocol.<name>.allow` cannot widen it. The workspace's packages directory, `packages_dir`,
-/// is also a ceiling of Git's repository search (before any ceiling the process already sets),
-/// so Git started in a package directory with no repository of its own finds none, instead of
-/// reaching a repository above it: the workspace's own, whose objects a change to the workspace
-/// can supply. A package's own repository, and the workspace's at its root, are found as
-/// before. The Lake materialization query and the trusted stock-lake build both run under it.
-pub(crate) fn apply_offline_lake_git_env<'a>(cmd: &'a mut Command, packages_dir: &Path) -> &'a mut Command {
-    let mut ceiling = packages_dir.as_os_str().to_os_string();
-    if let Some(inherited) = std::env::var_os("GIT_CEILING_DIRECTORIES").filter(|v| !v.is_empty()) {
-        ceiling.push(":");
-        ceiling.push(inherited);
+/// `protocol.<name>.allow` cannot widen it. The workspace's packages directories,
+/// `packages_dirs` ([`offline_lake_packages_dirs`]), are also ceilings of Git's repository search
+/// (before any ceiling the process already sets), so Git started in a package directory with no
+/// repository of its own finds none, instead of reaching a repository above it: the workspace's
+/// own, whose objects a change to the workspace can supply. A package's own repository, and the
+/// workspace's at its root, are found as before. A directory whose path holds `:`, the list's
+/// separator, cannot be named in it and is left out; the guard's checks still cover packages
+/// there. The Lake materialization query and the trusted stock-lake build both run under it.
+pub(crate) fn apply_offline_lake_git_env<'a>(cmd: &'a mut Command, packages_dirs: &[PathBuf]) -> &'a mut Command {
+    let inherited = std::env::var_os("GIT_CEILING_DIRECTORIES").filter(|v| !v.is_empty());
+    let mut ceiling = std::ffi::OsString::new();
+    let nameable = packages_dirs.iter().map(|d| d.as_os_str()).filter(|d| !d.as_encoded_bytes().contains(&b':'));
+    for entry in nameable.chain(inherited.as_deref()) {
+        if !ceiling.is_empty() {
+            ceiling.push(":");
+        }
+        ceiling.push(entry);
     }
-    cmd.env("GIT_CEILING_DIRECTORIES", ceiling)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+    if ceiling.is_empty() {
+        cmd.env_remove("GIT_CEILING_DIRECTORIES");
+    } else {
+        cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -9476,6 +9486,23 @@ pub(crate) fn apply_offline_lake_git_env<'a>(cmd: &'a mut Command, packages_dir:
             "GIT_CONFIG_PARAMETERS",
             "'core.fsmonitor=' 'core.hooksPath=/dev/null' 'core.sshCommand=false' 'core.askPass=' 'credential.helper=' 'protocol.allow=never' 'diff.external=' 'core.attributesFile=/dev/null' 'submodule.recurse=false'",
         )
+}
+
+/// The packages directories of the workspace at `root`, for [`apply_offline_lake_git_env`]: the
+/// one the root config names (`config_packages_dir`, relative to `root`) and, when
+/// `lake-manifest.json` names another, that one. Lake materializes the manifest's entries under
+/// the manifest's `packagesDir` and keeps other packages under the workspace's (Lake 4.37,
+/// `Workspace.materializeDeps` and `updateAndMaterializeDep`). A manifest that cannot be read
+/// adds none.
+pub(crate) fn offline_lake_packages_dirs(root: &Path, config_packages_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![root.join(config_packages_dir)];
+    if let Ok((manifest_dir, _, Some(_))) = parse_lake_manifest(root, false) {
+        let manifest_dir = root.join(manifest_dir);
+        if !dirs.contains(&manifest_dir) {
+            dirs.push(manifest_dir);
+        }
+    }
+    dirs
 }
 
 /// The trusted stock-lake guard: [`ensure_lake_may_load_workspace`], plus no package Lake would
@@ -12787,11 +12814,16 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
                 // stock-lake build does, so it takes that build's checks, not only the narrow one:
                 // with no transport Lake can still load a config the gate never read, from a
                 // package directory with no config, a checkout it moves to its pinned revision, or
-                // a package override.
+                // a package override. The process's own `GIT_CEILING_DIRECTORIES`, if any, reaches
+                // Lake's Git here too, after the packages directories: a ceiling only narrows the
+                // search, which is the direction the gate wants.
                 ensure_offline_lake_may_load_workspace(cfg, LAKE_MATERIALIZATION_REMEDY)?;
                 let mut query_cmd = Command::new(&tools.lake);
                 scrub_untrusted_env(&mut query_cmd);
-                apply_offline_lake_git_env(&mut query_cmd, &cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir));
+                apply_offline_lake_git_env(
+                    &mut query_cmd,
+                    &offline_lake_packages_dirs(&cfg.root_pkg.pkg_root, &cfg.root_pkg.packages_dir),
+                );
                 let output = query_cmd
                     .current_dir(&cfg.root_pkg.pkg_root)
                     .env("PATH", tools.lake_build_path(&cfg.root_pkg.pkg_root))
@@ -16933,12 +16965,14 @@ mod tests {
         assert_eq!(manifest_entry_checkout(packages, Path::new("/w/vendor/dep")), None, "a directory outside it has none");
     }
 
-    /// Git started inside the workspace's packages directory finds only a repository inside it:
-    /// `apply_offline_lake_git_env` makes that directory a ceiling of Git's repository search. So
-    /// a dependency directory with no repository of its own never reaches the workspace's
-    /// repository above it, whose objects a change to the workspace can supply. Controls: without
-    /// the environment Git does reach it, and a dependency's own repository and the workspace's
-    /// repository at its root are found as before.
+    /// Git started inside the workspace's packages directories finds only a repository inside
+    /// them: `apply_offline_lake_git_env` makes each a ceiling of Git's repository search. So a
+    /// dependency directory with no repository of its own never reaches the workspace's
+    /// repository above it, whose objects a change to the workspace can supply, in the config's
+    /// packages directory or in the other one the manifest names. Controls: without the
+    /// environment Git does reach it, the config's directory alone leaves the manifest's open, and
+    /// a dependency's own repository and the workspace's repository at its root are found as
+    /// before.
     #[test]
     fn offline_lake_git_env_keeps_git_searches_inside_the_packages_directory() -> Result<()> {
         let root = Path::new("/tmp").join(format!(
@@ -16952,11 +16986,17 @@ mod tests {
             return Ok(());
         };
         let packages = root.join(".lake/packages");
+        let manifest_packages = root.join("pkgs");
         let (loose, own) = (packages.join("loose"), packages.join("own"));
-        fs::create_dir_all(&loose)?;
-        fs::create_dir_all(&own)?;
+        let locked = manifest_packages.join("locked");
+        for dir in [&loose, &own, &locked] {
+            fs::create_dir_all(dir)?;
+        }
         fs::write(loose.join("lakefile.toml"), "name = \"loose\"\n")?;
-        let git = |dir: &Path, args: &[&str], offline: bool| -> Result<Option<String>> {
+        fs::write(root.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": "pkgs", "packages": []}"#)?;
+        let dirs = offline_lake_packages_dirs(&root, Path::new(".lake/packages"));
+        assert_eq!(dirs, vec![packages.clone(), manifest_packages.clone()], "both packages directories are named");
+        let git = |dir: &Path, args: &[&str], ceilings: Option<&[PathBuf]>| -> Result<Option<String>> {
             let mut cmd = Command::new(&git_bin);
             cmd.current_dir(dir)
                 .args(args)
@@ -16966,35 +17006,68 @@ mod tests {
                 .env_remove("GIT_WORK_TREE")
                 .env_remove("GIT_INDEX_FILE")
                 .env_remove("GIT_CEILING_DIRECTORIES");
-            if offline {
-                apply_offline_lake_git_env(&mut cmd, &packages);
+            if let Some(ceilings) = ceilings {
+                apply_offline_lake_git_env(&mut cmd, ceilings);
             }
             let out = cmd.output()?;
             Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
         };
         for dir in [&root, &own] {
             anyhow::ensure!(
-                git(dir, &["-c", "init.defaultBranch=main", "init", "-q"], false)?.is_some(),
+                git(dir, &["-c", "init.defaultBranch=main", "init", "-q"], None)?.is_some(),
                 "git init failed in {}",
                 dir.display()
             );
         }
-        let toplevel = |dir: &Path, offline: bool| git(dir, &["rev-parse", "--show-toplevel"], offline);
+        let toplevel = |dir: &Path, ceilings: Option<&[PathBuf]>| git(dir, &["rev-parse", "--show-toplevel"], ceilings);
         let root_top = root.canonicalize()?.display().to_string();
         let own_top = own.canonicalize()?.display().to_string();
         assert_eq!(
-            toplevel(&loose, false)?,
+            toplevel(&loose, None)?,
             Some(root_top.clone()),
             "control: without the environment Git reaches the workspace's repository"
         );
         assert_eq!(
-            toplevel(&loose, true)?,
+            toplevel(&loose, Some(&dirs))?,
             None,
             "with the environment Git finds no repository for a directory that has none"
         );
-        assert_eq!(toplevel(&own, true)?, Some(own_top), "a dependency's own repository is found as before");
-        assert_eq!(toplevel(&root, true)?, Some(root_top), "the workspace's repository at its root is found as before");
+        assert_eq!(
+            toplevel(&locked, Some(std::slice::from_ref(&packages)))?,
+            Some(root_top.clone()),
+            "control: the config's packages directory alone leaves the manifest's open"
+        );
+        assert_eq!(
+            toplevel(&locked, Some(&dirs))?,
+            None,
+            "the manifest's packages directory is a ceiling too"
+        );
+        assert_eq!(toplevel(&own, Some(&dirs))?, Some(own_top), "a dependency's own repository is found as before");
+        assert_eq!(toplevel(&root, Some(&dirs))?, Some(root_top), "the workspace's repository at its root is found as before");
         Ok(())
+    }
+
+    /// `apply_offline_lake_git_env` names every packages directory it can in Git's ceiling list,
+    /// before any ceiling the process sets, and leaves out one whose path holds `:`, the list's
+    /// separator, rather than name two wrong directories.
+    #[test]
+    fn offline_lake_git_env_names_each_packages_directory_once() {
+        let dirs = [
+            PathBuf::from("/w/a/.lake/packages"),
+            PathBuf::from("/w/a/pkgs"),
+            PathBuf::from("/w/b:c/.lake/packages"),
+        ];
+        let mut cmd = Command::new("git");
+        apply_offline_lake_git_env(&mut cmd, &dirs);
+        let ceiling = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_CEILING_DIRECTORIES")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let entries: Vec<&str> = ceiling.split(':').collect();
+        assert_eq!(&entries[..2], ["/w/a/.lake/packages", "/w/a/pkgs"], "{ceiling}");
+        assert!(!ceiling.contains("/w/b"), "a directory holding `:` is left out: {ceiling}");
     }
 
     #[test]
