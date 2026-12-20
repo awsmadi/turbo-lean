@@ -7635,6 +7635,110 @@ fn allow_sorry_decl_decision_table() {
     }
 }
 
+/// An unaudited `--allow-sorry` decl answer states its true cause, never a sorry that does
+/// not exist: a file that is not certifiable for a reason other than sorry (the
+/// `implemented_by` shape) names that; a decl whose cone holds a sorry names the cone; a
+/// certifiable decl with no verdict says no check reached one. Answers that are not
+/// unaudited carry no cause.
+#[test]
+fn allow_sorry_unaudited_reason_names_the_true_cause() {
+    use super::single_decl::{
+        allow_sorry_decl_answer, allow_sorry_unaudited_reason, ModuloOutcome as M, StrictOutcome as S,
+        UnauditedReason as R,
+    };
+    let rows: &[(S, M, bool, bool, Option<R>, &str)] = &[
+        (S::Passed, M::NotRun, false, false, Some(R::FileNotCertifiable), "a strict pass in a file blocked by a non-sorry item"),
+        (S::Passed, M::NotRun, false, true, Some(R::ConeHoldsSorry), "a strict pass whose cone holds a sorry"),
+        (S::Unfinished, M::Passed { sorry: false }, true, true, Some(R::NoVerdict), "a certifiable decl with no verdict"),
+        (S::Unfinished, M::Passed { sorry: false }, false, false, Some(R::FileNotCertifiable), "no verdict, in a blocked file"),
+        (S::Passed, M::NotRun, true, true, None, "a stored verify is audited"),
+        (S::RefusedForSorry, M::Passed { sorry: true }, true, true, None, "a found sorry is not unaudited"),
+    ];
+    for (strict, modulo, certifiable, clean_modulo_sorry, want, why) in rows {
+        let answer = allow_sorry_decl_answer(*strict, *modulo, *certifiable);
+        assert_eq!(allow_sorry_unaudited_reason(&answer, *certifiable, *clean_modulo_sorry), *want, "{why}");
+    }
+    assert_eq!(R::FileNotCertifiable.as_str(), "file_not_certifiable");
+    assert_eq!(R::ConeHoldsSorry.as_str(), "cone_holds_sorry");
+    assert_eq!(R::NoVerdict.as_str(), "no_verdict");
+}
+
+/// A sorry-free decl in a file that is not certifiable for a reason other than sorry (an
+/// `implemented_by`) is answered unaudited under `--allow-sorry` with that reason: no sorry
+/// is attributed, the summary is not labelled modulo sorry, and the items are named.
+#[test]
+fn allow_sorry_decl_arm_names_a_non_sorry_blocker_as_the_cause() -> Result<()> {
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
+    let tmp_dir = fixture_root.join(format!(
+        "turbo_check_non_sorry_blocker_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Mod"))?;
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"non_sorry_blocker_pkg\"\ndefaultTargets = [\"Mod\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
+    )?;
+    let file = proj.join("Mod/ImplBy.lean");
+    fs::write(
+        &file,
+        "def implF (n : Nat) : Nat := n\n@[implemented_by implF] def f (n : Nat) : Nat := n\ntheorem two : 2 + 2 = 4 := rfl\n",
+    )?;
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
+    else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        let out = run_check_command_inner(
+            &mut store,
+            true,
+            true,
+            false,
+            false,
+            file.clone(),
+            Some("two".to_string()),
+            proj.clone(),
+            None,
+            false,
+            None,
+            true,
+        )?;
+        assert_eq!(out["used_sorry"], false, "no sorry is attributed: {out}");
+        assert_eq!(out["sorry_count"], 0, "{out}");
+        assert_eq!(out["sorry_unaudited"], true, "{out}");
+        assert_eq!(out["unaudited_reason"], "file_not_certifiable", "the true cause: {out}");
+        assert!(
+            out["not_certifiable_items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i.as_str().is_some_and(|s| s.contains("implemented_by")))),
+            "the blocking item is named: {out}"
+        );
+        let summary = out["compact_summary"].as_str().context("compact_summary")?;
+        assert!(summary.starts_with("UNAUDITED "), "the label names no sorry: {summary}");
+        assert!(!summary.contains("SORRY"), "{summary}");
+        assert_eq!(out["receipts_persisted"], false, "{out}");
+        Ok(())
+    }));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    match res {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
 /// The certifiability predicate is computed by the host from the source text of the file
 /// and of the decl's cone, never from a zygote reply: the worker exempts an in-file
 /// `:= sorry` lemma as a host stub in both the strict and the modulo run, so no reply names

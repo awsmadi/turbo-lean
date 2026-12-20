@@ -4001,6 +4001,50 @@ pub(super) fn allow_sorry_decl_answer(
     }
 }
 
+/// Why an `--allow-sorry` decl answer is unaudited, stated as its true cause: never a sorry
+/// that does not exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnauditedReason {
+    /// The file is not certifiable for reasons other than sorry (an `extern` or an
+    /// `implemented_by`, say), so no verdict of this arm certifies any decl in it.
+    FileNotCertifiable,
+    /// The decl's dependency cone holds a sorry, which the strict check exempts as a host
+    /// stub, so its pass certifies nothing.
+    ConeHoldsSorry,
+    /// The decl is certifiable, but no strict or certifying check reached a verdict.
+    NoVerdict,
+}
+
+impl UnauditedReason {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::FileNotCertifiable => "file_not_certifiable",
+            Self::ConeHoldsSorry => "cone_holds_sorry",
+            Self::NoVerdict => "no_verdict",
+        }
+    }
+}
+
+/// The cause of an unaudited answer, from the answer, the predicate and whether the file is
+/// clean modulo sorry (`decl_certifiable` needs that for any decl of a file that is not
+/// clean for certification). `None` when the answer is not unaudited. Pinned by
+/// `allow_sorry_unaudited_reason_names_the_true_cause`.
+pub(super) fn allow_sorry_unaudited_reason(
+    answer: &DeclAnswer,
+    certifiable: bool,
+    file_clean_modulo_sorry: bool,
+) -> Option<UnauditedReason> {
+    if !answer.sorry_unaudited {
+        None
+    } else if certifiable {
+        Some(UnauditedReason::NoVerdict)
+    } else if !file_clean_modulo_sorry {
+        Some(UnauditedReason::FileNotCertifiable)
+    } else {
+        Some(UnauditedReason::ConeHoldsSorry)
+    }
+}
+
 /// The budget of a run that follows another in the `--allow-sorry` decl arm: a request
 /// with a budget of its own, counted from its own start (see `allow_sorry_modulo_run`).
 pub(super) fn followup_run_budget_ms() -> u64 {
@@ -4727,7 +4771,21 @@ pub(super) fn check_single_decl(
             crate::matryoshka::parse_lean_stmt_features(target_decl, &shard.signature_text);
         let tactic_skeleton = crate::matryoshka::extract_tactic_skeleton(&shard.proof_text);
         let (status_str, sorry_unaudited) = (answer.status, answer.sorry_unaudited);
-        let compact_summary = if used_sorry || sorry_unaudited {
+        // The stated cause of an unaudited answer is the true one: a file that is not
+        // certifiable for a reason other than sorry names that reason, never a sorry.
+        let unaudited_reason =
+            allow_sorry_unaudited_reason(&answer, certifiable, split.hygiene.is_clean_modulo_sorry());
+        let not_certifiable_items = if unaudited_reason == Some(UnauditedReason::FileNotCertifiable) {
+            split.hygiene.disallowed_items_modulo_sorry()
+        } else {
+            Vec::new()
+        };
+        let compact_summary = if unaudited_reason == Some(UnauditedReason::FileNotCertifiable) {
+            format!(
+                "UNAUDITED decl={} reason=file_not_certifiable ms={} hbs={}",
+                target_decl, dur_ms, heartbeats_used
+            )
+        } else if used_sorry || sorry_unaudited {
             format!(
                 "MODULO_SORRY decl={} sorry_count={}{} ms={} hbs={}",
                 target_decl,
@@ -4786,6 +4844,12 @@ pub(super) fn check_single_decl(
             "estimated_tokens": 18,
             "elapsed_ms": dur_ms
         });
+        if let (Some(reason), Some(obj)) = (unaudited_reason, out_json.as_object_mut()) {
+            obj.insert("unaudited_reason".to_string(), serde_json::json!(reason.as_str()));
+            if reason == UnauditedReason::FileNotCertifiable {
+                obj.insert("not_certifiable_items".to_string(), serde_json::json!(not_certifiable_items));
+            }
+        }
         kernel_prov.insert_json_fields(&mut out_json);
         // The three classes this verify can fall into, read from the gate above: stored
         // (a strict verdict), uncertified (`partial`: the strict check never finished) and
@@ -4813,11 +4877,23 @@ pub(super) fn check_single_decl(
                     sorry_decls.join(", "),
                     dur_ms
                 );
-            } else if sorry_unaudited {
-                println!(
-                    "[turbo-lean] VERIFIED MODULO SORRY `{}` (no sorry reported, unaudited: no strict or certifying verdict covers its cone, {} ms)",
-                    target_decl, dur_ms
-                );
+            } else if let Some(reason) = unaudited_reason {
+                match reason {
+                    UnauditedReason::FileNotCertifiable => println!(
+                        "[turbo-lean] VERIFIED, NOT CERTIFIED `{}` (no sorry is known; unaudited: the file is not certifiable: {}, {} ms)",
+                        target_decl,
+                        not_certifiable_items.join(", "),
+                        dur_ms
+                    ),
+                    UnauditedReason::ConeHoldsSorry => println!(
+                        "[turbo-lean] VERIFIED MODULO SORRY `{}` (unaudited: its dependency cone holds a sorry the strict check exempts, {} ms)",
+                        target_decl, dur_ms
+                    ),
+                    UnauditedReason::NoVerdict => println!(
+                        "[turbo-lean] VERIFIED MODULO SORRY `{}` (no sorry reported, unaudited: no strict or certifying check reached a verdict, {} ms)",
+                        target_decl, dur_ms
+                    ),
+                }
             } else {
                 println!(
                     "[turbo-lean] SHARD VERIFIED `{}` ({}/{} shards in file, env_cache_hit={}, fast_olean=false, zygote={}, interface_hash={}.., {} ms)",
