@@ -6020,11 +6020,24 @@ impl StatementSnapshot {
         Self::at_scoped(repo, rev, Path::new(""), None)
     }
 
+    #[cfg(test)]
     fn at_scoped(
         repo: &Path,
         rev: &str,
         pkg_prefix: &Path,
         pkg_cfg: Option<&crate::module_builder::PackageConfig>,
+    ) -> Result<Self> {
+        Self::at_scoped_refusing_lake_output(repo, rev, pkg_prefix, pkg_cfg, &[])
+    }
+
+    /// [`Self::at_scoped`], refusing a tree that tracks Lake output of a package in `lake_roots`
+    /// ([`statement_lake_output_roots`]) before any file is written.
+    fn at_scoped_refusing_lake_output(
+        repo: &Path,
+        rev: &str,
+        pkg_prefix: &Path,
+        pkg_cfg: Option<&crate::module_builder::PackageConfig>,
+        lake_roots: &[crate::module_builder::LakeOutputRoot],
     ) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let mut snapshot = loop {
@@ -6044,8 +6057,15 @@ impl StatementSnapshot {
                 Err(e) => return Err(e.into()),
             }
         };
-        snapshot.gitlinks =
-            materialize_statement_tree(repo, rev, &snapshot.path, None, pkg_prefix, pkg_cfg)?;
+        snapshot.gitlinks = materialize_statement_tree_refusing_lake_output(
+            repo,
+            rev,
+            &snapshot.path,
+            None,
+            pkg_prefix,
+            pkg_cfg,
+            lake_roots,
+        )?;
         Ok(snapshot)
     }
 }
@@ -6130,6 +6150,22 @@ fn materialize_statement_tree(
     pkg_prefix: &Path,
     pkg_for_gitlinks: Option<&crate::module_builder::PackageConfig>,
 ) -> Result<BTreeMap<PathBuf, String>> {
+    materialize_statement_tree_refusing_lake_output(repo, rev, root, dep_spec, pkg_prefix, pkg_for_gitlinks, &[])
+}
+
+/// [`materialize_statement_tree`], refusing the tree at `rev` when an entry, of any mode, is Lake
+/// output of a package in `lake_roots` ([`tracked_lake_output_refusal`]). Each entry is read
+/// before the submodule and link rules that skip or keep it, so nothing of the tree is written
+/// first.
+fn materialize_statement_tree_refusing_lake_output(
+    repo: &Path,
+    rev: &str,
+    root: &Path,
+    dep_spec: Option<StatementDependencySpec<'_>>,
+    pkg_prefix: &Path,
+    pkg_for_gitlinks: Option<&crate::module_builder::PackageConfig>,
+    lake_roots: &[crate::module_builder::LakeOutputRoot],
+) -> Result<BTreeMap<PathBuf, String>> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::{
         ffi::OsStrExt,
@@ -6170,6 +6206,15 @@ fn materialize_statement_tree(
             "Invalid Git object ID: {}",
             rel.display()
         );
+        // A statement snapshot's own tree never supplies Lake output Lake would take as its own:
+        // entries of every mode are read here, a submodule included, before the rules below skip
+        // or keep them.
+        if let Some((owner, output)) = lake_roots
+            .iter()
+            .find_map(|r| r.classify(rel, fields[0]).map(|o| (r, o)))
+        {
+            return Err(tracked_lake_output_refusal(rev, owner, rel, output));
+        }
         if fields[0] == "160000" && fields[1] == "commit" {
             match (effective_gitlink_pkg, rel.strip_prefix(pkg_prefix)) {
                 (Some(pkg), Ok(pkg_rel)) => {
@@ -6200,13 +6245,6 @@ fn materialize_statement_tree(
             "Unsupported Git tree entry: {}",
             rel.display()
         );
-        // A root snapshot (a statement snapshot's own tree; dependency trees are stripped by
-        // their seeders) never takes Lake output from the commit, in either trust mode.
-        if dep_spec.is_none() {
-            if let Some(output) = crate::module_builder::tracked_lake_output(rel, fields[0]) {
-                return Err(tracked_lake_output_refusal(rev, rel, output));
-            }
-        }
         entries.push((
             fields[0].to_owned(),
             fields[2].to_owned(),
@@ -7022,37 +7060,107 @@ fn clear_untrusted_statement_build_products(project: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The refusal of a root statement snapshot whose tree at `rev` tracks the Lake output `rel`.
+/// The packages whose Lake output a statement snapshot of the project at `proj_rel_in_repo`
+/// refuses when its tree tracks it ([`crate::module_builder::LakeOutputRoot`]), relative to the
+/// top of `repo`. A trusted build runs Lake over the tree as materialized, so the project counts
+/// (with `root_pkg`'s build directory when its config is known), and so does each package of
+/// `cfg` kept in the repository outside the project's `.lake` (a `path` dependency), with its
+/// own. An untrusted build first clears the project's `.lake` and build directory
+/// ([`clear_untrusted_statement_build_products`]) and runs Lake on what is left, so it counts
+/// only those dependencies, outside both. A package under the project's `.lake` is read with the
+/// project's `.lake` in a trusted build and cleared with it in an untrusted one. Every other part
+/// of the tree is the project's sources: a `.lake` there (a test fixture's, say) is not one Lake
+/// reads for a package it builds.
+fn statement_lake_output_roots(
+    repo: &Path,
+    proj_rel_in_repo: &Path,
+    root_pkg: Option<&crate::module_builder::PackageConfig>,
+    cfg: Option<&crate::module_builder::ProjectConfig>,
+    untrusted: bool,
+) -> Vec<crate::module_builder::LakeOutputRoot> {
+    use crate::module_builder::LakeOutputRoot;
+    let mut roots = Vec::new();
+    if !untrusted {
+        roots.push(match root_pkg {
+            Some(pkg) => LakeOutputRoot::of_package(proj_rel_in_repo.to_path_buf(), pkg),
+            None => LakeOutputRoot::lake_only(proj_rel_in_repo.to_path_buf()),
+        });
+    }
+    let Some(cfg) = cfg else {
+        return roots;
+    };
+    let physical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let repo = physical(repo);
+    for dep in &cfg.dep_pkgs {
+        let Ok(rel) = physical(&dep.pkg_root).strip_prefix(&repo).map(Path::to_path_buf) else {
+            continue;
+        };
+        if let Ok(in_project) = rel.strip_prefix(proj_rel_in_repo) {
+            let under_lake = in_project.iter().next().is_some_and(|p| p.eq_ignore_ascii_case(".lake"));
+            let cleared_build = untrusted
+                && root_pkg.is_some_and(|pkg| {
+                    !pkg.build_dir.as_os_str().is_empty() && in_project.starts_with(&pkg.build_dir)
+                });
+            if in_project.as_os_str().is_empty() || under_lake || cleared_build {
+                continue;
+            }
+        }
+        if !roots.iter().any(|r| r.dir == rel) {
+            roots.push(LakeOutputRoot::of_package(rel, dep));
+        }
+    }
+    roots
+}
+
+/// The refusal of a statement snapshot whose tree at `rev` tracks `rel` (relative to the top of
+/// the repository), Lake output of the package `owner`.
 ///
 /// Lake imports a compiled config under the workspace's `.lake/config` whose trace matches the
-/// configuration text without elaborating the text again, and takes a module whose `.olean` and
-/// trace are present as built. A snapshot is created empty and filled only from the tree, so
-/// such a file there is one the commit supplies, and Lake would load it in place of what it
-/// would make from the sources the snapshot holds; a tracked link under `.lake` would point it
-/// at files the tree chose. `HEAD` is the PR's side; any other revision is the base.
+/// configuration text without elaborating the text again, and takes a module whose compiled
+/// files and trace are present as built. A snapshot is created empty and filled only from the
+/// tree, so such a file there is one the commit supplies, and Lake would load it in place of what
+/// it would make from the sources the snapshot holds; a tracked link where Lake keeps its files
+/// would point them at files the tree chose. `HEAD` is the PR's side; any other revision is the
+/// base. Each remedy names a command run at the repository's top, with the path quoted.
 fn tracked_lake_output_refusal(
     rev: &str,
+    owner: &crate::module_builder::LakeOutputRoot,
     rel: &Path,
     output: crate::module_builder::TrackedLakeOutput,
 ) -> anyhow::Error {
-    use crate::module_builder::TrackedLakeOutput;
+    use crate::module_builder::{shell_word, TrackedLakeOutput};
     let (label, branch) = if rev == "HEAD" {
         ("HEAD".to_string(), "PR branch")
     } else {
         (format!("Base revision {rev}"), "base branch")
     };
+    let quoted = |path: &Path| shell_word(&path.display().to_string()).into_owned();
+    let package = if owner.dir.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        owner.dir.display().to_string()
+    };
     match output {
-        TrackedLakeOutput::CompiledConfig(dir) => anyhow::anyhow!(
-            "{label} tracks `{}`, Lake's compiled-config cache, so Lake would load the compiled config that commit supplies instead of the configuration the snapshot holds; remove `.lake/config` from the {branch} (run `git rm -r --cached -- .lake/config` in the directory that holds it) so Lake makes its own: fail-closed static Lake config gate",
-            dir.display()
-        ),
+        TrackedLakeOutput::CompiledConfig(dir) => {
+            let dir = owner.dir.join(dir);
+            anyhow::anyhow!(
+                "{label} tracks `{}`, Lake's compiled-config cache, so Lake would load the compiled config that commit supplies instead of the configuration the snapshot holds; remove `{}` from the {branch} (run `git rm -r --cached -- {}` at the repository's top) so Lake makes its own: fail-closed static Lake config gate",
+                dir.display(),
+                dir.display(),
+                quoted(&dir)
+            )
+        }
         TrackedLakeOutput::CompiledOutput => anyhow::anyhow!(
-            "{label} tracks `{}`, a compiled Lean file under a `.lake` directory, so Lake would take it as built instead of building it from the sources the snapshot holds; remove the tracked `.olean` and `.olean.trace` files under `.lake` from the {branch} so Lake builds its own: fail-closed static Lake config gate",
-            rel.display()
+            "{label} tracks `{}`, a compiled Lean file or a file Lake keeps beside one, where Lake keeps the build output of the package at `{}`, so Lake would take it as built instead of building it from the sources the snapshot holds; remove it from the {branch} (run `git rm --cached -- {}` at the repository's top) so Lake builds its own: fail-closed static Lake config gate",
+            rel.display(),
+            package,
+            quoted(rel)
         ),
         TrackedLakeOutput::Link => anyhow::anyhow!(
-            "{label} tracks `{}` as a link at or under a `.lake` directory, which would point Lake's own files at ones the tree chose; remove the link from the {branch}: fail-closed static Lake config gate",
-            rel.display()
+            "{label} tracks `{}` as a link or a submodule where Lake keeps the files of the package at `{}`, which would point Lake's own files at ones the tree chose; remove it from the {branch} (run `git rm --cached -- {}` at the repository's top): fail-closed static Lake config gate",
+            rel.display(),
+            package,
+            quoted(rel)
         ),
     }
 }
@@ -13831,8 +13939,20 @@ fn kernel_statement_changes_and_csimp_with_trust(
     } else {
         let base_t0 = std::time::Instant::now();
         let base_pkg_cfg = base_revision_package_config(store, &repo, project, base)?;
-        let baseline =
-            StatementSnapshot::at_scoped(&repo, base, &proj_rel_in_repo, base_pkg_cfg.as_ref())?;
+        let base_lake_roots = statement_lake_output_roots(
+            &repo,
+            &proj_rel_in_repo,
+            base_pkg_cfg.as_ref().or(trusted_cfg.as_ref().map(|cfg| &cfg.root_pkg)),
+            untrusted_cfg.or(trusted_cfg.as_ref()),
+            is_untrusted,
+        );
+        let baseline = StatementSnapshot::at_scoped_refusing_lake_output(
+            &repo,
+            base,
+            &proj_rel_in_repo,
+            base_pkg_cfg.as_ref(),
+            &base_lake_roots,
+        )?;
         let base_project = baseline.path.join(&proj_rel_in_repo);
         let _base_exclude_root_guard = ExcludeRootEnvGuard::enter(&base_project);
         ensure_statement_lake_project(&base_project)?;
@@ -13896,8 +14016,20 @@ fn kernel_statement_changes_and_csimp_with_trust(
         let head_pkg_for_gitlinks = untrusted_cfg
             .map(|cfg| &cfg.root_pkg)
             .or_else(|| trusted_cfg.as_ref().map(|cfg| &cfg.root_pkg));
-        let snapshot =
-            StatementSnapshot::at_scoped(&repo, "HEAD", &proj_rel_in_repo, head_pkg_for_gitlinks)?;
+        let head_lake_roots = statement_lake_output_roots(
+            &repo,
+            &proj_rel_in_repo,
+            head_pkg_for_gitlinks,
+            untrusted_cfg.or(trusted_cfg.as_ref()),
+            is_untrusted,
+        );
+        let snapshot = StatementSnapshot::at_scoped_refusing_lake_output(
+            &repo,
+            "HEAD",
+            &proj_rel_in_repo,
+            head_pkg_for_gitlinks,
+            &head_lake_roots,
+        )?;
         overlay_statement_sources(&repo, &snapshot.path, &snapshot.gitlinks)?;
         let snapshot_project = snapshot.path.join(&proj_rel_in_repo);
         let _snap_exclude_root_guard = ExcludeRootEnvGuard::enter(&snapshot_project);
@@ -29260,6 +29392,130 @@ end ParityNs
             "the refused run must have taken the head snapshot fallback"
         );
         Ok(())
+    }
+
+    /// A statement snapshot's own tree with a submodule at `.lake` is refused as Lake output
+    /// before the submodule rules read the entry, so the refusal names it and its remedy. With no
+    /// package to read Lake output for, the same tree meets the submodule rule instead.
+    #[test]
+    fn statement_snapshot_refuses_a_submodule_at_lake_before_the_submodule_rules() -> Result<()> {
+        let dir = Path::new("/tmp").join(format!(
+            "turbo-lake-gitlink-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let run = || -> Result<()> {
+            fs::write(dir.join("Main.lean"), "theorem t : True := trivial\n")?;
+            git_init_and_commit(&dir, "base")?;
+            let oid = git_rev_head(&dir)?;
+            let add = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["update-index", "--add", "--cacheinfo", &format!("160000,{oid},.lake")])
+                .output()?;
+            anyhow::ensure!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+            let tree = Command::new("git").arg("-C").arg(&dir).arg("write-tree").output()?;
+            anyhow::ensure!(tree.status.success(), "{}", String::from_utf8_lossy(&tree.stderr));
+            let tree = String::from_utf8(tree.stdout)?.trim().to_string();
+            let roots = [crate::module_builder::LakeOutputRoot::lake_only(PathBuf::new())];
+            let err = StatementSnapshot::at_scoped_refusing_lake_output(&dir, &tree, Path::new(""), None, &roots)
+                .err()
+                .context("a submodule at `.lake` must be refused")?;
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("tracks `.lake` as a link or a submodule") && msg.contains("git rm --cached -- .lake"),
+                "{msg}"
+            );
+            let err = StatementSnapshot::at(&dir, &tree)
+                .err()
+                .context("control: with no package read, the submodule rule refuses the tree")?;
+            assert!(format!("{err:#}").contains("submodule gitlinks: .lake"), "{err:#}");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// Which Lake output a statement snapshot refuses follows the build mode, and is read for the
+    /// project and its `path` dependencies only. A trusted build refuses the project's tracked
+    /// compiled-config cache; an untrusted one clears the project's `.lake` before Lake runs, so
+    /// it takes that tree. Both refuse a tracked build product in a `path` dependency's `.lake`,
+    /// which nothing clears. A `.lake` elsewhere in the sources (a test fixture's) is read by
+    /// neither.
+    #[test]
+    fn statement_snapshot_lake_output_scope_follows_the_build_mode() -> Result<()> {
+        let dir = Path::new("/tmp").join(format!(
+            "turbo-lake-output-scope-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let ws = dir.join("ws");
+        let dep = ws.join("deps/foo");
+        fs::create_dir_all(&dep)?;
+        let run = || -> Result<()> {
+            fs::write(ws.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(
+                ws.join("lakefile.toml"),
+                "name = \"ws\"\ndefaultTargets = [\"Root\"]\n[[lean_lib]]\nname = \"Root\"\n",
+            )?;
+            fs::write(ws.join("Root.lean"), "theorem ok : True := trivial\n")?;
+            fs::write(
+                ws.join("lake-manifest.json"),
+                r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "foo", "manifestFile": "lake-manifest.json", "inherited": false, "dir": "deps/foo", "configFile": "lakefile.toml"}]}"#,
+            )?;
+            fs::write(dep.join("lakefile.toml"), "name = \"foo\"\n[[lean_lib]]\nname = \"Foo\"\n")?;
+            fs::write(dep.join("Foo.lean"), "def foo : Nat := 1\n")?;
+            let dep_output = "deps/foo/.lake/build/lib/lean/Foo.olean";
+            let cache = ".lake/config/0/lakefile.olean";
+            let fixture = "tests/fixtures/x/.lake/build/lib/lean/A.olean";
+            for path in [dep_output, cache, fixture] {
+                let file = ws.join(path);
+                fs::create_dir_all(file.parent().unwrap())?;
+                fs::write(&file, b"compiled\n")?;
+            }
+            git_init_and_commit(&ws, "tracked Lake output")?;
+            let git_rm_commit = |path: &str| -> Result<()> {
+                assert!(Command::new("git").args(["rm", "-q", "-r", "--", path]).current_dir(&ws).status()?.success());
+                git_commit_all(&ws, "drop it")
+            };
+
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg = crate::module_builder::resolve_project_config(&ws)?;
+            let repo = ws.canonicalize()?;
+            let roots = |untrusted: bool| {
+                statement_lake_output_roots(&repo, Path::new(""), Some(&cfg.root_pkg), Some(&cfg), untrusted)
+            };
+            let dirs = |untrusted: bool| roots(untrusted).into_iter().map(|r| r.dir).collect::<Vec<_>>();
+            assert_eq!(dirs(true), vec![PathBuf::from("deps/foo")], "untrusted: the path dependency only");
+            assert_eq!(dirs(false), vec![PathBuf::new(), PathBuf::from("deps/foo")], "trusted: the project and the path dependency");
+            let verdict = |untrusted: bool| {
+                StatementSnapshot::at_scoped_refusing_lake_output(&repo, "HEAD", Path::new(""), Some(&cfg.root_pkg), &roots(untrusted))
+                    .err()
+                    .map(|e| format!("{e:#}"))
+            };
+
+            let untrusted = verdict(true).context("untrusted: the path dependency's tracked build product must be refused")?;
+            assert!(
+                untrusted.contains(&format!("HEAD tracks `{dep_output}`")) && untrusted.contains("package at `deps/foo`"),
+                "{untrusted}"
+            );
+            let trusted = verdict(false).context("trusted: the project's tracked compiled-config cache must be refused")?;
+            assert!(trusted.contains("HEAD tracks `.lake/config`"), "{trusted}");
+
+            git_rm_commit(dep_output)?;
+            assert_eq!(verdict(true), None, "untrusted: the project's `.lake` is cleared before Lake runs, so the tree is taken");
+            assert!(verdict(false).is_some_and(|e| e.contains("HEAD tracks `.lake/config`")), "trusted: still refused");
+
+            git_rm_commit(".lake/config")?;
+            assert_eq!(verdict(false), None, "trusted: a test fixture's `.lake` is not the project's");
+            assert_eq!(verdict(true), None, "untrusted: likewise");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 
     /// T3: edits to `lakefile.lean`, `lakefile.toml`, `lake-manifest.json`, `lean-toolchain`, or
