@@ -7424,68 +7424,97 @@ fn allow_sorry_decl_arm_keeps_the_strict_checks_attribution() {
     assert!(strict_sorry_holders(S::RefusedForSorry, None).is_empty(), "no reply names nothing");
 }
 
-/// A shard's first run is budgeted from the shard's own start, as a decl's is from the decl's.
-/// Under an explicit request timeout a shard that starts after its siblings spent the file's
-/// clock (their follow-ups each run on a budget of their own) still gets the whole request
-/// budget, where a budget counted from the file's start reads `0`, a deadline already past.
-/// A timeout's stated cause is the file's time limit only when a request started now would
-/// get no budget, which only the default Lean-phase cap can do.
+/// An explicit request timeout `T` bounds the file's first-run time, excluding follow-up
+/// time. A shard's first run counts from the file's start moved later by what follow-ups
+/// spent, so: after a sibling's strict refusal at `0.6T` and its modulo follow-up of `0.6T`,
+/// a later shard still gets `0.4T` (counted from the file's start alone it would read `0`, a
+/// deadline already past, and fail a file that checks); and after first runs of `1.1T` with
+/// no follow-ups, a shard gets `0` (counted from its own start it would get the whole `T`
+/// again, and nothing would bound the file).
 #[test]
-fn allow_sorry_file_arm_budgets_each_shard_from_its_own_start() {
-    use super::single_file::{shard_run_budget_ms, shard_strict_timeout_cause};
-    let request_ms = 60_000u64;
-    let _timeout = crate::zygote::McpTimeoutGuard::new(Some(request_ms));
-    let file_start = std::time::Instant::now()
-        .checked_sub(std::time::Duration::from_millis(2 * request_ms))
-        .expect("an instant two request budgets back");
+fn allow_sorry_file_arm_bounds_the_files_first_runs_excluding_followups() {
+    use super::single_file::shard_first_run_clock;
+    use std::time::{Duration, Instant};
+    let t_ms = 60_000u64;
+    let _timeout = crate::zygote::McpTimeoutGuard::new(Some(t_ms));
+    let ms = |m: u64| Duration::from_millis(m);
+    let back = |m: u64| Instant::now().checked_sub(ms(m)).expect("an instant in the past");
+    let budget = |file_start: Instant, followup_spent: Duration| {
+        crate::zygote::remaining_timeout_ms(None, shard_first_run_clock(file_start, followup_spent))
+    };
+
+    // A sibling refused at 0.6T and its follow-up took 0.6T: the later shard keeps 0.4T.
+    let file_start = back(12 * t_ms / 10);
     assert_eq!(
         crate::zygote::remaining_timeout_ms(None, file_start),
         0,
-        "control: a budget counted from the file's start is spent"
+        "control: a budget counted from the file's start alone is spent"
     );
-    let shard_budget = shard_run_budget_ms(std::time::Instant::now());
+    let after_followup = budget(file_start, ms(6 * t_ms / 10));
     assert!(
-        shard_budget > request_ms - 5_000 && shard_budget <= request_ms,
-        "a late shard gets its own request budget: {shard_budget}"
+        after_followup > 4 * t_ms / 10 - 5_000 && after_followup <= 4 * t_ms / 10,
+        "no shard pays for a sibling's follow-up: {after_followup}"
     );
-    assert_eq!(shard_strict_timeout_cause(3, 0), "file time limit exhausted after 3 shards");
+
+    // First runs of 1.1T and no follow-ups: the file's limit is spent.
+    assert_eq!(budget(back(11 * t_ms / 10), Duration::ZERO), 0, "T bounds the file's first runs");
+
+    // Partway: first runs of 0.25T leave 0.75T, follow-ups or not.
+    let partway = budget(back(t_ms), ms(3 * t_ms / 4));
+    assert!(
+        partway > 3 * t_ms / 4 - 5_000 && partway <= 3 * t_ms / 4,
+        "the first runs' own time is charged: {partway}"
+    );
+
+    // A clock never reads later than now.
+    assert!(shard_first_run_clock(back(1_000), ms(30_000)) <= Instant::now());
+}
+
+/// A strict timeout's cause comes from the budget the check was given and the full request
+/// budget, both read before the run. A shard given less ran on what the file's time limit
+/// left it, so its timeout is the limit's even when the worker answered just before the
+/// deadline; only a shard given the full budget timed out on its own.
+#[test]
+fn allow_sorry_file_arm_names_a_strict_timeouts_cause_from_its_given_budget() {
+    use super::single_file::shard_strict_timeout_cause;
+    assert_eq!(shard_strict_timeout_cause(3, 0, 60_000), "file time limit exhausted after 3 shards");
     assert_eq!(
-        shard_strict_timeout_cause(3, shard_budget),
+        shard_strict_timeout_cause(3, 2_000, 60_000),
+        "the file time limit left the strict check 2000 ms of a 60000 ms request after 3 shards",
+        "a shard given little ran on the file's limit"
+    );
+    assert_eq!(
+        shard_strict_timeout_cause(3, 60_000, 60_000),
         "the strict check timed out on its own budget"
     );
 }
 
-/// A shard's modulo run never counts from the file's clock. With no strict run (the shard's
-/// own text holds a sorry) it is the shard's first run, on the shard's own budget from its
-/// start; after a strict run it gets a budget of its own started now. Under an explicit
-/// request timeout both read the whole request budget though the file's clock is spent.
+/// A shard's modulo run counts from the file's first-run clock when it is the shard's first
+/// run (no strict run came first: the shard's own text holds a sorry), and from its own start,
+/// on a full budget of its own, when it follows a strict run.
 #[test]
-fn allow_sorry_file_arm_modulo_run_never_counts_from_the_file_clock() {
-    use super::single_file::{shard_modulo_clock_and_budget, ShardStrict as S};
-    let request_ms = 60_000u64;
-    let _timeout = crate::zygote::McpTimeoutGuard::new(Some(request_ms));
-    let file_start = std::time::Instant::now()
-        .checked_sub(std::time::Duration::from_millis(2 * request_ms))
-        .expect("an instant two request budgets back");
-    assert_eq!(
-        crate::zygote::remaining_timeout_ms(None, file_start),
-        0,
-        "control: a budget counted from the file's start is spent"
-    );
-    let shard_start = std::time::Instant::now();
-    let (clock, budget) = shard_modulo_clock_and_budget(S::NotRun, shard_start);
-    assert_eq!(clock, shard_start, "no strict run: the modulo run is the shard's first, from its start");
+fn allow_sorry_file_arm_modulo_run_counts_from_the_first_run_clock_or_its_own() {
+    use super::single_file::{shard_first_run_clock, shard_modulo_clock_and_budget, ShardStrict as S};
+    use std::time::{Duration, Instant};
+    let t_ms = 60_000u64;
+    let _timeout = crate::zygote::McpTimeoutGuard::new(Some(t_ms));
+    let file_start = Instant::now()
+        .checked_sub(Duration::from_millis(12 * t_ms / 10))
+        .expect("an instant in the past");
+    let first_run_clock = shard_first_run_clock(file_start, Duration::from_millis(6 * t_ms / 10));
+    let (clock, budget) = shard_modulo_clock_and_budget(S::NotRun, first_run_clock);
+    assert_eq!(clock, first_run_clock, "no strict run: the modulo run is the shard's first");
     assert!(
-        budget > request_ms - 5_000 && budget <= request_ms,
-        "no strict run: the shard's own request budget, {budget}"
+        budget > 4 * t_ms / 10 - 5_000 && budget <= 4 * t_ms / 10,
+        "no strict run: what the file's first runs left, {budget}"
     );
     for strict in [S::Passed, S::RefusedForSorry, S::NoVerdict] {
-        let before = std::time::Instant::now();
-        let (clock, budget) = shard_modulo_clock_and_budget(strict, file_start);
-        assert!(clock >= before, "{strict:?}: a post-strict modulo run starts its own clock");
+        let before = Instant::now();
+        let (clock, budget) = shard_modulo_clock_and_budget(strict, first_run_clock);
+        assert!(clock >= before, "{strict:?}: a follow-up starts its own clock");
         assert!(
-            budget > request_ms - 5_000 && budget <= request_ms,
-            "{strict:?}: a post-strict modulo run gets its own request budget, {budget}"
+            budget > t_ms - 5_000 && budget <= t_ms,
+            "{strict:?}: a follow-up gets a full budget of its own, {budget}"
         );
     }
 }
@@ -7536,7 +7565,7 @@ fn allow_sorry_file_arm_decision_table() {
     }
     assert!(
         !shard_modulo_on_own_budget(S::NotRun),
-        "no strict run came first: the shard's own budget from its start"
+        "no strict run came first: the file's first-run clock"
     );
     for strict in [S::RefusedForSorry, S::NoVerdict] {
         assert!(shard_modulo_on_own_budget(strict), "{strict:?}: a post-strict modulo run has its own budget");

@@ -134,9 +134,10 @@ pub(super) enum ShardStrict {
     /// it, which says nothing about the shard: the modulo run of the shard's own text
     /// decides, and the verify is never stored.
     NoVerdict,
-    /// It timed out on the shard's own budget (`shard_run_budget_ms`): the check fails with
-    /// the strict reply's errors, as the decl arm's does, since no status run starts on a
-    /// spent budget.
+    /// It timed out on the budget its first run was given (`shard_first_run_clock`): the check
+    /// fails with the strict reply's errors, as the decl arm's does. A modulo run after it
+    /// would start on a fresh budget, so the file would lose its time limit one shard at a
+    /// time; no status run starts on a spent budget.
     TimedOut,
 }
 
@@ -146,25 +147,40 @@ pub(super) fn shard_strict_fails_the_check(strict: ShardStrict) -> bool {
     strict == ShardStrict::TimedOut
 }
 
-/// The budget of a shard's first run (its strict check, or the modulo run of a shard whose
-/// own text holds a sorry): a request counted from the shard's own start, as the decl arm
-/// counts a decl's from the decl's. A sibling's follow-up runs each get a budget of their own
-/// (`single_decl::followup_run_budget_ms`), so a budget counted from the file's start would
-/// be drained by them: under an explicit request timeout a later shard would start on a
-/// spent clock (`0`, a deadline already past) and time out through no fault of its own. Under
-/// the default budget the Lean-phase cap still bounds every run, since it counts from the
-/// phase mark.
-pub(super) fn shard_run_budget_ms(shard_start: Instant) -> u64 {
-    crate::zygote::remaining_timeout_ms(None, shard_start)
+/// The clock a shard's first run counts from (its strict check, or the modulo run of a shard
+/// whose own text holds a sorry): the file's start, moved later by the time the follow-up
+/// runs of earlier shards spent (`followup_spent`). Its budget is
+/// `remaining_timeout_ms(None, clock)`.
+///
+/// The bound this keeps: under an explicit request timeout `T`, the first runs of all the
+/// file's shards together take at most `T`, and in a directory check, which passes the
+/// directory's start, the first runs of all its files' shards do (there an earlier file's
+/// follow-ups still count against a later file's first runs, as they always did). A follow-up run (the
+/// modulo run after a strict run, and the compiled-module audit after it) gets a budget of its
+/// own (`single_decl::followup_run_budget_ms`), so the whole check can take up to `T` plus
+/// `T` per shard that needed one; outer deadlines (an MCP request, a CI step) budget for that,
+/// as for the decl arm's twice the timeout. A follow-up's time is never charged to a later
+/// shard's first run: counted from the file's start alone, siblings' follow-ups would drain
+/// the clock, and a later shard would start on `0`, a deadline already past. Counted from
+/// the shard's own start, nothing would bound the file. Under the default budget each
+/// request gets its own 90 s, capped by the Lean-phase total from its mark.
+pub(super) fn shard_first_run_clock(file_start: Instant, followup_spent: std::time::Duration) -> Instant {
+    file_start.checked_add(followup_spent).map_or_else(Instant::now, |clock| clock.min(Instant::now()))
 }
 
-/// The cause a strict timeout names, from how many shards the file checked before it and the
-/// budget a request started now would get. Only the default Lean-phase cap leaves that at `0`
-/// (a shard's own budget never depends on its siblings), so a `0` means the file's time limit
-/// ran out; anything else means the shard was slow on its own full budget.
-pub(super) fn shard_strict_timeout_cause(shards_done: usize, budget_left_now_ms: u64) -> String {
-    if budget_left_now_ms == 0 {
+/// The cause a strict timeout names, from how many shards the file checked before it, the
+/// budget the strict check was given and the budget a request started at the same moment
+/// would get (both read before the run, never after it). A shard given less than that full
+/// budget ran on what the file's time limit left it, so a timeout there is the limit's,
+/// however close to the deadline the worker answered; only a shard given the full budget
+/// timed out on its own.
+pub(super) fn shard_strict_timeout_cause(shards_done: usize, given_ms: u64, full_ms: u64) -> String {
+    if given_ms == 0 {
         format!("file time limit exhausted after {shards_done} shards")
+    } else if given_ms < full_ms {
+        format!(
+            "the file time limit left the strict check {given_ms} ms of a {full_ms} ms request after {shards_done} shards"
+        )
     } else {
         "the strict check timed out on its own budget".to_string()
     }
@@ -197,17 +213,17 @@ pub(super) fn shard_modulo_on_own_budget(strict: ShardStrict) -> bool {
     strict != ShardStrict::NotRun
 }
 
-/// The clock and budget of the shard's modulo run. After a strict run it is a budget of its
-/// own started now (`single_decl::followup_run_budget_ms`). With no strict run (the shard's
-/// own text holds a sorry) it is the shard's first run, on the shard's own budget from its
-/// start (`shard_run_budget_ms`), never on what the siblings left of the file's clock. The
+/// The clock and budget of the shard's modulo run. After a strict run it is a follow-up, on a
+/// budget of its own started now (`single_decl::followup_run_budget_ms`). With no strict run
+/// (the shard's own text holds a sorry) it is the shard's first run, on the file's first-run
+/// clock (`shard_first_run_clock`), never on what siblings' follow-ups drained. The
 /// compiled-module audit that stands in for a failed modulo run spends what is left of the
 /// returned clock.
-pub(super) fn shard_modulo_clock_and_budget(strict: ShardStrict, shard_start: Instant) -> (Instant, u64) {
+pub(super) fn shard_modulo_clock_and_budget(strict: ShardStrict, first_run_clock: Instant) -> (Instant, u64) {
     if shard_modulo_on_own_budget(strict) {
         (Instant::now(), super::single_decl::followup_run_budget_ms())
     } else {
-        (shard_start, shard_run_budget_ms(shard_start))
+        (first_run_clock, crate::zygote::remaining_timeout_ms(None, first_run_clock))
     }
 }
 
@@ -728,6 +744,9 @@ pub(super) fn check_single_file(
             let mut clean_verified = 0usize;
             let mut uncertified_verified = 0usize;
             let mut policy_verified = 0usize;
+            // The time follow-up runs have spent, which no later shard's first run is charged
+            // for (`shard_first_run_clock`).
+            let mut followup_spent = std::time::Duration::ZERO;
             for (shard_key, shard) in &uncached_shards {
                 let shard_has_sorry = shard_text_contains_sorry_or_admit(shard);
                 let (certifiable, judged_cone) = shard_certification(shard, src);
@@ -756,12 +775,17 @@ pub(super) fn check_single_file(
                     .map(|k| vec![(shard.decl_name().to_string(), k.clone())])
                     .unwrap_or_default();
                 let shard_t0 = Instant::now();
+                let first_run_clock = shard_first_run_clock(*t0, followup_spent);
                 let targets_vec = vec![rooted_target.clone()];
                 // What the strict check settled (`shard_strict_outcome`); it did not run for a
                 // shard whose own text holds a sorry.
                 let mut strict = ShardStrict::NotRun;
 
                 if !shard_has_sorry {
+                    // The budget given and the full request budget, both read before the run,
+                    // so the timeout's cause is never guessed from the clock after it.
+                    let strict_budget_ms = crate::zygote::remaining_timeout_ms(None, first_run_clock);
+                    let full_budget_ms = crate::zygote::remaining_timeout_ms(None, Instant::now());
                     // Try strict verification first so clean sibling shards with `0 sorryAx`
                     // in their kernel closure can be certified and cached in `TheoremProofCAS`.
                     let strict_reply = crate::zygote::eval_with_zygote_pool_for_targets(
@@ -772,7 +796,7 @@ pub(super) fn check_single_file(
                         Path::new(&lean_bin),
                         strict_src,
                         &targets_vec,
-                        Some(shard_run_budget_ms(shard_t0)),
+                        Some(strict_budget_ms),
                         &file_lean_args,
                     )?;
                     let c_abi_sound = unsafe {
@@ -809,7 +833,8 @@ pub(super) fn check_single_file(
                         };
                         let cause = shard_strict_timeout_cause(
                             clean_verified + uncertified_verified + policy_verified,
-                            shard_run_budget_ms(Instant::now()),
+                            strict_budget_ms,
+                            full_budget_ms,
                         );
                         anyhow::bail!(
                             "Check failed for `{}` in {} (lines {}..={}): {cause}\n{}{}",
@@ -862,10 +887,11 @@ pub(super) fn check_single_file(
                 // budget of its own (`single_decl::followup_run_budget_ms`), whatever ended the
                 // strict run (a refusal, a crash, a failed import, or a refusal of the cone
                 // check): a run given only what the strict run left would time out on a spent
-                // budget. A shard whose own text holds a sorry ran no strict check and runs on
-                // the shard's own budget from its start. The compiled-module audit below spends
-                // what is left of the modulo run's clock (`shard_modulo_clock_and_budget`).
-                let (modulo_clock, modulo_budget_ms) = shard_modulo_clock_and_budget(strict, shard_t0);
+                // budget. A shard whose own text holds a sorry ran no strict check, so this is its
+                // first run, on the file's first-run clock. The compiled-module audit below
+                // spends what is left of the modulo run's clock (`shard_modulo_clock_and_budget`),
+                // and a follow-up's whole time is noted at the end of the shard.
+                let (modulo_clock, modulo_budget_ms) = shard_modulo_clock_and_budget(strict, first_run_clock);
                 let mut shard_verified_modulo = false;
                 let mod_reply = crate::zygote::eval_with_zygote_pool_for_targets_modulo_sorry(
                     store,
@@ -1069,6 +1095,11 @@ pub(super) fn check_single_file(
                             file_sorry_decls.push(shard.decl_name().to_string());
                         }
                     }
+                }
+                // A follow-up's time (the modulo run after a strict run, and any audit after
+                // it) is the shard's own; no later shard's first run pays for it.
+                if shard_modulo_on_own_budget(strict) {
+                    followup_spent += modulo_clock.elapsed();
                 }
             }
 
