@@ -6483,9 +6483,7 @@ theorem ten_hop_vacuous (x : Nat) (h : h9 x) : x = x + 1 := by
                 panic!("parse_config_str silently ignored a typo key in [audit_spec]")
             }
             Err(payload) => {
-                // &*payload, not &payload: a `&Box<dyn Any>` UNSIZES into a trait object
-                // wrapping the BOX, whose downcasts all miss, so the message reads "".
-                let msg = panic_message(&*payload);
+                let msg = panic_message(&payload);
                 assert!(
                     msg.contains("reject_identity_stub"),
                     "fail-closed error must name the typo key, got: {msg}"

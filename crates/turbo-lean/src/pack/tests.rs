@@ -185,7 +185,10 @@ impl Drop for ScopedEnvVar {
 }
 
 /// Captures the current directory and restores it on drop (panicking asserts included).
-/// Construct it under `env_test_lock()`, like `ScopedEnvVar`.
+/// Construct it under `env_test_lock()`, like `ScopedEnvVar`. The cwd is process-wide and
+/// the lock serializes only the tests that take it, so a test that reads the cwd or a
+/// relative path without the lock can see the excursion: take one only where the cwd is
+/// the behavior under test, and use absolute paths everywhere else.
 pub(crate) struct ScopedCwd(std::path::PathBuf);
 
 impl ScopedCwd {
@@ -247,8 +250,11 @@ pub(crate) fn skip_unless_toolchain(dir: &Path) -> bool {
 }
 
 /// The message carried by a `catch_unwind` payload (`panic!` sends `&str` for a literal
-/// and `String` for a formatted message), empty for any other payload type.
-pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+/// and `String` for a formatted message), empty for any other payload type. It takes the
+/// `Box` itself and derefs inside: a `&Box<dyn Any>` handed to a `&dyn Any` parameter
+/// unsizes the box, so every downcast would miss.
+pub(crate) fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    let payload: &(dyn std::any::Any + Send) = &**payload;
     payload
         .downcast_ref::<String>()
         .map(String::as_str)
@@ -266,7 +272,7 @@ fn scoped_env_var_restores_on_panic() {
         panic!("planted panic: the guard must restore the variable");
     }))
     .expect_err("the planted panic must unwind");
-    let msg = panic_message(&*payload);
+    let msg = panic_message(&payload);
     assert!(msg.contains("planted panic"), "{msg}");
     assert_eq!(std::env::var_os("TURBO_LEAN_GUARD_PROBE"), before);
     // The originally-SET branch: the drop must restore the captured VALUE, not just remove
@@ -285,7 +291,7 @@ fn scoped_env_var_restores_on_panic() {
         panic!("planted panic: the guard must restore the original value");
     }))
     .expect_err("the planted panic must unwind");
-    let msg = panic_message(&*payload);
+    let msg = panic_message(&payload);
     assert!(msg.contains("planted panic"), "{msg}");
     assert_eq!(
         std::env::var_os("TURBO_LEAN_GUARD_PROBE"),
@@ -311,11 +317,7 @@ fn scoped_cwd_restores_on_panic() {
         panic!("planted panic: the guard must restore the cwd");
     }))
     .expect_err("the planted panic must unwind");
-    let msg = payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_default();
+    let msg = panic_message(&payload);
     assert!(msg.contains("planted panic"), "{msg}");
     assert_eq!(std::env::current_dir().expect("read the cwd"), before);
 }
